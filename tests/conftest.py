@@ -4,6 +4,7 @@ Shared test fixtures used across unit and integration tests.
 from __future__ import annotations
 
 import pytest
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 from PIL import Image as PILImage
 
@@ -55,6 +56,83 @@ def mock_pipeline():
     pipeline.scheduler = MagicMock()
     pipeline.scheduler.config = {}
     return pipeline
+
+
+# ---------------------------------------------------------------------------
+# Fake MOSS-Image (openmoss) pipeline — mimics the remote-code contract of
+# pipeline_moss_image.MOSSImagePipeline.__call__ (bead diffusers-ui-2e7.4):
+#   * fixed kwarg allow-list: callback_on_step_end / guidance_rescale /
+#     prediction_type and any other unknown kwarg raise TypeError
+#   * width/height hard-validated as multiples of 16 (ValueError)
+#   * denoise loop calls scheduler.step exactly once per timestep — which is
+#     the ONLY hook point the worker's cancel wrapper can ride on
+# ---------------------------------------------------------------------------
+
+class FakeMOSSScheduler:
+    def __init__(self, num_steps: int = 4):
+        self.num_steps = num_steps
+        self.timesteps = list(range(num_steps))
+        self.config = {"class_name": "FakeMOSSScheduler", "shift": 5.0}
+        self.step_count = 0
+        self.mid_run = None      # callable(step_count) — test hook
+        self.explode_at = None   # raise RuntimeError from this step index on
+
+    @classmethod
+    def from_config(cls, config, **kwargs):
+        return cls(int(config.get("num_steps", 4)))
+
+    def set_timesteps(self, num_inference_steps=None, device=None, **kwargs):
+        self.num_steps = num_inference_steps or self.num_steps
+        self.timesteps = list(range(self.num_steps))
+
+    def step(self, model_output, timestep, sample, **kwargs):
+        self.step_count += 1
+        if self.mid_run is not None:
+            self.mid_run(self.step_count)
+        if self.explode_at is not None and self.step_count >= self.explode_at:
+            raise RuntimeError("upstream scheduler failure")
+        return SimpleNamespace(prev_sample=sample)
+
+
+class FakeMOSSPipeline:
+    _ALLOWED_KWARGS = frozenset({
+        "prompt", "negative_prompt", "width", "height", "num_inference_steps",
+        "guidance_scale", "generator", "timesteps", "max_sequence_length",
+        "uncond_skip_layers", "slg_layers", "slg_scale", "slg_start", "slg_stop",
+    })
+
+    def __init__(self, num_steps: int = 4):
+        self.scheduler = FakeMOSSScheduler(num_steps)
+        self.last_kwargs: dict | None = None
+
+    def __call__(self, **kwargs):
+        extra = set(kwargs) - self._ALLOWED_KWARGS
+        if extra:
+            raise TypeError(
+                "__call__() got unexpected keyword arguments: "
+                f"{sorted(extra)}"
+            )
+        for dim in ("width", "height"):
+            if kwargs.get(dim, 0) % 16:
+                raise ValueError(f"{dim} must be a multiple of 16")
+        self.last_kwargs = kwargs
+        self.scheduler.set_timesteps(kwargs.get("num_inference_steps"))
+        sample = None
+        for t in self.scheduler.timesteps:
+            sample = self.scheduler.step(None, t, sample).prev_sample
+        gen = kwargs.get("generator")
+        n_images = len(gen) if isinstance(gen, list) else 1
+        images = [
+            PILImage.new("RGB", (kwargs["width"], kwargs["height"]), "white")
+            for _ in range(n_images)
+        ]
+        return SimpleNamespace(images=images)
+
+
+@pytest.fixture
+def moss_pipeline():
+    """A fresh fake MOSS-Image pipeline (no GPU, no remote code)."""
+    return FakeMOSSPipeline()
 
 
 @pytest.fixture

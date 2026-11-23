@@ -4,6 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>diffusers-ui</title>
+  <script src="/bases.js"   defer></script>
   <script src="/app.js"     defer></script>
   <script src="/gallery.js" defer></script>
   <script src="/preview.js" defer></script>
@@ -111,7 +112,7 @@
         <div class="panel-scroll">
 
           <!-- Img2img source -->
-           <div class="field-group" x-show="sourceImage" style="margin-top:8px">
+           <div class="field-group" x-show="sourceImage && genCaps().img2img" style="margin-top:8px">
              <div class="img2img-row">
                 <div class="img2img-thumb" :style="_thumbnailBgStyle()"></div>
                 <div class="img2img-controls">
@@ -127,7 +128,7 @@
                </div>
              </div>
            </div>
-           <div class="img2img-upload" x-show="!sourceImage">
+           <div class="img2img-upload" x-show="!sourceImage && genCaps().img2img">
              <button class="btn-secondary" @click="uploadSourceImage()">
                📷 Set source image…
              </button>
@@ -208,7 +209,7 @@
             </div>
           </div>
 
-          <div class="field-group">
+          <div class="field-group" x-show="cfg !== 0">
             <label class="field-label">Negative Prompt</label>
             <textarea x-model="negativePrompt" rows="2" placeholder="What to avoid…"></textarea>
           </div>
@@ -289,32 +290,21 @@
           </div>
 
           <div class="row">
-            <div class="field">
+            <div class="field" x-show="genCaps().cfgRescale">
               <label class="field-label">CFG Rescale</label>
               <input type="number" x-model.number="cfgRescale" step="0.05" min="0" max="1">
             </div>
             <div class="field">
               <label class="field-label">Sampler</label>
               <select x-model="sampler">
-                <option value="dpmpp">DPM++</option>
-                <option value="dpmpp_sde">DPM++ SDE</option>
-                <option value="dpmpp_2m">DPM++ 2M</option>
-                <option value="dpmpp_2m_sde">DPM++ 2M SDE</option>
-                <option value="dpmpp_3m">DPM++ 3M</option>
-                <option value="euler">Euler</option>
-                <option value="euler_a">Euler A</option>
-                <option value="euler_flowmatch_dynshift">Euler FM DynShift</option>
-                <option value="euler_flowmatch_shift1">Euler FM Shift1</option>
-                <option value="euler_flowmatch_shift8">Euler FM Shift8</option>
-                <option value="ddim">DDIM</option>
-                <option value="lms">LMS</option>
-                <option value="dpmpp_3m">DPM++ 3M</option>
-                <option value="kdpm_2_a">KDPM2 A</option>
+                <template x-for="s in samplerOptions()" :key="s">
+                  <option :value="s" x-text="_samplerLabel(s)"></option>
+                </template>
               </select>
             </div>
           </div>
 
-          <div class="field-group">
+          <div class="field-group" x-show="genCaps().schedulerSwap">
             <label class="field-label">Prediction Type</label>
             <select x-model="predictionType">
               <option value="default">Default (scheduler built-in)</option>
@@ -325,10 +315,10 @@
             </select>
           </div>
 
-          <div class="section-divider"></div>
-          <div class="section-heading">LoRA</div>
+          <div class="section-divider" x-show="genCaps().loras"></div>
+          <div class="section-heading" x-show="genCaps().loras">LoRA</div>
 
-          <div class="row" style="align-items:center;">
+          <div class="row" style="align-items:center;" x-show="genCaps().loras">
             <div class="field" style="flex:1">
               <select x-model="_selectedLoraFile">
                 <option value="">— Select LoRA —</option>
@@ -341,7 +331,7 @@
           </div>
 
           <template x-for="(lora, idx) in activeLoras" :key="lora.filename">
-            <div class="row" style="align-items:center;">
+            <div class="row" style="align-items:center;" x-show="genCaps().loras">
               <span style="flex:1; font-size:12px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;"
                     x-text="lora.filename"></span>
               <input type="range" min="-1" max="2" step="0.05"
@@ -1421,9 +1411,19 @@
                 <option value="sd-2">SD 2.x</option>
                 <option value="sdxl">SDXL</option>
                 <option value="sana">SANA</option>
+                <option value="krea2">Krea 2</option>
+                <option value="openmoss">MOSS-Image (OpenMOSS)</option>
               </select>
+              <p class="hint" style="margin-top:4px" x-show="hfInstall.base === 'krea2'">
+                Krea 2 repos are gated by the Krea Community License: accept it on the
+                model page and paste an HF token.
+              </p>
+              <p class="hint" style="margin-top:4px" x-show="hfInstall.base === 'openmoss'">
+                MOSS-Image ships custom Python that this app executes locally; only
+                install from OpenMOSS official sources.
+              </p>
             </div>
-            <div class="field" style="flex:1">
+            <div class="field" style="flex:1" x-show="baseCapabilities(hfInstall.base).quantization">
               <label class="field-label">Quantization</label>
               <select x-model="hfInstall.quantization" :disabled="hfInstall.pending">
                 <option value="">None</option>
@@ -1437,7 +1437,8 @@
                 <input type="checkbox" x-model="hfInstall.vaeTiling" :disabled="hfInstall.pending">
                 <span>Enabled</span>
               </label>
-              <label class="checkbox-label" title="Encode prompts with Compel (weighted syntax)">
+              <label class="checkbox-label" title="Encode prompts with Compel (weighted syntax)"
+                     x-show="baseCapabilities(hfInstall.base).compel">
                 <input type="checkbox" x-model="hfInstall.useCompel" :disabled="hfInstall.pending">
                 <span>Compel</span>
               </label>
@@ -1478,14 +1479,14 @@
             <div class="model-discover-body">
               <div class="model-discover-name" x-text="c.name"></div>
               <div class="model-discover-meta">
-                <span class="model-base-badge" x-text="c.base"></span>
+                <span class="model-base-badge" x-text="baseLabel(c.base)"></span>
                 <span x-show="c.kind === 'lora'" class="model-base-badge lora-badge">LoRA</span>
                 <span class="model-discover-source" x-text="c.source"></span>
               </div>
             </div>
             <div class="model-discover-actions">
               <select class="quant-select"
-                      x-show="!isInstalled(c) && c.kind !== 'lora'"
+                      x-show="!isInstalled(c) && c.kind !== 'lora' && baseCapabilities(c.base).quantization"
                       @change="c.quantization = $event.target.value"
                       title="Quantization (requires bitsandbytes)">
                 <option value="">No quantization</option>
@@ -1540,15 +1541,17 @@
               </div>
             </div>
             <div class="model-row-meta">
-              <span class="model-base-badge" x-text="m.base"></span>
+              <span class="model-base-badge" x-text="baseLabel(m.base)"></span>
               <span class="model-base-badge merge-badge" x-show="m.merge">merge</span>
               <span class="model-row-source" x-show="!m.merge" x-text="m.source"></span>
               <span class="model-row-source" x-show="m.merge"
                     x-text="(m.merge || []).map(c => `${c.name} (${c.weight})`).join('  +  ')"></span>
             </div>
             <div class="model-row-quant" x-show="!m.merge">
-              <label class="field-label" style="margin:0;font-size:11px">Quantization</label>
+              <label class="field-label" style="margin:0;font-size:11px"
+                     x-show="baseCapabilities(m.base).quantization">Quantization</label>
               <select class="quant-select"
+                      x-show="baseCapabilities(m.base).quantization"
                       :value="m.quantization || ''"
                       @change="setModelQuantization(m.key, $event.target.value)"
                       title="Quantization (requires bitsandbytes; reload model to apply)">
@@ -1556,7 +1559,7 @@
                 <option value="int8">INT8 (8-bit)</option>
                 <option value="int4">INT4 (4-bit)</option>
               </select>
-              <span class="quant-hint" x-show="m.quantization"
+              <span class="quant-hint" x-show="m.quantization && baseCapabilities(m.base).quantization"
                     title="Model will be reloaded with new quantization on next generation">
                 (applied on next load)
               </span>
@@ -1569,7 +1572,8 @@
                 <span>VAE Tiling</span>
               </label>
               <span class="spinner" x-show="vaeTilingPendingKey === m.key" aria-label="Saving"></span>
-              <label class="checkbox-label" title="Encode prompts with Compel (weighted syntax)">
+              <label class="checkbox-label" title="Encode prompts with Compel (weighted syntax)"
+                     x-show="baseCapabilities(m.base).compel">
                 <input type="checkbox" :checked="!!m.use_compel"
                        :disabled="useCompelPendingKey === m.key"
                        @change="setModelUseCompel(m.key, $event.target.checked)">
@@ -1582,7 +1586,8 @@
                 Merged model — quantization not applicable
               </span>
               <span class="model-row-quant-sep"></span>
-              <label class="checkbox-label" title="Encode prompts with Compel (weighted syntax)">
+              <label class="checkbox-label" title="Encode prompts with Compel (weighted syntax)"
+                     x-show="baseCapabilities(m.base).compel">
                 <input type="checkbox" :checked="!!m.use_compel"
                        :disabled="useCompelPendingKey === m.key"
                        @change="setModelUseCompel(m.key, $event.target.checked)">

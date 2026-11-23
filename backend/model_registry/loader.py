@@ -3,6 +3,7 @@ from __future__ import annotations
 import gc
 import logging
 import types
+from pathlib import Path
 
 import torch
 from diffusers.utils.torch_utils import randn_tensor
@@ -65,9 +66,16 @@ class PipelineLoader:
                 self._pipeline = _load_merge_pipeline(entry, self._registry)
             elif entry.base == "sana":
                 self._pipeline = _load_sana_pipeline(entry)
+            elif entry.base == "openmoss":
+                self._pipeline = _load_openmoss_pipeline(entry)
+            elif entry.base == "krea2":
+                raise PipelineLoadError(
+                    "krea2 support is not wired up yet — the loader sibling of "
+                    "diffusers-ui-004.1 implements Krea2Pipeline loading"
+                )
             else:
                 from diffusers import DiffusionPipeline
-                kwargs: dict = {"torch_dtype": _dtype_for_device(settings.device)}
+                kwargs: dict = {"dtype": _dtype_for_device(settings.device)}
                 if entry.hf_api_key:
                     kwargs["token"] = entry.hf_api_key
                 logging.info(f"Loading model {entry.name} from {entry.source} onto {settings.device} @{settings.dtype}")
@@ -172,7 +180,7 @@ def _load_sana_pipeline(entry: ModelEntry):
     Load a SanaPipeline with optional bitsandbytes quantization.
 
     SANA dtype requirements:
-      - The whole pipeline is loaded as bfloat16 via ``torch_dtype`` in
+      - The whole pipeline is loaded as bfloat16 via ``dtype`` in
         ``from_pretrained``; diffusers keeps any float32-only modules
         (e.g. VAE upsamplers) in float32 automatically.
       - Device placement is a plain ``.to(device=...)`` — no dtype casts.
@@ -190,6 +198,10 @@ def _load_sana_pipeline(entry: ModelEntry):
     )
 
     if quant in ("int8", "int4"):
+        # CUDA-only policy (shared helper added by diffusers-ui-2e7.8, to which
+        # this branch was silently non-conforming before: MPS/CPU used to crash
+        # inside bitsandbytes with a raw error).
+        _reject_quant_on_non_cuda()
         try:
             from transformers import BitsAndBytesConfig as TransformersBnBConfig, AutoModel
             from diffusers import BitsAndBytesConfig as DiffusersBnBConfig, SanaTransformer2DModel
@@ -210,7 +222,7 @@ def _load_sana_pipeline(entry: ModelEntry):
             entry.source,
             subfolder="text_encoder",
             quantization_config=te_quant_cfg,
-            torch_dtype=torch.bfloat16,
+            dtype=torch.bfloat16,
             token=entry.hf_api_key,
         )
 
@@ -219,7 +231,7 @@ def _load_sana_pipeline(entry: ModelEntry):
             entry.source,
             subfolder="transformer",
             quantization_config=tr_quant_cfg,
-            torch_dtype=torch.bfloat16,
+            dtype=torch.bfloat16,
             token=entry.hf_api_key,
         )
 
@@ -227,7 +239,7 @@ def _load_sana_pipeline(entry: ModelEntry):
             entry.source,
             text_encoder=text_encoder,
             transformer=transformer,
-            torch_dtype=torch.bfloat16,
+            dtype=torch.bfloat16,
             device_map="balanced",
             token=entry.hf_api_key,
         )
@@ -237,7 +249,7 @@ def _load_sana_pipeline(entry: ModelEntry):
         # float32-only modules (VAE upsamplers) in float32 itself, instead of
         # us casting afterwards with .to() (which emits the "should be kept in
         # float32" / "accelerate hooks" warnings).
-        load_kwargs: dict = {"torch_dtype": torch.bfloat16}
+        load_kwargs: dict = {"dtype": torch.bfloat16}
         if entry.hf_api_key:
             load_kwargs["token"] = entry.hf_api_key
         pipeline = SanaPipeline.from_pretrained(entry.source, **load_kwargs)
@@ -245,6 +257,142 @@ def _load_sana_pipeline(entry: ModelEntry):
 
     # ── img2img monkey patches ──────────────────────────────────────
     _apply_sana_img2img_patches(pipeline)
+
+    return pipeline
+
+
+# ---------------------------------------------------------------------------
+# MOSS-Image (openmoss) loading — custom pipeline + trust_remote_code
+# ---------------------------------------------------------------------------
+
+_MOSS_CUSTOM_PIPELINE = "pipeline_moss_image"
+
+
+def _moss_custom_pipeline_arg(entry: ModelEntry) -> str:
+    """Resolve the custom_pipeline argument for a MOSS-Image load.
+
+    For an HF repo id the bare module name is correct — diffusers fetches
+    ``pipeline_moss_image.py`` from the repo root. For a local directory the
+    copy convention requires that .py to ship inside the dir, but diffusers'
+    name-based lookup targets the Hub download cache rather than arbitrary
+    local dirs, so we pass the absolute file path instead (documented quirk).
+    """
+    source = Path(entry.source)
+    if entry.source_type == "local_path" or source.is_dir():
+        py = source / f"{_MOSS_CUSTOM_PIPELINE}.py"
+        if not py.is_file():
+            raise PipelineLoadError(
+                f"openmoss local dir {entry.source!r} is missing "
+                f"{_MOSS_CUSTOM_PIPELINE}.py — register a COMPLETE copy of the "
+                f"MOSS-Image repo (the pipeline class ships as remote code inside it)."
+            )
+        return str(py)
+    return _MOSS_CUSTOM_PIPELINE
+
+
+def _load_openmoss_pipeline(entry: ModelEntry):
+    """Load MOSS-Image via diffusers' custom-pipeline mechanism.
+
+    MOSS-Image is NOT a native diffusers pipeline: it is loaded from the Hub
+    repo (or a full local copy of it) with the ``pipeline_moss_image.py``
+    shipped in the repo root, exactly as the official model card prescribes.
+
+    dtype rules are sacred and per-module (do NOT "unify" them, and do NOT
+    copy the single-dtype Krea 2 recipe): the transformer + LLM text encoder
+    run in bfloat16 while the VAE — the FLUX.2 small decoder — and the
+    initial noise stay float32. The ``dtype={"default":…, "vae":…}`` dict is
+    the supported mechanism.
+
+    ``trust_remote_code=True`` executes Python shipped with the model repo;
+    leave the loaded pipeline exactly as the repo ships it (no silent class
+    substitutions, no post-hoc casts).
+
+    Quantized int8/int4 (diffusers-ui-2e7.8, "Path A via gate 1b"): the
+    pipeline-level ``PipelineQuantizationConfig`` is forwarded by diffusers'
+    ``load_sub_model`` to each component's own ``from_pretrained``, resolving
+    the per-library bitsandbytes config automatically — diffusers'
+    ``BitsAndBytesConfig`` for the remote-code ``MOSSImageTransformer``
+    (verified a ``ModelMixin`` subclass) and transformers'
+    ``BitsAndBytesConfig`` for the Qwen ``text_encoder``. Only
+    ``transformer``/``text_encoder`` are listed in ``components_to_quantize``,
+    so the VAE is never quantized and the fp32 dtype entry keeps it fp32;
+    the scheduler is not an ``nn.Module`` and is skipped structurally.
+    Placement for the quantized branch is ``device_map="balanced"`` (bnb
+    weights cannot be ``.to()``-moved after load — same mechanism as the sana
+    quantized branch). No manual import of the remote-code module is needed,
+    and local_path and hf_repo_id sources take the identical code path.
+    """
+    from diffusers import DiffusionPipeline
+
+    quant = entry.quantization  # None | 'int8' | 'int4'
+    logging.info(
+        "Loading MOSS-Image model %r from %s (quantization=%s)",
+        entry.name, entry.source, quant or "none",
+    )
+    logging.info(
+        "openmoss: executing remote pipeline code from %s (trust_remote_code)",
+        entry.source,
+    )
+
+    try:
+        kwargs: dict = {
+            "custom_pipeline": _moss_custom_pipeline_arg(entry),
+            "trust_remote_code": True,
+            # Per-module dtypes from the model card (see docstring).
+            "dtype": {"default": torch.bfloat16, "vae": torch.float32},
+        }
+        if entry.hf_api_key:
+            kwargs["token"] = entry.hf_api_key
+
+        quantized = quant in ("int8", "int4")
+        if quantized:
+            _reject_quant_on_non_cuda()
+            from diffusers.quantizers import PipelineQuantizationConfig
+
+            backend = "bitsandbytes_8bit" if quant == "int8" else "bitsandbytes_4bit"
+            quant_kwargs = {"load_in_8bit": True} if quant == "int8" else {"load_in_4bit": True}
+            kwargs["quantization_config"] = PipelineQuantizationConfig(
+                quant_backend=backend,
+                quant_kwargs=quant_kwargs,
+                # VAE deliberately absent: it must stay unquantized fp32.
+                components_to_quantize=["transformer", "text_encoder"],
+            )
+            # Quantized weights are placed during load via accelerate hooks;
+            # a later .to() on bnb modules fails, so this branch skips it.
+            kwargs["device_map"] = "balanced"
+
+        pipeline = DiffusionPipeline.from_pretrained(entry.source, **kwargs)
+
+        # Required by the model card: re-instantiate the scheduler from its
+        # config to strip the serialized precomputed state (shift handling —
+        # 5.0 default). Do NOT "optimize" this away. Must run after BOTH load
+        # branches — including the quantized one (diffusers-ui-2e7.8).
+        pipeline.scheduler = type(pipeline.scheduler).from_config(
+            pipeline.scheduler.config
+        )
+
+        if not quantized:
+            pipeline.to(device=settings.device)
+
+        # The fp32 FLUX.2-decoder VAE is memory-hungry; attempt tiling. The
+        # remote-code VAE may or may not expose it — AttributeError is fine.
+        try:
+            pipeline.vae.enable_tiling()
+        except AttributeError:
+            pass
+    except PipelineLoadError:
+        raise
+    except Exception as exc:
+        # Gated/access/version errors land here. The official recipe targets
+        # CUDA; if the mixed fp32-VAE + bf16-DiT load fails on MPS/CPU, this
+        # is expected-not-supported for now. Name the repo and the two things
+        # to check, and keep the upstream error text.
+        raise PipelineLoadError(
+            f"openmoss requires CUDA — failed to load MOSS-Image from "
+            f"{entry.source!r} on {settings.device!r}. Check (1) "
+            f"diffusers/transformers/torch versions against the model card, "
+            f"(2) repo accessibility / hf_api_key. Upstream error: {exc}"
+        ) from exc
 
     return pipeline
 
@@ -294,6 +442,25 @@ def _apply_sana_img2img_patches(pipe):
 # ---------------------------------------------------------------------------
 # Shared helpers
 # ---------------------------------------------------------------------------
+
+def _reject_quant_on_non_cuda() -> None:
+    """Shared non-CUDA device policy for bitsandbytes int8/int4 loading.
+
+    Defined here by diffusers-ui-2e7.8; the sana branch was aligned to it in
+    the same change and diffusers-ui-004.8 reuses this exact helper. The
+    MOSS-Image quantized path shipped bitsandbytes (Path A, pipeline-level
+    ``PipelineQuantizationConfig``), NOT torchao — so both int8 and int4
+    require CUDA. Nothing here is verified on MPS/CPU; torchao-based MPS/CPU
+    quantization is tracked separately (diffusers-ui-mro).
+    """
+    if not settings.device.startswith("cuda"):
+        raise PipelineLoadError(
+            "Quantized (int8/int4) loading requires a CUDA device "
+            "(bitsandbytes). On MPS/CPU, load unquantized — enable VAE tiling "
+            "to reduce memory. MPS/CPU quantization via torchao is tracked "
+            "separately (diffusers-ui-mro)."
+        )
+
 
 def _dtype_for_device(device: str):
     """Return the appropriate torch dtype for the given device."""

@@ -142,15 +142,26 @@ class MergeComponent:
     weight: float     # alpha (default 1.0)
 
 
+# ---------------------------------------------------------------------------
+# Shared quantization validation (created by diffusers-ui-2e7.8; krea2's
+# diffusers-ui-004.8 reuses this constant — do NOT define another one).
+# The only quantization settings the loaders honor; enforced for EVERY base at
+# registry time so a bogus value (e.g. 'fp8') can never silently load
+# unquantized. Whether a base's loader does anything with it is a separate
+# question (capabilities.py `quantization` row + the registry's pending guard).
+# ---------------------------------------------------------------------------
+VALID_QUANTIZATIONS: set[str | None] = {None, "int8", "int4"}
+
+
 @dataclass
 class ModelEntry:
     key: str                             # stable UUID, generated on first registration
     name: str                            # user-facing label
-    base: Literal['sd-1', 'sd-2', 'sdxl', 'sana']
+    base: Literal['sd-1', 'sd-2', 'sdxl', 'sana', 'krea2', 'openmoss']
     source: str                          # HF repo ID ("stabilityai/...") or absolute local path
     source_type: Literal['hf_repo_id', 'local_path']
     hf_api_key: str | None = None        # stored only if user provided one
-    quantization: str | None = None      # 'int8', 'int4', or None (SANA only for now)
+    quantization: str | None = None      # validated against VALID_QUANTIZATIONS; honored by sana/openmoss loaders
     vae_tiling: bool = False             # enable VAE tiling on load (lower VRAM)
     use_compel: bool = True    # encode prompts via Compel (weighted syntax, long prompts)
     merge: list[MergeComponent] | None = None   # present only on merge entries

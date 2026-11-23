@@ -569,8 +569,11 @@ Register a new model.
 ```
 
 `source_type`: `hf_repo_id` (default) or `local_path`  
-`base`: `sd-1`, `sd-2`, `sdxl`, `sana`  
-`quantization`: `int8`, `int4`, or `null`  
+`base`: `sd-1`, `sd-2`, `sdxl`, `sana`, `krea2`, `openmoss`  
+`quantization`: `int8`, `int4`, or `null` — accepted for every base (any other
+string → **400**), but only honored by bases whose loader implements it
+(`sana`, `openmoss`; `krea2` arrives in diffusers-ui-004.8). Quantized loading
+requires a CUDA device.  
 `vae_tiling`: enable VAE tiling on load (lower VRAM)  
 `use_compel`: encode prompts via Compel (default `true`; supports weighted syntax and long prompts)
 

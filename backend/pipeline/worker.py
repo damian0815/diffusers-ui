@@ -17,6 +17,13 @@ from diffusers import SanaPAGPipeline
 from backend.config import settings
 from backend.domain import GenerationCancelled, QueueItem, ItemStatus
 from backend.pipeline.batcher import get_critical_params
+from backend.pipeline.capabilities import (
+    capabilities_for,
+    img2img_impl_for,
+    pipeline_call_extras,
+    prompt_encoder_for,
+    unsupported_feature_error,
+)
 from backend.pipeline.preview import latents_to_preview_image, PreviewBroadcaster
 from backend.pipeline.compel_encoder import build_prompt_embeds, build_sana_prompt_embeds
 from backend.pipeline.mem_stats import MemoryAdvisor
@@ -96,6 +103,15 @@ SAMPLER_MAP: dict[str, tuple[str, dict]] = {
     "lms": ("LMSDiscreteScheduler", {}),
     "kdpm_2_a": ("KDPM2AncestralDiscreteScheduler", {}),
 }
+
+# SAMPLER_MAP keys that are (variants of) euler flow-match — the family the
+# serialized custom schedulers of swap-less bases (openmoss) approximate.
+# Used only for the "sampler ignored" warning, never to swap anything.
+_FLOW_MATCH_SAMPLERS = frozenset({
+    "euler_flowmatch_dynshift",
+    "euler_flowmatch_shift1",
+    "euler_flowmatch_shift8",
+})
 
 # Samplers that use Karras sigma sigmas
 KARRAS_SAMPLERS = {"dpmpp_sde_k", "dpmpp_2m_sde_k"}
@@ -486,6 +502,26 @@ class PipelineWorker:
             logger.error(error_msg)
             return False
 
+        # Capability gate: consult the per-base table BEFORE loading/inference and
+        # fail the batch with a clear message when the request uses a feature the
+        # base does not support (img2img/LoRAs on flow-match custom bases).
+        caps = capabilities_for(entry.base)
+        params = batch[0].params
+        unsupported_error = None
+        if params.init_image and not caps.img2img:
+            unsupported_error = unsupported_feature_error(entry.base, "img2img")
+        elif params.lora_keys and not caps.loras:
+            unsupported_error = unsupported_feature_error(entry.base, "LoRAs")
+        if unsupported_error is not None:
+            for item in batch:
+                await self._queue.mark_failed(item, unsupported_error)
+                await self._broadcaster.broadcast_event(
+                    "queue_item_failed",
+                    {"item_id": item.item_id, "error": unsupported_error},
+                )
+            logger.error(unsupported_error)
+            return False
+
         try:
             pipeline = await asyncio.to_thread(self._loader.load, entry, self.vae_slicing)
         except Exception as exc:
@@ -500,20 +536,27 @@ class PipelineWorker:
 
         self._loaded_model_key = entry.key
 
-        # Swap scheduler based on sampler (not applicable to SANA — it uses its
-        # own FlowMatchEulerDiscreteScheduler and we leave it untouched)
-        is_sdxl: bool = entry.base == "sdxl"
-        is_sana: bool = entry.base == "sana"
-        preview_variant = "sdxl" if is_sdxl else ("sana" if is_sana else "sd1")
+        # Base behaviour is table-driven (backend/pipeline/capabilities.py);
+        # caps was resolved with the feature guard above.
+        preview_variant = caps.preview_variant
 
-        #if not is_sana:
-        # apply the scheduler, even on Sana
-        await asyncio.to_thread(
-            self._apply_scheduler,
-            pipeline,
-            batch[0].params.sampler,
-            batch[0].params.prediction_type,
-        )
+        if caps.scheduler_swap:
+            await asyncio.to_thread(
+                self._apply_scheduler,
+                pipeline,
+                batch[0].params.sampler,
+                batch[0].params.prediction_type,
+            )
+        else:
+            # The base ships its own tuned scheduler (openmoss) — swapping it
+            # would break the serialized shift semantics, and prediction_type
+            # is ignored for such bases as well.
+            if batch[0].params.sampler not in _FLOW_MATCH_SAMPLERS:
+                logger.warning(
+                    "Base %r uses its serialized flow-match scheduler: sampler "
+                    "%r and prediction_type are ignored.", entry.base,
+                    batch[0].params.sampler,
+                )
 
         # Load and activate LoRAs for this batch
         await self._load_loras(pipeline, batch)
@@ -535,7 +578,6 @@ class PipelineWorker:
         for item in batch:
             await self._queue.mark_processing(item)
 
-        params = batch[0].params  # all share critical params
         seeds = [item.params.seed for item in batch]
 
         # Encode prompts.
@@ -544,14 +586,16 @@ class PipelineWorker:
         # text encoder. When OFF, pass raw strings and let the pipeline encode
         # internally. Encoding runs in a thread because it calls the GPU-bound
         # text encoder.
-        if entry.use_compel:
-            if is_sana:
+        if entry.use_compel and caps.compel:
+            encoder = prompt_encoder_for(entry.base)
+            if encoder == "sana":
                 prompt_kwargs: dict = await asyncio.to_thread(
                     build_sana_prompt_embeds, pipeline, prompts, neg_prompts
                 )
             else:
                 prompt_kwargs = await asyncio.to_thread(
-                    build_prompt_embeds, pipeline, prompts, neg_prompts, is_sdxl=is_sdxl
+                    build_prompt_embeds, pipeline, prompts, neg_prompts,
+                    is_sdxl=(encoder == "sdxl"),
                 )
         else:
             prompt_kwargs = {
@@ -635,10 +679,11 @@ class PipelineWorker:
 
             # AMP autocast:
             # - SD1/SDXL: float16 autocast resolves mixed dtype mismatches.
-            # - SANA: uses bfloat16 natively; float16 autocast would be wrong.
+            # - bf16-native bases (SANA, ...): float16 autocast would be wrong —
+            #   the capability table marks them fp16_autocast=False.
             # - CPU/MPS: no-op regardless.
             import contextlib
-            if settings.device.startswith("cuda") and not is_sana:
+            if settings.device.startswith("cuda") and caps.fp16_autocast:
                 _device_type = "cuda"
                 _autocast_ctx = torch.amp.autocast(device_type=_device_type, dtype=torch.float16)
             else:
@@ -646,7 +691,7 @@ class PipelineWorker:
 
             def _run_pipeline():
                 with _autocast_ctx:
-                    _step = 32 if is_sana else 8
+                    _step = caps.resolution_step
                     w = max(256, round(params.width  / _step) * _step)
                     h = max(256, round(params.height / _step) * _step)
                     call_kwargs = dict(
@@ -655,9 +700,13 @@ class PipelineWorker:
                         height=h,
                         num_inference_steps=params.steps,
                         generator=generators,
-                        callback_on_step_end=on_step,
-                        callback_on_step_end_tensor_inputs=["latents"],
                     )
+                    if caps.step_callback:
+                        call_kwargs["callback_on_step_end"] = on_step
+                        call_kwargs["callback_on_step_end_tensor_inputs"] = ["latents"]
+                    # else: custom __call__ signatures without these kwargs (openmoss)
+                    # would TypeError on the extra params; their cancel/progress path
+                    # is the scheduler-step wrapper (see the worker bead).
                     _img2img_cleanup = None
                     if params.init_image:
                         import PIL.Image as PILImage_
@@ -692,7 +741,7 @@ class PipelineWorker:
                         else:
                             init_pil = init_pil.resize((params.width, params.height), PILImage.LANCZOS)
                             logger.warning("crop: after direct resize final size=%s", init_pil.size)
-                        if is_sana:
+                        if img2img_impl_for(entry.base) == "precomputed_timesteps":
                             # Pre-compute truncated timesteps.
                             pipeline.scheduler.set_timesteps(params.steps, device=pipeline._execution_device)
                             init_t = min(int(params.steps * params.strength), params.steps)
@@ -739,16 +788,34 @@ class PipelineWorker:
                         call_kwargs['pag_adaptive_scale'] = params.cfg_rescale_multiplier
                     else:
                         call_kwargs['guidance_scale'] = params.cfg
-                        if is_sana:
-                            call_kwargs['use_resolution_binning'] = False
-                            call_kwargs['complex_human_instruction'] = None
-                        else:
-                            # guidance_rescale is an SD1/SDXL concept;
-                            # SanaPipeline doesn't accept this argument.
+                        # Base-keyed extras (sana's binning/instruction flags).
+                        call_kwargs.update(pipeline_call_extras(entry.base))
+                        # guidance_rescale is an SD1/SDXL concept; bases whose
+                        # __call__ rejects it (sana, flow-match customs) skip it.
+                        if caps.cfg_rescale:
                             call_kwargs['guidance_rescale'] = params.cfg_rescale_multiplier
                     try:
                         #logger.warning(f"running pipeline with kwargs {call_kwargs}")
-                        return pipeline(**call_kwargs)
+                        if not caps.step_callback:
+                            # openmoss-style pipeline: no callback_on_step_end hook,
+                            # so cancellation rides a temporary scheduler.step wrapper.
+                            # Mirrors the sana img2patch precedent. Progress-only
+                            # broadcasts are skipped — PreviewBroadcaster.broadcast
+                            # cannot send frame-less updates, so the frontend keeps
+                            # the spinner for such bases.
+                            orig_step = pipeline.scheduler.step
+
+                            def _cancel_step(*a, **kw):
+                                if self._cancel_event.is_set():
+                                    raise GenerationCancelled()
+                                return orig_step(*a, **kw)
+
+                            pipeline.scheduler.step = _cancel_step
+                        try:
+                            return pipeline(**call_kwargs)
+                        finally:
+                            if not caps.step_callback:
+                                pipeline.scheduler.step = orig_step
                     finally:
                         if _img2img_cleanup is not None:
                             _img2img_cleanup()

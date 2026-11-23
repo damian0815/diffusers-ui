@@ -125,17 +125,44 @@ def _looks_like_pipeline(path: Path) -> bool:
     return (path / "model_index.json").exists()
 
 
+# Custom-pipeline repos that ship their loader as remote code inside the repo.
+# The .py file signature is STRONGER than any class-name string (MOSS-Image's
+# index may not name a diffusers-known class), so it is checked first.
+_PIPELINE_FILE_SIGNATURES: dict[str, str] = {
+    "pipeline_moss_image.py": "openmoss",
+}
+
+# model_index.json `_class_name` values that identify the base directly.
+# Newest/most specific first; keep ahead of the "transformer" sana heuristic
+# below (Krea 2 and MOSS-Image both carry a transformer component and would
+# otherwise be silently classified as sana).
+_CLASS_NAME_BASES: dict[str, str] = {
+    "Krea2Pipeline": "krea2",
+    "MOSSImagePipeline": "openmoss",
+}
+
+
 def _detect_base(pipeline_dir: Path) -> str:
     """
     Determine the model base by inspecting the pipeline's ``model_index.json``.
     Falls back to heuristic name-based guessing if the file can't be read.
     """
     index_path = pipeline_dir / "model_index.json"
+    # File signature beats everything, even an unreadable index file.
+    for fname, base in _PIPELINE_FILE_SIGNATURES.items():
+        if (pipeline_dir / fname).is_file():
+            return base
     try:
         with open(index_path) as f:
             index = json.load(f)
     except Exception:
         return _guess_base_from_name(pipeline_dir.name)
+
+    # Explicit pipeline class name first — Krea 2 / MOSS-Image both carry a
+    # "transformer" component and the sana heuristic below would misdetect them.
+    class_base = _CLASS_NAME_BASES.get(index.get("_class_name"))
+    if class_base:
+        return class_base
 
     # SANA pipelines use a transformer instead of a UNet
     if "transformer" in index:
@@ -160,8 +187,16 @@ def _detect_base(pipeline_dir: Path) -> str:
 
 
 def _guess_base_from_name(name: str) -> str:
-    """Fallback heuristic: guess the model base from the name/repo-id."""
+    """Fallback heuristic: guess the model base from the name/repo-id.
+
+    Newest/most-specific checks first — keep the custom-base checks above the
+    sana/xl substring guesses so future bases cannot be swallowed by them.
+    """
     name_lower = name.lower()
+    if "krea" in name_lower:
+        return "krea2"
+    if "moss" in name_lower:
+        return "openmoss"
     if "sana" in name_lower:
         return "sana"
     if "xl" in name_lower or "sdxl" in name_lower:

@@ -200,3 +200,68 @@ def test_guess_base_sd1_default():
     assert _guess_base_from_name("some-random-model") == "sd-1"
     assert _guess_base_from_name("stable-diffusion-v1-5") == "sd-1"
 
+
+
+# ── krea2 / openmoss detection (beads diffusers-ui-004.2 / -2e7.2) ─────────
+
+def test_detect_base_krea2_via_class_name(tmp_path):
+    d = tmp_path / "Krea-2-Turbo"
+    d.mkdir()
+    _write_index(d,
+                 _class_name="Krea2Pipeline",
+                 transformer=["diffusers", "Krea2Transformer2DModel"],
+                 vae=["diffusers", "AutoencoderKLQwenImage"],
+                 text_encoder=["transformers", "Qwen3VLModel"],
+                 is_distilled=True, patch_size=2)
+    assert _detect_base(d) == "krea2"
+
+
+def test_detect_base_krea2_name_fallback(tmp_path):
+    assert _guess_base_from_name("krea-2-turbo") == "krea2"
+
+
+def test_detect_base_openmoss_class_name_and_file(tmp_path):
+    d = tmp_path / "MOSS-Image-Base"
+    d.mkdir()
+    _write_index(d,
+                 _class_name="MOSSImagePipeline",
+                 transformer=["custom", "MOSSImageTransformer"],
+                 vae=["diffusers", "AutoencoderKLFlux2"])
+    (d / "pipeline_moss_image.py").write_text("# shipped remote code\n")
+    assert _detect_base(d) == "openmoss"
+
+
+def test_detect_base_openmoss_file_signature_beats_unreadable_index(tmp_path):
+    d = tmp_path / "moss_partial"
+    d.mkdir()
+    (d / "model_index.json").write_text("{not valid json")
+    (d / "pipeline_moss_image.py").write_text("# shipped remote code\n")
+    assert _detect_base(d) == "openmoss"
+
+
+def test_guess_base_openmoss_by_name():
+    assert _guess_base_from_name("MOSS-Image-Base") == "openmoss"
+
+
+def test_transformer_index_without_known_class_still_sana(tmp_path):
+    """Regression guard for the ordering change: old-style sana dirs
+    (transformer key, no/unknown _class_name) must still detect as sana."""
+    d = tmp_path / "older_sana_ckpt"
+    d.mkdir()
+    _write_index(d,
+                 transformer=["diffusers", "SanaTransformer2DModel"],
+                 vae=["diffusers", "AutoencoderDC"])
+    assert _detect_base(d) == "sana"
+
+
+def test_scan_local_dir_openmoss_candidate(tmp_path):
+    d = tmp_path / "MOSS-Image-Base"
+    d.mkdir()
+    _write_index(d, _class_name="MOSSImagePipeline")
+    (d / "pipeline_moss_image.py").write_text("# remote code\n")
+    results = scan_local_dir(tmp_path)
+    assert len(results) == 1
+    cand = results[0]
+    assert cand.base == "openmoss"
+    assert cand.kind == "model"
+    assert cand.source_type == "local_path"

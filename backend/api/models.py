@@ -5,7 +5,11 @@ from pydantic import BaseModel
 import asyncio
 
 from backend.domain import ModelEntry
-from backend.model_registry.registry import ModelNotFoundError, ModelMergeError
+from backend.model_registry.registry import (
+    ModelNotFoundError,
+    ModelMergeError,
+    QuantizationNotSupportedError,
+)
 from backend.model_registry.loader import validate_merge_components
 from backend.model_registry.scanner import scan_hf_cache, scan_local_dir
 
@@ -92,16 +96,19 @@ async def create_merge(body: MergeBody, request: Request):
 async def install_model(source: str, body: InstallBody, request: Request):
     """Register a new model in the registry."""
     registry = request.app.state.registry
-    entry = registry.register_new(
-        name=body.name,
-        base=body.base,
-        source=source,
-        source_type=body.source_type,
-        hf_api_key=body.hf_api_key,
-        quantization=body.quantization,
-        vae_tiling=body.vae_tiling,
-        use_compel=body.use_compel,
-    )
+    try:
+        entry = registry.register_new(
+            name=body.name,
+            base=body.base,
+            source=source,
+            source_type=body.source_type,
+            hf_api_key=body.hf_api_key,
+            quantization=body.quantization,
+            vae_tiling=body.vae_tiling,
+            use_compel=body.use_compel,
+        )
+    except QuantizationNotSupportedError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
     return _entry_to_dict(entry, registry)
 
 
@@ -129,6 +136,8 @@ async def update_model(key: str, body: UpdateBody, request: Request):
             entry = registry.update_use_compel(key, body.use_compel)
     except ModelNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
+    except QuantizationNotSupportedError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
     return _entry_to_dict(entry, registry)
 
 

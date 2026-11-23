@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach } from 'vitest';
 import './persist.js';
+import './bases.js';
 import './app.js';
 import './gallery.js';
 
@@ -161,6 +162,68 @@ describe('app _validateRestoredUiState', () => {
     expect(c.resolutionStep).toBe(32);
     expect(c.width).toBe(512);
     expect(c.height).toBe(608);
+  });
+
+  it('snaps resolution to the restored model step (krea2 → 16)', () => {
+    localStorage.setItem(APP_STATE_KEY, JSON.stringify({ modelKey: 'k2', width: 500, height: 600 }));
+    const c = window.app();
+    c.models = [{ key: 'k2', base: 'krea2', name: 'Krea 2' }];
+    c._restoreUiState();
+    c._validateRestoredUiState();
+    expect(c.resolutionStep).toBe(16);
+    expect(c.width).toBe(496);   // round(500/16)*16
+    expect(c.height).toBe(608);  // round(600/16)*16
+  });
+
+  it('snaps resolution to the restored model step (openmoss → 16)', () => {
+    localStorage.setItem(APP_STATE_KEY, JSON.stringify({ modelKey: 'm1', width: 500, height: 600 }));
+    const c = window.app();
+    c.models = [{ key: 'm1', base: 'openmoss', name: 'MOSS-Image' }];
+    c._restoreUiState();
+    c._validateRestoredUiState();
+    expect(c.resolutionStep).toBe(16);
+    expect(c.width % 16).toBe(0);
+    expect(c.height % 16).toBe(0);
+  });
+
+  it('applies per-base defaults on model change (krea2 turbo)', () => {
+    const c = window.app();
+    c.models = [{ key: 'k1', base: 'krea2', name: 'Krea-2-Turbo' }];
+    c.modelKey = 'k1'; c.sampler = 'dpmpp_2m'; c.steps = 20; c.cfg = 7.5;
+    c._onModelKeyChange();
+    expect(c.steps).toBe(8);
+    expect(c.cfg).toBe(0.0);
+    expect(c.sampler).toBe('euler_flowmatch_dynshift'); // dpmpp coerced away
+  });
+
+  it('applies per-base defaults on model change (openmoss 50/3.0)', () => {
+    const c = window.app();
+    c.models = [{ key: 'm1', base: 'openmoss', name: 'MOSS-Image-Base' }];
+    c.modelKey = 'm1'; c.sampler = 'euler_a'; c.steps = 20; c.cfg = 7.5;
+    c._onModelKeyChange();
+    expect(c.steps).toBe(50);
+    expect(c.cfg).toBe(3.0);
+    expect(c.sampler).toBe('euler_flowmatch_dynshift');
+  });
+
+  it('sampler options shrink for schedulerSwap=false bases', () => {
+    const c = window.app();
+    c.models = [{ key: 'm1', base: 'sd-1', name: 'SD' }];
+    c.modelKey = 'm1';
+    expect(c.samplerOptions().length).toBeGreaterThan(5);
+    c.models = [{ key: 'm2', base: 'openmoss', name: 'MOSS' }];
+    c.modelKey = 'm2';
+    expect(c.samplerOptions()).toEqual([
+      'euler_flowmatch_dynshift', 'euler_flowmatch_shift1', 'euler_flowmatch_shift8',
+    ]);
+  });
+
+  it('keeps flow-match samplers untouched when switching to openmoss', () => {
+    const c = window.app();
+    c.models = [{ key: 'm1', base: 'openmoss', name: 'MOSS' }];
+    c.modelKey = 'm1'; c.sampler = 'euler_flowmatch_shift8';
+    c._onModelKeyChange();
+    expect(c.sampler).toBe('euler_flowmatch_shift8');
   });
 });
 

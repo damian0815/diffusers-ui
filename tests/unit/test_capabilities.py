@@ -1,0 +1,77 @@
+"""Regression bar for the per-base capability table: the four existing bases must
+match exactly what the old ``is_sana`` / ``is_sdxl`` booleans encoded in the worker."""
+
+import pytest
+
+from backend.pipeline.capabilities import (
+    BaseCapabilities,
+    CAPABILITIES,
+    capabilities_for,
+    img2img_impl_for,
+    pipeline_call_extras,
+    prompt_encoder_for,
+    unsupported_feature_error,
+)
+
+# (resolution_step, preview_variant, scheduler_swap, step_callback, compel,
+#  cfg_rescale, fp16_autocast, img2img, loras, merges, quantization)
+EXPECTED_ROWS = {
+    "sd-1": BaseCapabilities(8, "sd1", True, True, True, True, True, True, True, False, False),
+    "sd-2": BaseCapabilities(8, "sd1", True, True, True, True, True, True, True, False, False),
+    "sdxl": BaseCapabilities(8, "sdxl", True, True, True, True, True, True, True, False, False),
+    "sana": BaseCapabilities(32, "sana", True, True, True, False, False, True, True, True, True),
+}
+
+
+@pytest.mark.parametrize("base", sorted(EXPECTED_ROWS))
+def test_row_reproduces_legacy_flags(base):
+    assert capabilities_for(base) == EXPECTED_ROWS[base]
+
+
+def test_table_covers_every_domain_base():
+    from backend.domain import ModelEntry
+    import typing
+    declared = set(typing.get_args(ModelEntry.__dataclass_fields__["base"].type))
+    assert declared == set(CAPABILITIES)
+
+
+def test_bogus_base_raises():
+    with pytest.raises(KeyError) as excinfo:
+        capabilities_for("bogus")
+    assert "bogus" in str(excinfo.value)
+
+
+@pytest.mark.parametrize("helper", [prompt_encoder_for, img2img_impl_for])
+def test_helpers_reject_unknown_base(helper):
+    with pytest.raises(KeyError):
+        helper("bogus")
+
+
+def test_prompt_encoders():
+    assert prompt_encoder_for("sd-1") == "sd"
+    assert prompt_encoder_for("sd-2") == "sd"
+    assert prompt_encoder_for("sdxl") == "sdxl"
+    assert prompt_encoder_for("sana") == "sana"
+
+
+def test_img2img_impls():
+    assert img2img_impl_for("sd-1") == "native"
+    assert img2img_impl_for("sdxl") == "native"
+    assert img2img_impl_for("sana") == "precomputed_timesteps"
+
+
+def test_call_extras_only_sana_has_any():
+    assert pipeline_call_extras("sana") == {
+        "use_resolution_binning": False,
+        "complex_human_instruction": None,
+    }
+    for base in ("sd-1", "sd-2", "sdxl"):
+        assert pipeline_call_extras(base) == {}
+    # callers must never mutate the table itself
+    pipeline_call_extras("sana")["extra"] = 1
+    assert "extra" not in pipeline_call_extras("sana")
+
+
+def test_unsupported_feature_error_mentions_both():
+    msg = unsupported_feature_error("sana", "img2img")
+    assert "img2img" in msg and "sana" in msg

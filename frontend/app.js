@@ -9,6 +9,23 @@ const UI_STATE_SCALARS = [
   'sourceStrength', 'activeTab', 'localScanPath', 'modelKey', 'targetBoardId',
 ];
 
+// Sampler display names for the Generate-panel select (single source).
+const SAMPLER_LABELS = {
+  dpmpp: 'DPM++', dpmpp_sde: 'DPM++ SDE', dpmpp_2m: 'DPM++ 2M',
+  dpmpp_2m_sde: 'DPM++ 2M SDE', dpmpp_3m: 'DPM++ 3M', euler: 'Euler',
+  euler_a: 'Euler A', euler_flowmatch_dynshift: 'Euler FM DynShift',
+  euler_flowmatch_shift1: 'Euler FM Shift1', euler_flowmatch_shift8: 'Euler FM Shift8',
+  ddim: 'DDIM', lms: 'LMS', kdpm_2_a: 'KDPM2 A',
+};
+// The only samplers bases with scheduler_swap=false understand (backend
+// ignores the choice — it keeps the serialized scheduler — but offering
+// dpmpp/euler_a there would be a lie). Default mirrors SAMPLER_LABELS order.
+const FLOW_MATCH_SAMPLERS = ['euler_flowmatch_dynshift', 'euler_flowmatch_shift1', 'euler_flowmatch_shift8'];
+const FLOW_MATCH_DEFAULT_SAMPLER = 'euler_flowmatch_dynshift';
+
+// Human labels for base badges (gallery/queue/models chips).
+const BASE_LABELS = { krea2: 'Krea 2', openmoss: 'MOSS-Image' };
+
 function app() {
   return {
     // ---- Form state ----
@@ -179,7 +196,7 @@ function app() {
       this._handleTabChange(this.activeTab);
       this.$watch('activeTab', (tab) => this._handleTabChange(tab));
 
-      this.$watch('modelKey', () => this._updateResolutionStep());
+      this.$watch('modelKey', () => this._onModelKeyChange());
       for (const f of UI_STATE_SCALARS) {
         this.$watch(f, () => this._persistUiState());
       }
@@ -1607,6 +1624,8 @@ function app() {
     // Mirror the backend scanner heuristic so the base auto-fills correctly.
     _guessBaseFromId(id) {
       const l = id.toLowerCase();
+      if (l.includes('krea'))                              return 'krea2';
+      if (l.includes('moss'))                              return 'openmoss';
       if (l.includes('sana'))                              return 'sana';
       if (l.includes('xl') || l.includes('sdxl'))         return 'sdxl';
       if (l.includes('2.0') || l.includes('2-') || l.includes('sd2')) return 'sd-2';
@@ -1923,7 +1942,51 @@ function app() {
 
     _updateResolutionStep() {
       const m = this.models.find(m => m.key === this.modelKey);
-      this.resolutionStep = m?.base === 'sana' ? 32 : 8;
+      this.resolutionStep = baseCapabilities(m?.base).resolutionStep;
+    },
+
+    // Sampler display names (single source for the Generate-panel select).
+    _samplerLabel(s) { return SAMPLER_LABELS[s] || s; },
+
+    // Bases that keep their serialized scheduler (flow-match customs) only
+    // understand the euler flow-match family — offering dpmpp/euler_a would
+    // be a lie since the backend ignores them.
+    samplerOptions() {
+      if (this.genCaps().schedulerSwap) return Object.keys(SAMPLER_LABELS);
+      return FLOW_MATCH_SAMPLERS.slice();
+    },
+
+    // Per-base defaults applied whenever the user switches models (mirrors
+    // how sana resolution snapping already behaves on model change).
+    _onModelKeyChange() {
+      this._updateResolutionStep();
+      const m = this.models.find(mm => mm.key === this.modelKey);
+      const caps = baseCapabilities(m?.base);
+      if (!caps.schedulerSwap && !FLOW_MATCH_SAMPLERS.includes(this.sampler)) {
+        this.sampler = FLOW_MATCH_DEFAULT_SAMPLER;
+      }
+      if (!m) return;
+      if (m.base === 'krea2') {
+        // Model card: Turbo checkpoints sample at 8 steps / CFG 0.0 (no
+        // negative branch), base checkpoints at 28 steps / CFG 4.5.
+        const name = (m.name || '').toLowerCase();
+        if (name.includes('turbo')) { this.steps = 8;  this.cfg = 0.0; }
+        else                         { this.steps = 28; this.cfg = 4.5; }
+      } else if (m.base === 'openmoss') {
+        // MOSS-Image base card: ≥50 steps recommended, CFG 3–6 (3.0 default).
+        this.steps = 50; this.cfg = 3.0;
+      }
+    },
+
+    baseLabel(base) {
+      return BASE_LABELS[base] || base;
+    },
+
+    // Capability mirror of backend/pipeline/capabilities.py (frontend/bases.js).
+    // Drives Generate-panel and Models-page control visibility per selected base.
+    genCaps() {
+      const m = this.models.find(mm => mm.key === this.modelKey);
+      return baseCapabilities(m?.base);
     },
 
     snapResolution() {
