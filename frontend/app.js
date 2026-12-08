@@ -23,9 +23,6 @@ const SAMPLER_LABELS = {
 const FLOW_MATCH_SAMPLERS = ['euler_flowmatch_dynshift', 'euler_flowmatch_shift1', 'euler_flowmatch_shift8'];
 const FLOW_MATCH_DEFAULT_SAMPLER = 'euler_flowmatch_dynshift';
 
-// Human labels for base badges (gallery/queue/models chips).
-const BASE_LABELS = { krea2: 'Krea 2', openmoss: 'MOSS-Image' };
-
 function app() {
   return {
     // ---- Form state ----
@@ -48,6 +45,8 @@ function app() {
     // ---- UI state ----
     activeTab: 'generate',
     models: [],
+    // BaseSpec rows hydrated from GET /api/v2/models/bases (bases.js).
+    availableBases: getBaseSpecs(),
     selectedImageName: null,
     selectedImageMeta: null,
     displaySrc: null,
@@ -180,6 +179,7 @@ function app() {
 
       this._restoreUiState();
       Layout.init();
+      await this.loadBases();
       await this.loadModels();
       await this.fetchLoras();
       await this.loadEmbeddings();
@@ -1548,6 +1548,16 @@ function app() {
     // Models
     // ----------------------------------------------------------------
 
+    async loadBases() {
+      try {
+        const resp = await fetch('/api/v2/models/bases');
+        if (!resp.ok) return;
+        const data = await resp.json();
+        setBaseSpecs(data.bases || []);
+        this.availableBases = getBaseSpecs();
+      } catch (e) {}
+    },
+
     async loadModels() {
       try {
         const resp = await fetch('/api/v2/models/');
@@ -1621,15 +1631,9 @@ function app() {
       return s;   // assume it's already "owner/repo"
     },
 
-    // Mirror the backend scanner heuristic so the base auto-fills correctly.
+    // Mirror the backend scanner heuristic (driven by the /bases spec list).
     _guessBaseFromId(id) {
-      const l = id.toLowerCase();
-      if (l.includes('krea'))                              return 'krea2';
-      if (l.includes('moss'))                              return 'openmoss';
-      if (l.includes('sana'))                              return 'sana';
-      if (l.includes('xl') || l.includes('sdxl'))         return 'sdxl';
-      if (l.includes('2.0') || l.includes('2-') || l.includes('sd2')) return 'sd-2';
-      return 'sd-1';
+      return guessBaseFromId(id);
     },
 
     // Called whenever the repoId input changes — keeps name and base in sync.
@@ -1641,6 +1645,12 @@ function app() {
         this.hfInstall._nameAutoFilled = true;
       }
       this.hfInstall.base = this._guessBaseFromId(id);
+    },
+
+    // Install-card notice for the selected base (license / remote-code warnings),
+    // served by GET /api/v2/models/bases — no hardcoded per-base HTML.
+    installBaseHint() {
+      return baseSpec(this.hfInstall.base)?.install_hint || '';
     },
 
     async installFromHf() {
@@ -1966,20 +1976,17 @@ function app() {
         this.sampler = FLOW_MATCH_DEFAULT_SAMPLER;
       }
       if (!m) return;
-      if (m.base === 'krea2') {
-        // Model card: Turbo checkpoints sample at 8 steps / CFG 0.0 (no
-        // negative branch), base checkpoints at 28 steps / CFG 4.5.
-        const name = (m.name || '').toLowerCase();
-        if (name.includes('turbo')) { this.steps = 8;  this.cfg = 0.0; }
-        else                         { this.steps = 28; this.cfg = 4.5; }
-      } else if (m.base === 'openmoss') {
-        // MOSS-Image base card: ≥50 steps recommended, CFG 3–6 (3.0 default).
-        this.steps = 50; this.cfg = 3.0;
+      // Steps/CFG defaults come from the base's BaseSpec (variant_defaults
+      // matched against the model name first), not hardcoded per-base branches.
+      const defaults = samplingDefaultsForModel(m);
+      if (defaults) {
+        if (defaults.steps !== null) this.steps = defaults.steps;
+        if (defaults.cfg !== null) this.cfg = defaults.cfg;
       }
     },
 
     baseLabel(base) {
-      return BASE_LABELS[base] || base;
+      return baseSpec(base)?.badge_label || base;
     },
 
     // Capability mirror of backend/pipeline/capabilities.py (frontend/bases.js).

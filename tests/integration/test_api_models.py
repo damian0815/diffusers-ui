@@ -2,6 +2,7 @@
 import pytest
 
 from tests.conftest import make_fake_sana_dir
+from backend.model_registry.bases import BASE_SPECS
 
 
 async def _install_sana(client, path, name):
@@ -336,3 +337,45 @@ async def test_patch_use_compel_nonexistent_returns_404(client):
     resp = await client.patch("/api/v2/models/no-such-key", json={"use_compel": False})
     assert resp.status_code == 404
 
+
+
+# ── GET /bases (diffusers-ui-hrp.3: frontend's single source of truth) ─────
+
+@pytest.mark.asyncio
+async def test_bases_endpoint_returns_all_registered_bases(client):
+    resp = await client.get("/api/v2/models/bases")
+    assert resp.status_code == 200
+    bases = resp.json()["bases"]
+    from backend.model_registry.bases import BASE_SPECS
+    assert [b["id"] for b in bases] == list(BASE_SPECS)
+
+
+@pytest.mark.asyncio
+async def test_bases_endpoint_row_fields(client):
+    resp = await client.get("/api/v2/models/bases")
+    rows = {b["id"]: b for b in resp.json()["bases"]}
+    for base, spec in BASE_SPECS.items():
+        row = rows[base]
+        for field in ("id", "label", "badge_label", "install_hint", "name_patterns",
+                      "default_steps", "default_cfg", "variant_defaults"):
+            assert field in row, f"{base} missing {field}"
+        assert row["label"] == spec.label
+        caps = row["capabilities"]
+        # camelCase keys matching frontend/bases.js
+        for key in ("resolutionStep", "preview", "schedulerSwap", "stepCallback",
+                    "compel", "cfgRescale", "img2img", "loras", "merges",
+                    "quantization"):
+            assert key in caps, f"{base} capabilities missing {key}"
+        assert caps["quantization"] == spec.capabilities.quantization
+    assert rows["krea2"]["variant_defaults"] == [
+        {"substring": "turbo", "steps": 8, "cfg": 0.0}]
+
+
+@pytest.mark.asyncio
+async def test_install_unknown_base_400(client):
+    resp = await client.post(
+        "/api/v2/models/install?source=org/x",
+        json={"name": "M", "base": "not-a-base", "source_type": "hf_repo_id"},
+    )
+    assert resp.status_code == 400
+    assert "not-a-base" in resp.json()["detail"]

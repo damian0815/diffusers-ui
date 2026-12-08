@@ -5,6 +5,7 @@ from pydantic import BaseModel
 import asyncio
 
 from backend.domain import ModelEntry
+from backend.model_registry.bases import all_base_specs, spec_to_public_dict
 from backend.model_registry.registry import (
     ModelNotFoundError,
     ModelMergeError,
@@ -50,6 +51,17 @@ async def list_models(request: Request):
     registry = request.app.state.registry
     models = registry.all()
     return {"models": [_entry_to_dict(m, registry) for m in models]}
+
+
+@router.get("/bases")
+async def list_bases():
+    """All BaseSpec entries in the backend's specificity order.
+
+    The frontend's single source of truth for base dropdowns, install hints,
+    name→base guessing, sampling defaults, and capabilities (so adding a base
+    in Python requires zero HTML/JS edits).
+    """
+    return {"bases": [spec_to_public_dict(s) for s in all_base_specs()]}
 
 
 @router.get("/get_by_attrs")

@@ -9,7 +9,66 @@ const GALLERY_STATE_KEY = 'diffusers-ui:gallery-state';
 
 beforeEach(() => {
   localStorage.clear();
+  // Reset bases to the built-in fallback; suites that simulate a hydrated app
+  // inject the API payload explicitly (like app.init() → loadBases()).
+  window.setBaseSpecs(null);
 });
+
+// Simulated GET /api/v2/models/bases payload (spec_to_public_dict shape).
+// Production hydrates bases.js with this; nothing else in the frontend knows
+// these bases exist.
+const API_BASE_SPECS = [
+  {
+    id: 'krea2', label: 'Krea 2', badge_label: 'Krea 2',
+    install_hint: 'Krea 2 repos are gated by the Krea Community License.',
+    name_patterns: ['krea'], default_steps: 28, default_cfg: 4.5,
+    variant_defaults: [{ substring: 'turbo', steps: 8, cfg: 0.0 }],
+    capabilities: { resolutionStep: 16, preview: null, schedulerSwap: false,
+      stepCallback: true, compel: false, cfgRescale: false, img2img: false,
+      loras: false, merges: false, quantization: true },
+  },
+  {
+    id: 'openmoss', label: 'MOSS-Image (OpenMOSS)', badge_label: 'MOSS-Image',
+    install_hint: 'MOSS-Image ships custom Python.',
+    name_patterns: ['moss'], default_steps: 50, default_cfg: 3.0,
+    variant_defaults: [],
+    capabilities: { resolutionStep: 16, preview: null, schedulerSwap: false,
+      stepCallback: false, compel: false, cfgRescale: false, img2img: false,
+      loras: false, merges: false, quantization: true },
+  },
+  {
+    id: 'sana', label: 'SANA', badge_label: 'sana',
+    install_hint: null, name_patterns: ['sana'],
+    default_steps: null, default_cfg: null, variant_defaults: [],
+    capabilities: { resolutionStep: 32, preview: 'sana', schedulerSwap: true,
+      stepCallback: true, compel: true, cfgRescale: false, img2img: true,
+      loras: true, merges: true, quantization: true },
+  },
+  {
+    id: 'sdxl', label: 'SDXL', badge_label: 'sdxl',
+    install_hint: null, name_patterns: ['xl', 'sdxl'],
+    default_steps: null, default_cfg: null, variant_defaults: [],
+    capabilities: { resolutionStep: 8, preview: 'sdxl', schedulerSwap: true,
+      stepCallback: true, compel: true, cfgRescale: true, img2img: true,
+      loras: true, merges: false, quantization: false },
+  },
+  {
+    id: 'sd-2', label: 'SD 2.x', badge_label: 'sd-2',
+    install_hint: null, name_patterns: ['2.0', '2-', 'sd2'],
+    default_steps: null, default_cfg: null, variant_defaults: [],
+    capabilities: { resolutionStep: 8, preview: 'sd1', schedulerSwap: true,
+      stepCallback: true, compel: true, cfgRescale: true, img2img: true,
+      loras: true, merges: false, quantization: false },
+  },
+  {
+    id: 'sd-1', label: 'SD 1.x', badge_label: 'sd-1',
+    install_hint: null, name_patterns: [],
+    default_steps: null, default_cfg: null, variant_defaults: [],
+    capabilities: { resolutionStep: 8, preview: 'sd1', schedulerSwap: true,
+      stepCallback: true, compel: true, cfgRescale: true, img2img: true,
+      loras: true, merges: false, quantization: false },
+  },
+];
 
 describe('app _restoreUiState', () => {
   it('applies scalars and restores composite state', () => {
@@ -121,6 +180,12 @@ describe('app _persistUiState', () => {
 });
 
 describe('app _validateRestoredUiState', () => {
+  beforeEach(() => {
+    // Models carry bases like krea2/openmoss that only exist after the app has
+    // been hydrated from /api/v2/models/bases — replicate that setup.
+    window.setBaseSpecs(API_BASE_SPECS);
+  });
+
   it('falls back to the first model when the restored modelKey is stale', () => {
     localStorage.setItem(APP_STATE_KEY, JSON.stringify({ modelKey: 'ghost', width: 512, height: 512 }));
     const c = window.app();
@@ -224,6 +289,74 @@ describe('app _validateRestoredUiState', () => {
     c.modelKey = 'm1'; c.sampler = 'euler_flowmatch_shift8';
     c._onModelKeyChange();
     expect(c.sampler).toBe('euler_flowmatch_shift8');
+  });
+});
+
+describe('dynamic BaseSpec hydration (hrp.3)', () => {
+  // A base the JS has NEVER heard of: identical payload shape to the real
+  // /api/v2/models/bases rows. If any frontend change reintroduces hardcoded
+  // per-base logic, these tests fail without touching this fixture.
+  const ACME_SPECS = [
+    {
+      id: 'acme', label: 'Acme Diffusion', badge_label: 'ACME',
+      install_hint: 'Acme models need the Acme license accepted first.',
+      name_patterns: ['acme'], default_steps: 30, default_cfg: 5.0,
+      variant_defaults: [{ substring: 'turbo', steps: 6, cfg: 0.0 }],
+      capabilities: { resolutionStep: 16, preview: null, schedulerSwap: false,
+        stepCallback: true, compel: false, cfgRescale: false, img2img: false,
+        loras: false, merges: false, quantization: true },
+    },
+    ...API_BASE_SPECS,
+  ];
+
+  it('capabilities + labels come from the injected spec', () => {
+    window.setBaseSpecs(ACME_SPECS);
+    expect(window.baseCapabilities('acme').resolutionStep).toBe(16);
+    expect(window.baseCapabilities('acme').quantization).toBe(true);
+    const c = window.app();
+    expect(c.baseLabel('acme')).toBe('ACME');
+    c.hfInstall.base = 'acme';
+    expect(c.installBaseHint()).toBe('Acme models need the Acme license accepted first.');
+    c.hfInstall.base = 'sd-1';
+    expect(c.installBaseHint()).toBe('');
+  });
+
+  it('guessBaseFromId matches the injected name_patterns', () => {
+    window.setBaseSpecs(ACME_SPECS);
+    const c = window.app();
+    expect(c._guessBaseFromId('Some-Acme-Model-v1')).toBe('acme');
+    // acme is checked first, ahead of the generic fallbacks
+    expect(window.guessBaseFromId('acme-2-xl')).toBe('acme');
+  });
+
+  it('_onModelKeyChange applies injected sampling defaults + resolution step', () => {
+    window.setBaseSpecs(ACME_SPECS);
+    const c = window.app();
+    c.availableBases = window.getBaseSpecs();
+    expect(c.availableBases.map(b => b.id)[0]).toBe('acme');
+
+    // variant default wins when the model name contains its substring
+    c.models = [{ key: 'a1', base: 'acme', name: 'Acme-Turbo-Lite' }];
+    c.modelKey = 'a1'; c.steps = 20; c.cfg = 7.5; c.sampler = 'dpmpp_2m';
+    c._onModelKeyChange();
+    expect(c.steps).toBe(6);
+    expect(c.cfg).toBe(0.0);
+    expect(c.resolutionStep).toBe(16);
+    expect(c.sampler).toBe('euler_flowmatch_dynshift');
+
+    // otherwise the base's plain defaults
+    c.models = [{ key: 'a2', base: 'acme', name: 'Acme Base' }];
+    c.modelKey = 'a2'; c.steps = 20; c.cfg = 7.5;
+    c._onModelKeyChange();
+    expect(c.steps).toBe(30);
+    expect(c.cfg).toBe(5.0);
+
+    // an unknown base keeps the user's values
+    c.models = [{ key: 'z', base: 'not-hydrated', name: 'X' }];
+    c.modelKey = 'z'; c.steps = 21; c.cfg = 6.5;
+    c._onModelKeyChange();
+    expect(c.steps).toBe(21);
+    expect(c.cfg).toBe(6.5);
   });
 });
 

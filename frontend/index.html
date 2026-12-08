@@ -285,7 +285,7 @@
             </div>
             <div class="field">
               <label class="field-label">CFG</label>
-              <input type="number" x-model.number="cfg" step="0.5" min="1" max="30">
+              <input type="number" x-model.number="cfg" step="0.5" min="0" max="30">
             </div>
           </div>
 
@@ -1407,21 +1407,11 @@
             <div class="field" style="flex:1">
               <label class="field-label">Base</label>
               <select x-model="hfInstall.base" :disabled="hfInstall.pending">
-                <option value="sd-1">SD 1.x</option>
-                <option value="sd-2">SD 2.x</option>
-                <option value="sdxl">SDXL</option>
-                <option value="sana">SANA</option>
-                <option value="krea2">Krea 2</option>
-                <option value="openmoss">MOSS-Image (OpenMOSS)</option>
+                <template x-for="b in availableBases" :key="b.id">
+                  <option :value="b.id" x-text="b.label"></option>
+                </template>
               </select>
-              <p class="hint" style="margin-top:4px" x-show="hfInstall.base === 'krea2'">
-                Krea 2 repos are gated by the Krea Community License: accept it on the
-                model page and paste an HF token.
-              </p>
-              <p class="hint" style="margin-top:4px" x-show="hfInstall.base === 'openmoss'">
-                MOSS-Image ships custom Python that this app executes locally; only
-                install from OpenMOSS official sources.
-              </p>
+              <p class="hint" style="margin-top:4px" x-show="installBaseHint()" x-text="installBaseHint()"></p>
             </div>
             <div class="field" style="flex:1" x-show="baseCapabilities(hfInstall.base).quantization">
               <label class="field-label">Quantization</label>
