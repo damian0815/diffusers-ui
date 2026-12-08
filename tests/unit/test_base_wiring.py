@@ -1,12 +1,14 @@
-"""Wiring of the krea2/openmoss bases (beads diffusers-ui-004.1 / -2e7.1):
-the bases are legal registry values, quantization values are validated against
-the shared set (diffusers-ui-2e7.8), openmoss accepts int8/int4 while krea2's
-temporary guard stays until 004.8 lands, and the loader raises a placeholder
-error only for the still-unwired base."""
+"""Wiring of the krea2/openmoss bases (beads diffusers-ui-004.1 / -2e7.1,
+generic loader from diffusers-ui-hrp.2): the bases are legal registry values,
+quantization values are validated against the shared set plus the BaseSpec
+capability row, both bases accept int8/int4 and load through the ONE generic
+modern loader."""
+
 import pytest
 from unittest.mock import AsyncMock, MagicMock
 
 from backend.domain import ModelEntry, QueueItem, VALID_QUANTIZATIONS, make_params
+from backend.model_registry import loader as loader_module
 from backend.model_registry.loader import PipelineLoader, PipelineLoadError
 from backend.model_registry.registry import (
     ModelRegistry,
@@ -17,6 +19,7 @@ from backend.pipeline.capabilities import CAPABILITIES
 from backend.pipeline.worker import PipelineWorker
 
 NEW_BASES = ["krea2", "openmoss"]
+NON_QUANTIZABLE_BASES = ["sd-1", "sd-2", "sdxl"]
 
 
 @pytest.fixture
@@ -52,35 +55,42 @@ def test_merge_rejects_new_bases(registry, base):
         registry.add_merge("Blend", [("k1", 1.0), ("k2", 1.0)])
 
 
-# ── quantization validation: shared value set + remaining krea2 guard ──────
-# (2e7.8 landed the openmoss loader branch and replaced its guard entry with
-# the shared VALID_QUANTIZATIONS check; krea2's guard stays until 004.8.)
+# ── quantization validation: shared value set + capability row ─────────────
+# (2e7.8 landed the openmoss loader branch and the shared VALID_QUANTIZATIONS
+# check; diffusers-ui-hrp.2 replaced the temporary krea2 pending-bead guard with
+# a permanent BaseSpec capability.quantization check.)
 
+@pytest.mark.parametrize("base", NEW_BASES)
 @pytest.mark.parametrize("quant", ["int8", "int4"])
-def test_register_accepts_quantization_for_openmoss(registry, tmp_path, quant):
-    entry = registry.register_new(name="M", base="openmoss", source="a/b",
+def test_register_accepts_quantization_for_modern_bases(registry, tmp_path, base, quant):
+    entry = registry.register_new(name="M", base=base, source="a/b",
                                   source_type="hf_repo_id", quantization=quant)
     reloaded = ModelRegistry(tmp_path / "models.json")
     assert reloaded.get(entry.key).quantization == quant
 
 
+@pytest.mark.parametrize("base", NEW_BASES)
 @pytest.mark.parametrize("quant", ["int8", "int4"])
-def test_update_quantization_accepts_openmoss(registry, quant):
-    entry = registry.register_new(name="M", base="openmoss", source="a/b",
+def test_update_quantization_accepts_modern_bases(registry, base, quant):
+    entry = registry.register_new(name="M", base=base, source="a/b",
                                   source_type="hf_repo_id")
     got = registry.update_quantization(entry.key, quant)
     assert got.quantization == quant
 
 
-def test_register_rejects_pending_quantization_krea2(registry):
-    with pytest.raises(QuantizationNotSupportedError) as excinfo:
-        registry.register_new(name="M", base="krea2", source="a/b",
-                              source_type="hf_repo_id", quantization="int8")
-    assert "004.8" in str(excinfo.value)
+@pytest.mark.parametrize("base", NON_QUANTIZABLE_BASES)
+@pytest.mark.parametrize("quant", ["int8", "int4"])
+def test_register_rejects_quantization_when_capability_false(registry, base, quant):
+    """sd-1/sd-2/sdxl have capabilities.quantization=False → int8/int4 rejected."""
+    assert CAPABILITIES[base].quantization is False
+    with pytest.raises(QuantizationNotSupportedError):
+        registry.register_new(name="M", base=base, source="a/b",
+                              source_type="hf_repo_id", quantization=quant)
 
 
-def test_update_quantization_rejects_pending_krea2(registry):
-    entry = registry.register_new(name="M", base="krea2", source="a/b",
+@pytest.mark.parametrize("base", NON_QUANTIZABLE_BASES)
+def test_update_quantization_rejects_when_capability_false(registry, base):
+    entry = registry.register_new(name="M", base=base, source="a/b",
                                   source_type="hf_repo_id")
     with pytest.raises(QuantizationNotSupportedError):
         registry.update_quantization(entry.key, "int4")
@@ -113,12 +123,24 @@ def test_update_quantization_nonexistent_raises(registry, base):
         registry.update_quantization("missing", "int8")
 
 
-# ── loader placeholder guards (before the loader beads land) ───────────────
+# ── loader dispatch: both modern bases route to the generic loader ─────────
 
-def test_loader_placeholder_raises_krea2():
-    entry = make_base_entry("x", "krea2")
-    with pytest.raises(PipelineLoadError, match="krea2"):
-        PipelineLoader().load(entry)
+@pytest.mark.parametrize("base", NEW_BASES)
+def test_loader_dispatches_modern_bases(base, monkeypatch):
+    """krea2 and openmoss both go through _load_modern_pipeline (no per-base
+    function, no placeholder error)."""
+    seen = {}
+
+    def fake(entry, spec):
+        seen["base"] = entry.base
+        seen["spec_id"] = spec.id
+        return MagicMock()
+
+    monkeypatch.setattr(loader_module, "_load_modern_pipeline", fake)
+    entry = make_base_entry("x", base)
+    pipe = PipelineLoader().load(entry)
+    assert pipe is not None
+    assert seen == {"base": base, "spec_id": base}
 
 
 # ── worker capability guard fails img2img/LoRA requests BEFORE loading ─────

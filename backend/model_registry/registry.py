@@ -5,6 +5,7 @@ from pathlib import Path
 
 from backend.domain import ModelEntry, MergeComponent, VALID_QUANTIZATIONS
 from backend.model_registry.bases import BASE_SPECS
+from backend.pipeline.capabilities import capabilities_for
 
 
 class ModelNotFoundError(Exception):
@@ -27,40 +28,32 @@ class ModelMergeError(ValueError):
 
 class QuantizationNotSupportedError(ValueError):
     """Raised when a quantization setting is not a recognized value
-    (VALID_QUANTIZATIONS) or is registered for a base whose loader does not
-    honor it yet. API maps it to a 400."""
-
-
-# TEMPORARY (krea2 wiring bead): this base's loader implements int8/int4 in the
-# epic's "Quantized loading" child bead. Until that lands, registering/updating
-# such an entry with a quant setting must fail loudly rather than load silently
-# unquantized. openmoss's entry was removed by diffusers-ui-2e7.8, which landed
-# the loader branch and this module's shared VALID_QUANTIZATIONS validation.
-_PENDING_QUANTIZATION_BEADS: dict[str, str] = {
-    "krea2": "diffusers-ui-004.8",
-}
+    (VALID_QUANTIZATIONS) or is registered for a base whose capability row
+    does not honor it. API maps it to a 400."""
 
 
 def _validate_quantization(base: str, quantization: str | None) -> None:
-    """Shared registry gate (created by diffusers-ui-2e7.8; 004.8 reuses it).
+    """Shared registry gate (created by diffusers-ui-2e7.8; the temporary
+    pending-bead guard was replaced by the BaseSpec capability check in
+    diffusers-ui-hrp.2).
 
     Two checks, in this order:
     1. VALUE check for EVERY base: only VALID_QUANTIZATIONS members pass, so
        bogus strings ('fp8', 'INT4', ...) can never register and then silently
        load unquantized.
-    2. PENDING-BASE check: bases still waiting on their quantized-loading bead
-       reject any non-None quantization with the bead id that will remove it.
+    2. CAPABILITY check: bases whose BaseSpec capabilities row says
+       quantization=False reject any non-None quantization.
     """
     if quantization not in VALID_QUANTIZATIONS:
         raise QuantizationNotSupportedError(
             f"{quantization!r} is not a valid quantization setting — choose "
             f"'int8' or 'int4', or leave it unset (null)."
         )
-    if quantization is not None and base in _PENDING_QUANTIZATION_BEADS:
+    if quantization is not None and not capabilities_for(base).quantization:
         raise QuantizationNotSupportedError(
-            f"Quantized ({quantization!r}) loading is not implemented for base "
-            f"{base!r} yet — it arrives in {_PENDING_QUANTIZATION_BEADS[base]} "
-            f"(quantized loading). Register unquantized for now."
+            f"Quantized ({quantization!r}) loading is not supported for base "
+            f"{base!r} (capabilities.quantization is False). Register "
+            f"unquantized for now."
         )
 
 

@@ -612,7 +612,11 @@ class PipelineWorker:
                 raise GenerationCancelled()
 
             step_counter["n"] += 1
-            if step_counter["n"] % settings.preview_every_n_steps == 0:
+            # preview_variant None => this base's latent space has no decoder
+            # here (e.g. krea2/zimage 16-ch). The step callback still runs so
+            # cancellation stays per-step, but decoding is skipped entirely.
+            if (preview_variant is not None
+                    and step_counter["n"] % settings.preview_every_n_steps == 0):
                 # ------------------------------------------------------------------
                 # USE_PRED_ORIGINAL_SAMPLE block (disabled by default).
                 # When enabled, prefer the scheduler's denoised estimate over the

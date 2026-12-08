@@ -190,7 +190,12 @@ def test_quantized_load_passes_pipeline_level_bnb_config(capture_cuda, quant, ba
     pqc = capture_cuda["kwargs"]["quantization_config"]
     assert isinstance(pqc, PipelineQuantizationConfig)
     assert pqc.quant_backend == backend
-    assert pqc.quant_kwargs == {flag: True}
+    # int4 is NF4 with bf16 compute (generic modern loader, diffusers-ui-hrp.2)
+    expected = {flag: True}
+    if quant == "int4":
+        expected |= {"bnb_4bit_quant_type": "nf4",
+                     "bnb_4bit_compute_dtype": torch.bfloat16}
+    assert pqc.quant_kwargs == expected
     # exactly the two big components; the VAE must never be quantized
     assert pqc.components_to_quantize == ["transformer", "text_encoder"]
     # the per-module dtype recipe survives the quantized load unchanged

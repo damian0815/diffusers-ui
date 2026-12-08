@@ -88,8 +88,9 @@ class BaseSpec:
 
 # Ordered newest / most-specific first — see module docstring.
 BASE_SPECS: dict[str, BaseSpec] = {
-    # krea2 — quantization stays False until the generic modern loader lands
-    # (diffusers-ui-hrp.2 flips this row + the JS mirror via the API).
+    # krea2 — loads through the generic modern loader (diffusers-ui-hrp.2):
+    # int8/int4 quantization of transformer + text_encoder is supported on day
+    # one, so the capability row matches openmoss's (Gated license access aside).
     "krea2": BaseSpec(
         id="krea2",
         label="Krea 2",
@@ -101,7 +102,7 @@ BASE_SPECS: dict[str, BaseSpec] = {
         capabilities=BaseCapabilities(
             resolution_step=16, preview_variant=None, scheduler_swap=False, step_callback=True,
             compel=False, cfg_rescale=False, fp16_autocast=False, img2img=False, loras=False,
-            merges=False, quantization=False,
+            merges=False, quantization=True,
         ),
         class_names=("Krea2Pipeline",),
         name_patterns=("krea",),
@@ -110,6 +111,11 @@ BASE_SPECS: dict[str, BaseSpec] = {
         variant_defaults=(VariantDefault("turbo", 8, 0.0),),
         loader_kind="modern",
         dtype="bfloat16",
+        quantizable_components=("transformer", "text_encoder"),
+        load_error_hint=(
+            "Krea 2 repos are gated by the Krea Community License: accept it on "
+            "the model page and paste an HF token (hf_api_key)."
+        ),
     ),
     "openmoss": BaseSpec(
         id="openmoss",
