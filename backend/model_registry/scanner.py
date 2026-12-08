@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 
 from backend.domain import ModelEntry
+from backend.model_registry.bases import BASE_SPECS
 
 LORA_WEIGHTS_FILENAME = "pytorch_lora_weights.safetensors"
 
@@ -125,20 +126,25 @@ def _looks_like_pipeline(path: Path) -> bool:
     return (path / "model_index.json").exists()
 
 
-# Custom-pipeline repos that ship their loader as remote code inside the repo.
-# The .py file signature is STRONGER than any class-name string (MOSS-Image's
-# index may not name a diffusers-known class), so it is checked first.
+# Detection rules are declared per-base in backend/model_registry/bases.py and
+# projected into the lookup tables below. BASE_SPECS is ordered
+# newest/most-specific first, which preserves the old hand-written ordering
+# guarantees:
+#   - file signatures are STRONGER than any class-name string (MOSS-Image's
+#     index may not name a diffusers-known class), so they are checked first;
+#   - explicit class names stay ahead of the "transformer" sana heuristic
+#     (Krea 2 and MOSS-Image both carry a transformer component and would
+#     otherwise be silently classified as sana).
 _PIPELINE_FILE_SIGNATURES: dict[str, str] = {
-    "pipeline_moss_image.py": "openmoss",
+    fname: spec.id
+    for spec in BASE_SPECS.values()
+    for fname in spec.file_signatures
 }
 
-# model_index.json `_class_name` values that identify the base directly.
-# Newest/most specific first; keep ahead of the "transformer" sana heuristic
-# below (Krea 2 and MOSS-Image both carry a transformer component and would
-# otherwise be silently classified as sana).
 _CLASS_NAME_BASES: dict[str, str] = {
-    "Krea2Pipeline": "krea2",
-    "MOSSImagePipeline": "openmoss",
+    class_name: spec.id
+    for spec in BASE_SPECS.values()
+    for class_name in spec.class_names
 }
 
 
@@ -189,19 +195,14 @@ def _detect_base(pipeline_dir: Path) -> str:
 def _guess_base_from_name(name: str) -> str:
     """Fallback heuristic: guess the model base from the name/repo-id.
 
-    Newest/most-specific checks first — keep the custom-base checks above the
-    sana/xl substring guesses so future bases cannot be swallowed by them.
+    Loops over BASE_SPECS in their declared specificity order (newest /
+    most-specific first) checking each base's ``name_patterns`` substrings —
+    keep the custom-base specs above the sana/xl substring guesses so future
+    bases cannot be swallowed by them. ``sd-1`` is the fallback.
     """
     name_lower = name.lower()
-    if "krea" in name_lower:
-        return "krea2"
-    if "moss" in name_lower:
-        return "openmoss"
-    if "sana" in name_lower:
-        return "sana"
-    if "xl" in name_lower or "sdxl" in name_lower:
-        return "sdxl"
-    if "2.0" in name_lower or "2-" in name_lower or "sd2" in name_lower:
-        return "sd-2"
+    for spec in BASE_SPECS.values():
+        if any(pat in name_lower for pat in spec.name_patterns):
+            return spec.id
     return "sd-1"
 

@@ -4,6 +4,7 @@ from dataclasses import asdict
 from pathlib import Path
 
 from backend.domain import ModelEntry, MergeComponent, VALID_QUANTIZATIONS
+from backend.model_registry.bases import BASE_SPECS
 
 
 class ModelNotFoundError(Exception):
@@ -97,12 +98,21 @@ class ModelRegistry:
         vae_tiling: bool = False,
         use_compel: bool = True,
     ) -> ModelEntry:
-        """Create a new entry with a generated UUID key and register it."""
+        """Create a new entry with a generated UUID key and register it.
+
+        Raises ValueError for bases unknown to the BaseSpec registry (API
+        maps it to HTTP 400), so base validity lives in exactly one place.
+        """
+        if base not in BASE_SPECS:
+            raise ValueError(
+                f"Unknown model base {base!r} — known bases: "
+                f"{', '.join(BASE_SPECS)}"
+            )
         _validate_quantization(base, quantization)
         entry = ModelEntry(
             key=str(uuid.uuid4()),
             name=name,
-            base=base,  # type: ignore[arg-type]
+            base=base,
             source=source,
             source_type=source_type,  # type: ignore[arg-type]
             hf_api_key=hf_api_key,

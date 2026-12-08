@@ -109,6 +109,8 @@ async def install_model(source: str, body: InstallBody, request: Request):
         )
     except QuantizationNotSupportedError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
+    except ValueError as exc:  # unknown base (registry BASE_SPECS validation)
+        raise HTTPException(status_code=400, detail=str(exc))
     return _entry_to_dict(entry, registry)
 
 

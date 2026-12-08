@@ -29,10 +29,11 @@ def test_row_reproduces_legacy_flags(base):
 
 
 def test_table_covers_every_domain_base():
-    from backend.domain import ModelEntry
-    import typing
-    declared = set(typing.get_args(ModelEntry.__dataclass_fields__["base"].type))
-    assert declared == set(CAPABILITIES)
+    from backend.model_registry.bases import BASE_SPECS
+    assert set(BASE_SPECS) == set(CAPABILITIES)
+    for base, spec in BASE_SPECS.items():
+        assert spec.id == base
+        assert CAPABILITIES[base] is spec.capabilities
 
 
 def test_bogus_base_raises():

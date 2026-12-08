@@ -157,7 +157,10 @@ VALID_QUANTIZATIONS: set[str | None] = {None, "int8", "int4"}
 class ModelEntry:
     key: str                             # stable UUID, generated on first registration
     name: str                            # user-facing label
-    base: Literal['sd-1', 'sd-2', 'sdxl', 'sana', 'krea2', 'openmoss']
+    # Legal values are the ids in backend/model_registry/bases.py BASE_SPECS —
+    # validated in ModelRegistry.register_new(), not a hardcoded Literal, so
+    # adding a base never touches this file.
+    base: str
     source: str                          # HF repo ID ("stabilityai/...") or absolute local path
     source_type: Literal['hf_repo_id', 'local_path']
     hf_api_key: str | None = None        # stored only if user provided one
