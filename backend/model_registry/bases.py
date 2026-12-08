@@ -149,6 +149,29 @@ BASE_SPECS: dict[str, BaseSpec] = {
             "hf_api_key."
         ),
     ),
+    # zimage — added as the epic's proof that ONE declarative entry is enough
+    # (diffusers-ui-hrp.4): detection, install/validation, UI defaults, worker
+    # capabilities, and int8/int4 quantization all fall out of this row alone.
+    "zimage": BaseSpec(
+        id="zimage",
+        label="Z-Image",
+        badge_label="Z-Image",
+        # Apache 2.0, ungated — no install hint needed.
+        capabilities=BaseCapabilities(
+            resolution_step=16, preview_variant=None, scheduler_swap=False, step_callback=True,
+            compel=False, cfg_rescale=False, fp16_autocast=False, img2img=False, loras=False,
+            merges=False, quantization=True,
+        ),
+        class_names=("ZImagePipeline",),
+        name_patterns=("z-image", "zimage", "z_image"),
+        default_steps=28,
+        default_cfg=4.0,
+        # Official Tongyi-MAI/Z-Image-Turbo model card: 9 steps, guidance 0.0.
+        variant_defaults=(VariantDefault("turbo", 9, 0.0),),
+        loader_kind="modern",
+        dtype="bfloat16",
+        quantizable_components=("transformer", "text_encoder"),
+    ),
     "sana": BaseSpec(
         id="sana",
         label="SANA",

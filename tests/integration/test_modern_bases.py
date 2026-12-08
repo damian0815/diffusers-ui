@@ -1,0 +1,461 @@
+"""Parametrized contract suite for EVERY loader_kind == "modern" base
+(diffusers-ui-hrp.4). The suite is driven entirely by the BaseSpec rows:
+install/scan/quantization/worker-generation/cancel/resubmit contracts are
+verified for openmoss, krea2, zimage — and automatically for any future
+modern base added to BASE_SPECS. No real model downloads anywhere:
+from_pretrained is monkeypatched and the pipelines are spec-shaped fakes.
+"""
+import asyncio
+import contextlib
+import json
+import time
+
+import pytest
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
+
+import torch
+from PIL import Image as PILImage
+
+from diffusers import DiffusionPipeline
+
+from backend.config import settings
+from backend.domain import ItemStatus, ModelEntry, QueueItem, make_params
+from backend.model_registry.bases import all_base_specs, spec_for, spec_to_public_dict
+from backend.model_registry.loader import PipelineLoader, PipelineLoadError
+from backend.pipeline.worker import PipelineWorker
+
+MODERN_SPECS = [s for s in all_base_specs() if s.loader_kind == "modern"]
+MODERN_IDS = [s.id for s in MODERN_SPECS]
+
+
+# ── spec-driven fake pipeline ──────────────────────────────────────────────
+
+class ContractScheduler:
+    def __init__(self, num_steps: int = 4):
+        self.timesteps = list(range(num_steps))
+        self.config = {"class_name": "ContractScheduler"}
+
+    @classmethod
+    def from_config(cls, config, **kwargs):
+        return cls()
+
+    def set_timesteps(self, num_inference_steps=None, device=None, **kwargs):
+        self.timesteps = list(range(num_inference_steps or len(self.timesteps)))
+
+    def step(self, model_output, timestep, sample, **kwargs):
+        return SimpleNamespace(prev_sample=sample)
+
+
+class ContractPipeline:
+    """Minimal modern DiT pipeline enforcing its BaseSpec's contract the way
+    the real Krea2 / MOSS-Image / Z-Image pipelines do:
+
+    * __call__ kwarg allow-list — SD-era knobs the repo rejects raise TypeError
+    * width/height must be multiples of capabilities.resolution_step
+    * the per-step hook is callback_on_step_end iff capabilities.step_callback,
+      otherwise scheduler.step is the only hook point (cancel wrapper path)
+    """
+
+    def __init__(self, spec):
+        self.spec = spec
+        caps = spec.capabilities
+        self.allowed = {
+            "prompt", "negative_prompt", "width", "height",
+            "num_inference_steps", "guidance_scale", "generator",
+        }
+        if caps.step_callback:
+            self.allowed |= {"callback_on_step_end",
+                             "callback_on_step_end_tensor_inputs"}
+        self.scheduler = ContractScheduler()
+        self.last_kwargs: dict | None = None
+        self.mid_run = None          # callable(step_index) — test hook
+
+    def __call__(self, **kwargs):
+        extra = set(kwargs) - self.allowed
+        if extra:
+            raise TypeError(
+                "__call__() got unexpected keyword arguments: "
+                f"{sorted(extra)}"
+            )
+        step = self.spec.capabilities.resolution_step
+        for dim in ("width", "height"):
+            if kwargs.get(dim, 0) % step:
+                raise ValueError(f"{dim} must be a multiple of {step}")
+        self.last_kwargs = kwargs
+        self.scheduler.set_timesteps(kwargs.get("num_inference_steps"))
+        cb = kwargs.get("callback_on_step_end")
+        latents = torch.zeros(1, 16, 8, 8)
+        for i, t in enumerate(self.scheduler.timesteps):
+            if self.mid_run is not None:
+                self.mid_run(i)
+            if cb is not None:
+                cb(self, i, t, {"latents": latents})
+            else:
+                # the worker's cancel wrapper (step_callback=False) rides here
+                latents = self.scheduler.step(None, t, latents).prev_sample
+        gen = kwargs.get("generator")
+        n_images = len(gen) if isinstance(gen, (list, tuple)) else 1
+        return SimpleNamespace(images=[
+            PILImage.new("RGB", (kwargs["width"], kwargs["height"]), "white")
+            for _ in range(n_images)
+        ])
+
+
+def _bare_worker(tmp_path, monkeypatch, spec, pipeline=None):
+    """PipelineWorker with mocked queue/registry/loader/broadcaster (no DB,
+    no GPU) — same harness as test_base_wiring / test_openmoss_worker."""
+    monkeypatch.setattr(settings, "images_dir", tmp_path / "images")
+    monkeypatch.setattr(settings, "thumbnails_dir", tmp_path / "images" / "thumbs")
+    worker = PipelineWorker(
+        queue=MagicMock(), registry=MagicMock(),
+        loader=MagicMock(), broadcaster=MagicMock(),
+        session_factory=None, default_board_id=None,
+    )
+    for name in ("mark_failed", "mark_processing", "mark_completed", "mark_cancelled"):
+        setattr(worker._queue, name, AsyncMock())
+    worker._broadcaster.broadcast_event = AsyncMock()
+    worker._broadcaster.broadcast = AsyncMock()
+    entry = ModelEntry(key="mk", name=f"{spec.id} model", base=spec.id,
+                       source="org/repo", source_type="hf_repo_id")
+    worker._registry.get.return_value = entry
+    worker._loader.load.return_value = pipeline or ContractPipeline(spec)
+    return worker
+
+
+def _item(**overrides) -> QueueItem:
+    return QueueItem(params=make_params(model_key="mk", **overrides))
+
+
+# ── the suite must actually cover the known modern bases ──────────────────
+
+def test_suite_covers_all_known_modern_bases():
+    assert {"krea2", "openmoss", "zimage"} <= set(MODERN_IDS)
+
+
+def test_zimage_is_a_pure_decl_entry():
+    """The epic's proof: zimage needed ZERO other production files."""
+    z = spec_for("zimage")
+    assert z.loader_kind == "modern"
+    assert z.class_names == ("ZImagePipeline",)
+    assert z.variant_defaults[0].substring == "turbo"
+    public = spec_to_public_dict(z)
+    assert public["capabilities"]["resolutionStep"] == 16
+    assert public["capabilities"]["quantization"] is True
+
+
+# ── worker generation contract (per modern base) ──────────────────────────
+
+@pytest.mark.parametrize("spec", MODERN_SPECS, ids=MODERN_IDS)
+async def test_generation_call_contract(tmp_path, monkeypatch, spec):
+    caps = spec.capabilities
+    pipe = ContractPipeline(spec)
+    worker = _bare_worker(tmp_path, monkeypatch, spec, pipe)
+
+    # preview must never be attempted for bases without a TAESD variant
+    preview_calls: list = []
+    monkeypatch.setattr(
+        "backend.pipeline.worker.latents_to_preview_image",
+        lambda *a, **k: preview_calls.append(a),
+    )
+
+    item = _item(width=500, height=600, steps=4, sampler="euler_a",
+                 cfg=0.0, prediction_type="v_prediction",
+                 cfg_rescale_multiplier=0.7)
+    item.status = ItemStatus.PROCESSING
+    oom = await worker._run_batch([item])
+    assert oom is False
+
+    kw = pipe.last_kwargs
+    assert kw["width"] % caps.resolution_step == 0
+    assert kw["height"] % caps.resolution_step == 0
+    assert (kw["width"], kw["height"]) == (496, 608)   # rounded from 500x600
+    # cfg=0.0 (Turbo convention) is forwarded UNCHANGED — never clamped
+    assert kw["guidance_scale"] == 0.0
+    assert kw["num_inference_steps"] == 4
+    # raw string prompts (compel=False on every modern base)
+    assert isinstance(kw["prompt"], str)
+    assert "prompt_embeds" not in kw
+    # guidance_rescale absent (cfg_rescale=False)
+    assert "guidance_rescale" not in kw
+    # callback_on_step_end present iff step_callback
+    assert ("callback_on_step_end" in kw) is caps.step_callback
+    # preview_variant None => the (hrp.2-guarded) decode path is dead code here
+    assert preview_calls == []
+    # scheduler_swap=False => serialized scheduler untouched
+    worker._queue.mark_completed.assert_awaited_once()
+
+
+@pytest.mark.parametrize("spec", MODERN_SPECS, ids=MODERN_IDS)
+async def test_scheduler_never_swapped(tmp_path, monkeypatch, spec):
+    pipe = ContractPipeline(spec)
+    worker = _bare_worker(tmp_path, monkeypatch, spec, pipe)
+    sched_id = id(pipe.scheduler)
+    item = _item(sampler="dpmpp_2m")
+    item.status = ItemStatus.PROCESSING
+    await worker._run_batch([item])
+    assert id(pipe.scheduler) == sched_id
+
+
+@pytest.mark.parametrize("spec", MODERN_SPECS, ids=MODERN_IDS)
+async def test_img2img_and_loras_fail_fast_before_load(tmp_path, monkeypatch, spec):
+    worker = _bare_worker(tmp_path, monkeypatch, spec)
+    for kwargs, needle in (({"init_image": "src.png"}, "img2img"),
+                           ({"lora_keys": ["a.safetensors"]}, "LoRA")):
+        item = _item(**kwargs)
+        oom = await worker._run_batch([item])
+        assert oom is False
+        worker._loader.load.assert_not_called()
+        error = worker._queue.mark_failed.await_args.args[1]
+        assert needle in error and spec.id in error
+        worker._queue.mark_failed.reset_mock()
+        worker._loader.load.reset_mock()
+
+
+@pytest.mark.parametrize("spec", MODERN_SPECS, ids=MODERN_IDS)
+async def test_inflight_cancel_marks_item_cancelled(tmp_path, monkeypatch, spec):
+    """Cancellation stays active per-step on BOTH hook styles: the
+    callback_on_step_end check (step_callback=True) and the temporary
+    scheduler.step wrapper (step_callback=False)."""
+    pipe = ContractPipeline(spec)
+    worker = _bare_worker(tmp_path, monkeypatch, spec, pipe)
+
+    def poke(i: int):
+        if i >= 2:
+            worker._cancel_event.set()
+
+    pipe.mid_run = poke
+    original_step = pipe.scheduler.step
+
+    item = _item(steps=8)
+    item.status = ItemStatus.PROCESSING
+    oom = await worker._run_batch([item])
+    assert oom is False
+
+    worker._queue.mark_cancelled.assert_awaited_once()
+    events = [c.args[0] for c in worker._broadcaster.broadcast_event.await_args_list]
+    assert "queue_item_cancelled" in events
+    # the scheduler.step wrapper must never leak
+    assert pipe.scheduler.step.__func__ is original_step.__func__
+
+
+# ── loader quantization contract (mocked from_pretrained, no GPU) ─────────
+
+@pytest.fixture
+def capture_pretrained(monkeypatch):
+    calls: dict = {"count": 0, "kwargs": None, "pipeline": None}
+
+    def fake_from_pretrained(source, **kwargs):
+        calls["count"] += 1
+        calls["kwargs"] = kwargs
+        calls["pipeline"] = SimpleNamespace(
+            scheduler=ContractScheduler(),
+            vae=SimpleNamespace(enable_tiling=MagicMock()),
+            to=MagicMock(return_value=None),
+        )
+        return calls["pipeline"]
+
+    monkeypatch.setattr(DiffusionPipeline, "from_pretrained",
+                        staticmethod(fake_from_pretrained))
+    return calls
+
+
+@pytest.mark.parametrize("spec", MODERN_SPECS, ids=MODERN_IDS)
+def test_int4_quantized_load_contract_on_cuda(spec, capture_pretrained, monkeypatch):
+    from diffusers.quantizers import PipelineQuantizationConfig
+
+    monkeypatch.setattr(settings, "device", "cuda")
+    entry = ModelEntry(key=f"{spec.id}-q", name="Q", base=spec.id,
+                       source="org/repo", source_type="hf_repo_id",
+                       quantization="int4")
+    PipelineLoader().load(entry)
+
+    kw = capture_pretrained["kwargs"]
+    pqc = kw["quantization_config"]
+    assert isinstance(pqc, PipelineQuantizationConfig)
+    assert pqc.quant_backend == "bitsandbytes_4bit"
+    assert pqc.quant_kwargs == {
+        "load_in_4bit": True,
+        "bnb_4bit_quant_type": "nf4",
+        "bnb_4bit_compute_dtype": torch.bfloat16,
+    }
+    assert pqc.components_to_quantize == list(spec.quantizable_components)
+    assert "vae" not in pqc.components_to_quantize
+    assert kw["device_map"] == "balanced"
+    # bnb weights cannot be .to()-moved after load
+    capture_pretrained["pipeline"].to.assert_not_called()
+
+
+@pytest.mark.parametrize("spec", MODERN_SPECS, ids=MODERN_IDS)
+def test_quantized_load_requires_cuda(spec, capture_pretrained, monkeypatch):
+    monkeypatch.setattr(settings, "device", "mps")
+    entry = ModelEntry(key=f"{spec.id}-q", name="Q", base=spec.id,
+                       source="org/repo", source_type="hf_repo_id",
+                       quantization="int8")
+    with pytest.raises(PipelineLoadError, match="requires a CUDA device"):
+        PipelineLoader().load(entry)
+    assert capture_pretrained["count"] == 0
+
+
+# ── API contract (per modern base) ────────────────────────────────────────
+
+async def _wait_status(client, item_id: int, wanted: tuple[str, ...],
+                       timeout: float = 10.0) -> str:
+    deadline = time.perf_counter() + timeout
+    status = "?"
+    while time.perf_counter() < deadline:
+        resp = await client.get(f"/api/v1/queue/default/i/{item_id}")
+        status = resp.json()["status"]
+        if status in wanted:
+            return status
+        await asyncio.sleep(0.02)
+    return status
+
+
+@pytest.fixture
+async def modern_client(client, monkeypatch):
+    """API client whose loader serves one spec-driven ContractPipeline per
+    base and whose worker task actually runs (httpx ASGITransport skips the
+    app lifespan)."""
+    pipelines: dict[str, ContractPipeline] = {}
+
+    def fake_load(self, entry, vae_slicing=False):
+        pipe = pipelines.get(entry.base)
+        if pipe is None:
+            pipe = pipelines[entry.base] = ContractPipeline(spec_for(entry.base))
+        return pipe
+
+    monkeypatch.setattr(PipelineLoader, "load", fake_load)
+    worker = client._transport.app.state.worker
+    task = asyncio.create_task(worker.run())
+    try:
+        yield client, pipelines
+    finally:
+        await worker.stop()
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+
+
+@pytest.mark.parametrize("spec", MODERN_SPECS, ids=MODERN_IDS)
+async def test_bases_endpoint_lists_modern_base(client, spec):
+    resp = await client.get("/api/v2/models/bases")
+    assert resp.status_code == 200
+    rows = {b["id"]: b for b in resp.json()["bases"]}
+    assert spec.id in rows
+    assert rows[spec.id]["capabilities"] == spec_to_public_dict(spec)["capabilities"]
+
+
+@pytest.mark.parametrize("spec", MODERN_SPECS, ids=MODERN_IDS)
+async def test_install_roundtrip_both_source_types(client, spec, tmp_path):
+    hf = await client.post(
+        "/api/v2/models/install?source=org/modern-hf",
+        json={"name": f"{spec.id} HF", "base": spec.id, "source_type": "hf_repo_id"},
+    )
+    local_dir = tmp_path / f"{spec.id}-local"
+    local_dir.mkdir()
+    lp = await client.post(
+        f"/api/v2/models/install?source={local_dir}",
+        json={"name": f"{spec.id} local", "base": spec.id, "source_type": "local_path"},
+    )
+    assert hf.status_code == lp.status_code == 200
+    listing = (await client.get("/api/v2/models/")).json()["models"]
+    keys = {m["key"] for m in listing}
+    assert {hf.json()["key"], lp.json()["key"]} <= keys
+
+
+@pytest.mark.parametrize("spec", MODERN_SPECS, ids=MODERN_IDS)
+async def test_scan_detects_pipeline_without_sana_misdetection(client, spec, tmp_path):
+    """model_index.json carrying a "transformer" component must detect as the
+    spec's base (never the sana heuristic), via the spec's strongest signal."""
+    pipeline_dir = tmp_path / f"{spec.id}-ckpt"
+    pipeline_dir.mkdir()
+    index = {"_class_name": (spec.class_names[0] if spec.class_names
+                             else f"Unrelated{spec.id}"),
+             "transformer": ["custom", "Transformer2DModel"],
+             "vae": ["diffusers", "AutoencoderKL"],
+             "text_encoder": ["transformers", "TextModel"]}
+    (pipeline_dir / "model_index.json").write_text(json.dumps(index))
+    for fname in spec.file_signatures:
+        (pipeline_dir / fname).write_text("# shipped remote code\n")
+    if not spec.class_names and not spec.file_signatures:
+        # name-pattern fallback only: fold the first pattern into the dir name
+        renamed = tmp_path / f"{spec.name_patterns[0]}-model"
+        pipeline_dir.rename(renamed)
+
+    resp = await client.get(
+        "/api/v2/models/scan_local_dir", params={"path": str(tmp_path)})
+    assert resp.status_code == 200
+    candidates = [c for c in resp.json()["candidates"] if c["kind"] == "model"]
+    assert any(c["base"] == spec.id for c in candidates), \
+        f"{spec.id} not detected among {[(c['name'], c['base']) for c in candidates]}"
+
+
+@pytest.mark.parametrize("spec", MODERN_SPECS, ids=MODERN_IDS)
+@pytest.mark.parametrize("quant", ["int8", "int4"])
+async def test_quantization_registration_accepted(client, spec, quant):
+    resp = await client.post(
+        "/api/v2/models/install?source=org/q",
+        json={"name": "Q", "base": spec.id, "source_type": "hf_repo_id",
+              "quantization": quant},
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["quantization"] == quant
+    other = "int4" if quant == "int8" else "int8"
+    patched = await client.patch(f"/api/v2/models/{resp.json()['key']}",
+                                 json={"quantization": other})
+    assert patched.status_code == 200
+    assert patched.json()["quantization"] == other
+
+
+@pytest.mark.parametrize("spec", MODERN_SPECS, ids=MODERN_IDS)
+async def test_bogus_quantization_rejected(client, spec):
+    resp = await client.post(
+        "/api/v2/models/install?source=org/bad",
+        json={"name": "B", "base": spec.id, "source_type": "hf_repo_id",
+              "quantization": "fp8"},
+    )
+    assert resp.status_code == 400
+
+
+@pytest.mark.parametrize("spec", MODERN_SPECS, ids=MODERN_IDS)
+async def test_generate_cancel_resubmit_flow(modern_client, spec):
+    client, pipelines = modern_client
+    key = (await client.post(
+        "/api/v2/models/install?source=org/flow",
+        json={"name": f"{spec.id} F", "base": spec.id, "source_type": "hf_repo_id"},
+    )).json()["key"]
+
+    # in-flight cancel: sleep mid-run so the PUT lands during generation.
+    # Pre-create the pipeline (fake_load reuses it) so the hook is armed
+    # before the run starts.
+    pipe = pipelines.setdefault(spec.id, ContractPipeline(spec))
+
+    def slow(i: int):
+        if i == 0:
+            time.sleep(0.4)
+
+    pipe.mid_run = slow
+    item_id = (await client.post(
+        "/api/v1/queue/default/enqueue_batch",
+        json={"batch": {"prompt": "a cat", "negative_prompt": "", "seed": 7,
+                        "width": 500, "height": 600, "steps": 4, "cfg": 0.0,
+                        "cfg_rescale_multiplier": 0.0, "sampler": "euler",
+                        "model_key": key, "board_id": "test_board", "count": 1}},
+    )).json()["items"][0]["item_id"]
+    assert await _wait_status(client, item_id, ("processing",)) == "processing"
+    resp = await client.put("/api/v1/queue/default/cancel_current")
+    assert resp.status_code == 200
+    assert await _wait_status(client, item_id, ("cancelled",)) == "cancelled"
+    pipe.mid_run = None
+
+    # resubmit preserves cfg == 0.0 and the model key
+    new_id = (await client.post(
+        f"/api/v1/queue/default/i/{item_id}/resubmit")).json()["item_id"]
+    assert await _wait_status(client, new_id, ("completed",)) == "completed"
+    items = (await client.get("/api/v1/queue/default/")).json()["items"]
+    row = next(i for i in items if i["item_id"] == new_id)
+    assert row["cfg"] == 0.0
+    assert row["model_key"] == key
+    # and the pipeline actually saw snapped 16-multiples (shared for moderns)
+    assert pipe.last_kwargs["width"] % spec.capabilities.resolution_step == 0
