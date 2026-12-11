@@ -1478,7 +1478,7 @@
               <select class="quant-select"
                       x-show="!isInstalled(c) && c.kind !== 'lora' && baseCapabilities(c.base).quantization"
                       @change="c.quantization = $event.target.value"
-                      title="Quantization (requires bitsandbytes)">
+                      title="Quantization — INT8: TorchAO weight-only (SANA: bitsandbytes). INT4: bitsandbytes NF4. CUDA only.">
                 <option value="">No quantization</option>
                 <option value="int8">INT8 (8-bit)</option>
                 <option value="int4">INT4 (4-bit)</option>
@@ -1544,7 +1544,7 @@
                       x-show="baseCapabilities(m.base).quantization"
                       :value="m.quantization || ''"
                       @change="setModelQuantization(m.key, $event.target.value)"
-                      title="Quantization (requires bitsandbytes; reload model to apply)">
+                      title="Quantization — INT8: TorchAO weight-only (SANA: bitsandbytes). INT4: bitsandbytes NF4. CUDA only.; reload model to apply">
                 <option value="">None</option>
                 <option value="int8">INT8 (8-bit)</option>
                 <option value="int4">INT4 (4-bit)</option>

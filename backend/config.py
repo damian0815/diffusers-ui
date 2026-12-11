@@ -1,5 +1,6 @@
 from dataclasses import dataclass, field
 from pathlib import Path
+import os
 
 import torch
 
@@ -39,6 +40,17 @@ class Settings:
     preview_method: str = "taesd"
     device: str = field(default_factory=_detect_device)
     seed_device: str = 'cpu'
+    # Modern-base int8 (TorchAO) load mode on low-host-RAM boxes
+    # (diffusers-ui-jnh): without a device_map, diffusers materializes the
+    # full bf16 weights on CPU before quantizing (~23 GB host peak for
+    # Z-Image-Turbo), which the Linux OOM killer ends on ~16 GB-RAM rigs.
+    # "auto" (default) switches that load to an explicit all-CUDA device_map
+    # dispatch when MemAvailable is too low; "on"/"off" force the choice.
+    low_ram_int8_load: str = field(
+        default_factory=lambda: os.environ.get(
+            "DIFFUSERS_UI_LOW_RAM_INT8_LOAD", "auto"
+        )
+    )
 
     @property
     def dtype(self) -> torch.dtype:

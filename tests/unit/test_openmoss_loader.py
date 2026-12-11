@@ -179,7 +179,6 @@ def capture_cuda(capture, monkeypatch):
 
 
 @pytest.mark.parametrize("quant,backend,flag", [
-    ("int8", "bitsandbytes_8bit", "load_in_8bit"),
     ("int4", "bitsandbytes_4bit", "load_in_4bit"),
 ])
 def test_quantized_load_passes_pipeline_level_bnb_config(capture_cuda, quant, backend, flag):
@@ -214,6 +213,47 @@ def test_quantized_load_passes_pipeline_level_bnb_config(capture_cuda, quant, ba
     assert type(d) is diffusers.BitsAndBytesConfig and getattr(d, flag)
     assert type(t) is not diffusers.BitsAndBytesConfig and getattr(t, flag)
     assert pqc._resolve_quant_config(is_diffusers=True, module_name="vae") is None
+    # sacred scheduler reset still runs AFTER the quantized load
+    assert pipe.scheduler is not capture_cuda["scheduler_at_load"]
+    assert isinstance(pipe.scheduler, _FakeScheduler)
+
+
+def test_int8_quantized_load_uses_granular_torchao_mapping(capture_cuda, monkeypatch):
+    """diffusers-ui-mxv.1: int8 switched from bitsandbytes to TorchAO int8wo.
+    The granular quant_mapping must resolve by IDENTITY (the values ARE what
+    each component's from_pretrained receives — F3/F4), the VAE stays
+    unmapped, and the openmoss model-card recipe (per-module dtypes, sacred
+    scheduler re-init, custom pipeline) survives the quantized load."""
+    from diffusers.quantizers import PipelineQuantizationConfig
+    from torchao.quantization import Int8WeightOnlyConfig
+
+    # mxv.1 contract = the high-RAM path; jnh's low-RAM mode is tested in
+    # test_modern_loader.py (the decision helper is host-dependent).
+    monkeypatch.setattr(settings, "low_ram_int8_load", "off")
+    pipe = PipelineLoader().load(make_entry(quantization="int8"))
+    kw = capture_cuda["kwargs"]
+
+    pqc = kw["quantization_config"]
+    assert isinstance(pqc, PipelineQuantizationConfig)
+    assert pqc.is_granular
+    assert set(pqc.quant_mapping) == {"transformer", "text_encoder"}
+    d = pqc._resolve_quant_config(is_diffusers=True, module_name="transformer")
+    t = pqc._resolve_quant_config(is_diffusers=False, module_name="text_encoder")
+    assert d is pqc.quant_mapping["transformer"]
+    assert t is pqc.quant_mapping["text_encoder"]
+    assert type(d) is diffusers.TorchAoConfig
+    assert type(t) is not diffusers.TorchAoConfig  # transformers-native class
+    assert isinstance(d.quant_type, Int8WeightOnlyConfig)
+    assert isinstance(t.quant_type, Int8WeightOnlyConfig)
+    # the VAE must never be quantized
+    assert pqc._resolve_quant_config(is_diffusers=True, module_name="vae") is None
+    # the per-module dtype recipe survives the quantized load unchanged
+    dt = kw["dtype"]
+    assert dt["default"] is torch.bfloat16
+    assert dt["vae"] is torch.float32
+    # int8 places post-load (Int8Tensor is .to()-movable, unlike bnb)
+    assert "device_map" not in kw
+    capture_cuda["pipeline"].to.assert_called_once_with(device=settings.device)
     # sacred scheduler reset still runs AFTER the quantized load
     assert pipe.scheduler is not capture_cuda["scheduler_at_load"]
     assert isinstance(pipe.scheduler, _FakeScheduler)

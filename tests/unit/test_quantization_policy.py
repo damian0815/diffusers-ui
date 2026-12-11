@@ -2,8 +2,9 @@
 
 Two cross-base contracts live here:
 
-1. The CUDA-only bitsandbytes device policy — the exact wording diffusers-ui-
-   004.8 reuses for krea2. Sana's quantized branch previously crashed inside
+1. The CUDA-only device policy (int8 = TorchAO for modern bases /
+   bitsandbytes for SANA, int4 = bitsandbytes) — the exact wording diffusers-
+   ui-004.8 reuses for krea2. Sana's quantized branch previously crashed inside
    bitsandbytes on MPS/CPU with a raw error; it was aligned to this shared
    check in the same change (see the discovered-from bug bead).
 
@@ -71,3 +72,55 @@ def test_sana_policy_error_precedes_component_load(monkeypatch, quant):
 
 def test_valid_quantizations_membership():
     assert VALID_QUANTIZATIONS == {None, "int8", "int4"}
+
+
+# ── 3. SANA int8 stays bitsandbytes (diffusers-ui-mxv.1) ────────────────────
+# mxv.1 switched the MODERN bases' int8 backend to TorchAO int8wo. SANA has
+# its own loader branch (_load_sana_pipeline) and must keep loading int8 via
+# per-component bitsandbytes configs — this guards against the switch leaking.
+
+def test_sana_int8_still_bitsandbytes(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    import diffusers
+    import transformers
+    from diffusers import BitsAndBytesConfig as DiffusersBnBConfig
+    from transformers import BitsAndBytesConfig as TransformersBnBConfig
+
+    monkeypatch.setattr(settings, "device", "cuda")
+    captured: dict = {}
+
+    def fake_te(source, **kw):
+        captured["te"] = kw.get("quantization_config")
+        return SimpleNamespace()
+
+    def fake_tr(source, **kw):
+        captured["tr"] = kw.get("quantization_config")
+        return SimpleNamespace()
+
+    def fake_pipe(source, **kw):
+        captured["pipe_kwargs"] = kw
+        return SimpleNamespace(
+            components={},
+            vae=SimpleNamespace(),
+            scheduler=SimpleNamespace(),
+            prepare_latents=lambda *a, **k: None,
+            to=MagicMock(return_value=None),
+        )
+
+    monkeypatch.setattr(transformers.AutoModel, "from_pretrained",
+                        staticmethod(fake_te))
+    monkeypatch.setattr(diffusers.SanaTransformer2DModel, "from_pretrained",
+                        staticmethod(fake_tr))
+    monkeypatch.setattr(diffusers.SanaPipeline, "from_pretrained",
+                        staticmethod(fake_pipe))
+
+    PipelineLoader().load(_entry("sana", "int8"))
+
+    # per-component bitsandbytes configs, no torchao / pipeline-level form
+    assert isinstance(captured["te"], TransformersBnBConfig)
+    assert captured["te"].load_in_8bit is True
+    assert isinstance(captured["tr"], DiffusersBnBConfig)
+    assert captured["tr"].load_in_8bit is True
+    assert "quantization_config" not in captured["pipe_kwargs"]

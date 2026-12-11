@@ -6,9 +6,13 @@ model-card regression bar through this same code path). Coverage:
 
 - unquantized load: bf16 dtype (and the per-module dict), token passthrough,
   .to(device), scheduler untouched unless spec.reinit_scheduler
-- int8 / int4 (NF4) quantization: PipelineQuantizationConfig +
-  device_map="balanced", .to() skipped, reinit still runs when configured
-- non-CUDA + quantization → PipelineLoadError (shared bitsandbytes policy)
+- int4 (NF4) quantization: bitsandbytes PipelineQuantizationConfig +
+  device_map="balanced", .to() skipped
+- int8 quantization: TorchAO int8wo via granular per-library quant_mapping,
+  no device_map, post-load .to() (diffusers-ui-mxv.1); low-host-RAM mode
+  passes device_map="cuda" instead (diffusers-ui-jnh)
+- reinit_scheduler still runs after both quantized branches
+- quantization + non-CUDA → PipelineLoadError (shared CUDA-only policy)
 - custom_pipeline local-dir resolution vs HF repo id
 - load_error_hint surfaced on failure
 - unload() strips accelerate hooks cleanly on a quantized modern pipeline
@@ -20,6 +24,7 @@ from unittest.mock import MagicMock
 import torch
 
 import diffusers
+import transformers
 from diffusers import DiffusionPipeline
 
 from backend.config import settings
@@ -31,6 +36,7 @@ from backend.model_registry.loader import (
     PipelineLoadError,
     _resolve_custom_pipeline_arg,
     _resolve_dtype,
+    _torchao_component_config,
 )
 
 
@@ -140,26 +146,116 @@ def test_token_passthrough(capture):
     assert capture["kwargs"]["token"] == "hf_secret"
 
 
-# ── quantized load (int8 / int4 NF4) ───────────────────────────────────────
+# ── quantized load (int8 TorchAO / int4 bitsandbytes NF4) ─────────────────
 
-@pytest.mark.parametrize("quant", ["int8", "int4"])
-def test_quantized_krea2_load(capture_cuda, quant):
+def test_int4_quantized_krea2_load(capture_cuda):
     from diffusers.quantizers import PipelineQuantizationConfig
 
     spec = spec_for("krea2")
-    pipe = PipelineLoader().load(make_entry("krea2", quantization=quant))
+    pipe = PipelineLoader().load(make_entry("krea2", quantization="int4"))
     kw = capture_cuda["kwargs"]
 
     pqc = kw["quantization_config"]
     assert isinstance(pqc, PipelineQuantizationConfig)
-    expected_backend = "bitsandbytes_8bit" if quant == "int8" else "bitsandbytes_4bit"
-    assert pqc.quant_backend == expected_backend
-    assert pqc.quant_kwargs["load_in_8bit" if quant == "int8" else "load_in_4bit"] is True
+    assert pqc.quant_backend == "bitsandbytes_4bit"
+    assert pqc.quant_kwargs["load_in_4bit"] is True
     assert pqc.components_to_quantize == list(spec.quantizable_components)
     assert "vae" not in pqc.components_to_quantize
     # placement happens during load; bnb weights cannot be .to()-moved after
     assert kw["device_map"] == "balanced"
     pipe.to.assert_not_called()
+
+
+def test_int8_quantized_krea2_load_uses_torchao(capture_cuda, monkeypatch):
+    """diffusers-ui-mxv.1: int8 switched from bitsandbytes to TorchAO int8wo —
+    granular per-library quant_mapping, no device_map, post-load .to()."""
+    from diffusers.quantizers import PipelineQuantizationConfig
+    from torchao.quantization import Int8WeightOnlyConfig
+
+    # pin the mxv.1 high-RAM path (auto mode is host-dependent)
+    monkeypatch.setattr(settings, "low_ram_int8_load", "off")
+    spec = spec_for("krea2")
+    pipe = PipelineLoader().load(make_entry("krea2", quantization="int8"))
+    kw = capture_cuda["kwargs"]
+
+    pqc = kw["quantization_config"]
+    assert isinstance(pqc, PipelineQuantizationConfig)
+    assert pqc.is_granular
+    assert set(pqc.quant_mapping) == set(spec.quantizable_components)
+    assert "vae" not in pqc.quant_mapping
+    assert isinstance(pqc.quant_mapping["transformer"], diffusers.TorchAoConfig)
+    assert isinstance(
+        pqc.quant_mapping["text_encoder"],
+        transformers.utils.quantization_config.TorchAoConfig,
+    )
+    for cfg in pqc.quant_mapping.values():
+        assert isinstance(cfg.quant_type, Int8WeightOnlyConfig)
+    # device_map="balanced" would size components in unquantized bf16; int8
+    # components are .to()-movable, so placement happens post-load instead.
+    assert "device_map" not in kw
+    pipe.to.assert_called_once_with(device=settings.device)
+
+
+def test_torchao_component_config_uses_library_native_class():
+    """F4 regression guard: transformers' torchao quantizer reads
+    include_input_output_embeddings, which diffusers' TorchAoConfig lacks —
+    the mapping value must match the component's library."""
+    tr = _torchao_component_config("transformer")
+    te = _torchao_component_config("text_encoder")
+    assert type(tr) is diffusers.TorchAoConfig
+    assert type(te) is transformers.utils.quantization_config.TorchAoConfig
+
+
+# ── low-host-RAM int8 mode (diffusers-ui-jnh) ──────────────────────────────
+
+def test_int8_low_ram_mode_forces_explicit_cuda_map(capture_cuda, monkeypatch):
+    """jnh: forced low-RAM mode passes the device-type map "cuda" alongside
+    the granular torchao mapping — shard-by-shard GPU materialization, no
+    full-bf16 host peak — and keeps the post-load .to() as a no-op net."""
+    from diffusers.quantizers import PipelineQuantizationConfig
+
+    monkeypatch.setattr(settings, "low_ram_int8_load", "on")
+    pipe = PipelineLoader().load(make_entry("krea2", quantization="int8"))
+    kw = capture_cuda["kwargs"]
+
+    assert kw["device_map"] == "cuda"
+    # the mxv.1 quantization recipe survives unchanged next to the map
+    pqc = kw["quantization_config"]
+    assert isinstance(pqc, PipelineQuantizationConfig) and pqc.is_granular
+    # post-load .to() still runs (device-type maps keep it legal)
+    pipe.to.assert_called_once_with(device=settings.device)
+
+
+def test_int8_auto_mode_follows_mem_available(capture_cuda, monkeypatch):
+    monkeypatch.setattr(settings, "low_ram_int8_load", "auto")
+
+    monkeypatch.setattr(loader_module, "_mem_available_gib", lambda *a: 15.0)
+    PipelineLoader().load(make_entry("krea2", quantization="int8"))
+    assert capture_cuda["kwargs"]["device_map"] == "cuda"
+
+    monkeypatch.setattr(loader_module, "_mem_available_gib", lambda *a: 40.0)
+    PipelineLoader().load(make_entry("zimage", quantization="int8"))
+    assert "device_map" not in capture_cuda["kwargs"]
+
+    # non-Linux dev hosts (/proc absent → None) stay on the mxv.1 path
+    monkeypatch.setattr(loader_module, "_mem_available_gib", lambda *a: None)
+    PipelineLoader().load(make_entry("openmoss", quantization="int8"))
+    assert "device_map" not in capture_cuda["kwargs"]
+
+    # "off" wins over a tight MemAvailable
+    monkeypatch.setattr(settings, "low_ram_int8_load", "off")
+    monkeypatch.setattr(loader_module, "_mem_available_gib", lambda *a: 15.0)
+    PipelineLoader().load(make_entry("krea2", quantization="int8", key="krea2-2"))
+    assert "device_map" not in capture_cuda["kwargs"]
+
+
+def test_mem_available_gib_parses_proc_meminfo(tmp_path):
+    f = tmp_path / "meminfo"
+    f.write_text("MemTotal:       16384000 kB\nMemAvailable:   14680064 kB\n")
+    assert loader_module._mem_available_gib(str(f)) == pytest.approx(14.0)
+    f.write_text("MemTotal:       16384000 kB\n")
+    assert loader_module._mem_available_gib(str(f)) is None
+    assert loader_module._mem_available_gib(str(tmp_path / "missing")) is None
 
 
 def test_int4_is_nf4_with_bf16_compute(capture_cuda):
@@ -262,7 +358,11 @@ def test_missing_hint_does_not_break_message(capture, monkeypatch):
 def test_unload_strips_accelerate_hooks_on_modern_pipeline(capture_cuda, monkeypatch):
     """The 4-step unload must survive a device-mapped quantized pipeline:
     hook stripping first, .to("cpu") skipped for still-hooked modules, then
-    GC/CUDA cache release — no exception escapes."""
+    GC/CUDA cache release — no exception escapes.
+
+    Note: since diffusers-ui-mxv.1 the int8 path loads hook-free by design
+    (TorchAO, no device_map); this test mocks the components directly, so it
+    stays placement-agnostic and guards the int4/device_map path unchanged."""
     import accelerate.hooks as ahooks
 
     hook_mod = SimpleNamespace(_hf_hook=object(), to=MagicMock())

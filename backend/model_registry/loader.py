@@ -313,6 +313,70 @@ def _resolve_custom_pipeline_arg(entry: ModelEntry, module_name: str) -> str:
     return module_name
 
 
+def _torchao_component_config(component: str):
+    """TorchAO int8wo config for one pipeline component, using the config
+    class native to that component's library.
+
+    transformers' torchao quantizer reads
+    ``quantization_config.include_input_output_embeddings``, an attribute
+    diffusers' ``TorchAoConfig`` does not define — so the mapping value must
+    match the component's library (diffusers-ui-mxv.1 F4): ``transformer*``
+    components get diffusers' ``TorchAoConfig``, everything else
+    (``text_encoder*``) gets transformers'.
+    """
+    from torchao.quantization import Int8WeightOnlyConfig
+
+    if component.startswith("transformer"):
+        from diffusers import TorchAoConfig
+    else:
+        from transformers.utils.quantization_config import TorchAoConfig
+    return TorchAoConfig(Int8WeightOnlyConfig())
+
+
+# Host-RAM floor for the int8 no-device_map path (diffusers-ui-jnh). Loading
+# int8 without a device_map makes diffusers materialize the FULL bf16 weights
+# on CPU before quantizing; measured host peak ~23 GiB for Z-Image-Turbo
+# (diffusers-ui-mxv.3 first attempt was OOM-killed by the kernel there on a
+# 15 GiB-RAM box). Hosts with less MemAvailable than this dispatch per-shard
+# straight onto the GPU via an explicit device_map instead.
+_LOW_RAM_INT8_MEM_AVAILABLE_GIB = 24.0
+
+
+def _mem_available_gib(proc_meminfo: str = "/proc/meminfo") -> float | None:
+    """MemAvailable in GiB, or None where /proc/meminfo is absent (macOS) or
+    unparsable — callers treat None as "assume enough host RAM"."""
+    try:
+        with open(proc_meminfo) as fh:
+            for line in fh:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) / 2**20
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def _use_low_ram_int8_device_map() -> bool:
+    """Whether the int8 TorchAO load should dispatch via an explicit
+    all-CUDA device_map (diffusers-ui-jnh).
+
+    The pipeline-level ``device_map="cuda"`` string short-circuits diffusers'
+    "balanced" planner (which sizes components in unquantized bf16 and
+    CPU-parks them on tight hosts — the mxv.1 F5 trap): every model component
+    is instead meta-initialized and materialized shard-by-shard directly on
+    the GPU, already int8-quantized, so host RAM peaks near one shard.
+    TorchAO tensor subclasses survive that dispatch (bitsandbytes does not —
+    this mode is deliberately int8-only). ``low_ram_int8_load``: "on"/"off"
+    force it; "auto" (default) decides from MemAvailable.
+    """
+    mode = getattr(settings, "low_ram_int8_load", "auto")
+    if mode == "on":
+        return True
+    if mode == "off":
+        return False
+    avail = _mem_available_gib()
+    return avail is not None and avail < _LOW_RAM_INT8_MEM_AVAILABLE_GIB
+
+
 def _load_modern_pipeline(entry: ModelEntry, spec: BaseSpec):
     """Load a modern bf16/mixed-dtype diffusers pipeline declaratively.
 
@@ -331,13 +395,18 @@ def _load_modern_pipeline(entry: ModelEntry, spec: BaseSpec):
     - ``reinit_scheduler``: model cards that serialize precomputed shift
       state require a fresh scheduler built from its config. Runs after BOTH
       quantized and unquantized loads.
-    - int8/int4 quantization (CUDA-only bitsandbytes policy): the
-      pipeline-level ``PipelineQuantizationConfig`` is forwarded by diffusers'
-      ``load_sub_model`` to each component's own ``from_pretrained``,
-      resolving the per-library BitsAndBytesConfig automatically. Only
-      ``spec.quantizable_components`` are listed, so the VAE is never
-      quantized; placement happens during load via ``device_map="balanced"``
-      because bnb weights cannot be ``.to()``-moved afterwards.
+    - Quantization (CUDA-only policy): int8 uses TorchAO weight-only int8 via
+      a granular ``PipelineQuantizationConfig(quant_mapping=...)`` whose values
+      are the per-library-native ``TorchAoConfig(Int8WeightOnlyConfig())`` (see
+      ``_torchao_component_config``); by default components quantize on CPU and
+      are placed with the regular post-load ``pipeline.to()``. On low-host-RAM
+      boxes (auto-detected, or forced via ``settings.low_ram_int8_load``) int8
+      instead passes the explicit device-type map ``device_map="cuda"`` so
+      weights materialize shard-by-shard on the GPU, already quantized
+      (diffusers-ui-jnh). int4 uses bitsandbytes NF4 via the global backend
+      form with ``device_map="balanced"``, because bnb weights cannot be
+      ``.to()``-moved afterwards. Only ``spec.quantizable_components`` are
+      quantized either way, so the VAE is never quantized.
 
     ``load_error_hint`` (when set) is appended to every load failure.
     """
@@ -365,6 +434,13 @@ def _load_modern_pipeline(entry: ModelEntry, spec: BaseSpec):
             )
 
         quantized = quant in ("int8", "int4")
+        # int4 places during load via accelerate hooks (bnb weights cannot be
+        # .to()-moved afterwards); unquantized and int8 land via post-load
+        # pipeline.to() instead — device_map="balanced" sizes components in
+        # unquantized bf16 and would misplace an int8 model on 16 GB cards.
+        # (int8's low-RAM mode, diffusers-ui-jnh, still runs the post-load
+        # .to(): with the device-type map "cuda" it is a no-op safety net.)
+        placed_during_load = False
         if quantized:
             _reject_quant_on_non_cuda()
             if not spec.quantizable_components:
@@ -374,24 +450,53 @@ def _load_modern_pipeline(entry: ModelEntry, spec: BaseSpec):
             from diffusers.quantizers import PipelineQuantizationConfig
 
             if quant == "int8":
-                backend = "bitsandbytes_8bit"
-                quant_kwargs = {"load_in_8bit": True}
+                # TorchAO weight-only int8 via the GRANULAR form: the global
+                # quant_backend='torchao' form fails diffusers' cross-library
+                # config-signature validation, and string quant types are
+                # rejected by both libraries (diffusers-ui-mxv.1 F1/F2).
+                # Unmapped components (the VAE) resolve to None and stay
+                # unquantized (F3).
+                try:
+                    kwargs["quantization_config"] = PipelineQuantizationConfig(
+                        quant_mapping={
+                            c: _torchao_component_config(c)
+                            for c in spec.quantizable_components
+                        },
+                    )
+                except ImportError as exc:
+                    raise PipelineLoadError(
+                        "int8 quantization requires torchao. Install it with: "
+                        "uv sync (torchao is a project dependency)."
+                    ) from exc
+                if _use_low_ram_int8_device_map():
+                    # diffusers-ui-jnh: the host cannot hold the full-bf16
+                    # materialization peak, so dispatch explicitly to CUDA.
+                    # The pipeline-level "cuda" string (a device-type map,
+                    # not "balanced") bypasses the bf16-sizing planner
+                    # entirely: components materialize per-shard on the GPU,
+                    # quantized on the fly. The post-load pipeline.to() below
+                    # stays a near-no-op (safety net for settings.device !=
+                    # "cuda"); _is_pipeline_device_mapped() is False for
+                    # device-type maps, so .to() remains legal.
+                    kwargs["device_map"] = "cuda"
+                    logging.info(
+                        "%s int8: low-host-RAM mode — dispatching components "
+                        "directly to CUDA via device_map='cuda'",
+                        spec.id,
+                    )
             else:
-                backend = "bitsandbytes_4bit"
-                quant_kwargs = {
-                    "load_in_4bit": True,
-                    "bnb_4bit_quant_type": "nf4",
-                    "bnb_4bit_compute_dtype": torch.bfloat16,
-                }
-            kwargs["quantization_config"] = PipelineQuantizationConfig(
-                quant_backend=backend,
-                quant_kwargs=quant_kwargs,
-                # VAE deliberately absent: it must stay unquantized.
-                components_to_quantize=list(spec.quantizable_components),
-            )
-            # Quantized weights are placed during load via accelerate hooks;
-            # a later .to() on bnb modules fails, so this branch skips it.
-            kwargs["device_map"] = "balanced"
+                kwargs["quantization_config"] = PipelineQuantizationConfig(
+                    quant_backend="bitsandbytes_4bit",
+                    quant_kwargs={
+                        "load_in_4bit": True,
+                        "bnb_4bit_quant_type": "nf4",
+                        "bnb_4bit_compute_dtype": torch.bfloat16,
+                    },
+                    # VAE deliberately absent: it must stay unquantized.
+                    components_to_quantize=list(spec.quantizable_components),
+                )
+                kwargs["device_map"] = "balanced"
+                placed_during_load = True
 
         pipeline = DiffusionPipeline.from_pretrained(entry.source, **kwargs)
 
@@ -403,7 +508,7 @@ def _load_modern_pipeline(entry: ModelEntry, spec: BaseSpec):
                 pipeline.scheduler.config
             )
 
-        if not quantized:
+        if not placed_during_load:
             pipeline.to(device=settings.device)
         return pipeline
     except PipelineLoadError:
@@ -466,21 +571,21 @@ def _apply_sana_img2img_patches(pipe):
 # ---------------------------------------------------------------------------
 
 def _reject_quant_on_non_cuda() -> None:
-    """Shared non-CUDA device policy for bitsandbytes int8/int4 loading.
+    """Shared non-CUDA device policy for quantized modern-base loading.
 
     Defined here by diffusers-ui-2e7.8; the sana branch was aligned to it in
-    the same change and diffusers-ui-004.8 reuses this exact helper. The
-    MOSS-Image quantized path shipped bitsandbytes (Path A, pipeline-level
-    ``PipelineQuantizationConfig``), NOT torchao — so both int8 and int4
-    require CUDA. Nothing here is verified on MPS/CPU; torchao-based MPS/CPU
-    quantization is tracked separately (diffusers-ui-mro).
+    the same change and diffusers-ui-004.8 reuses this exact helper. Since
+    diffusers-ui-mxv.1 the modern-base int8 path is TorchAO int8wo (int4
+    remains bitsandbytes NF4), but neither is verified on MPS/CPU — torchao-
+    based MPS/CPU quantization is tracked separately (diffusers-ui-mro), so
+    both int8 and int4 still require CUDA here.
     """
     if not settings.device.startswith("cuda"):
         raise PipelineLoadError(
-            "Quantized (int8/int4) loading requires a CUDA device "
-            "(bitsandbytes). On MPS/CPU, load unquantized — enable VAE tiling "
-            "to reduce memory. MPS/CPU quantization via torchao is tracked "
-            "separately (diffusers-ui-mro)."
+            "Quantized loading requires a CUDA device (int8 via TorchAO, "
+            "int4 via bitsandbytes). On MPS/CPU, load unquantized — enable "
+            "VAE tiling to reduce memory. MPS/CPU quantization via torchao is "
+            "tracked separately (diffusers-ui-mro)."
         )
 
 

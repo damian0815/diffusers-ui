@@ -70,6 +70,30 @@ class ContractPipeline:
         self.scheduler = ContractScheduler()
         self.last_kwargs: dict | None = None
         self.mid_run = None          # callable(step_index) — test hook
+        # LoRA surface follows the spec's route (diffusers-ui-pg6): native
+        # pipelines expose the LoraPipeline mixin methods; openmoss has NO
+        # pipeline-level LoRA API and its ModelMixin transformer is the only
+        # injection target.
+        self.lora_calls: list[tuple] = []
+
+        def _record(tag):
+            def _f(*a, **k):
+                self.lora_calls.append((tag, a, k))
+            return _f
+
+        if caps.loras:
+            if spec.lora_target == "pipeline":
+                self.load_lora_weights = _record("pipeline.load_lora_weights")
+                self.enable_lora = _record("pipeline.enable_lora")
+                self.set_adapters = _record("pipeline.set_adapters")
+                self.unload_lora_weights = _record("pipeline.unload_lora_weights")
+            else:
+                self.transformer = SimpleNamespace(
+                    load_lora_adapter=_record("transformer.load_lora_adapter"),
+                    enable_lora=_record("transformer.enable_lora"),
+                    set_adapters=_record("transformer.set_adapters"),
+                    unload_lora=_record("transformer.unload_lora"),
+                )
 
     def __call__(self, **kwargs):
         extra = set(kwargs) - self.allowed
@@ -198,10 +222,15 @@ async def test_scheduler_never_swapped(tmp_path, monkeypatch, spec):
 
 
 @pytest.mark.parametrize("spec", MODERN_SPECS, ids=MODERN_IDS)
-async def test_img2img_and_loras_fail_fast_before_load(tmp_path, monkeypatch, spec):
+async def test_unsupported_features_fail_fast_before_load(tmp_path, monkeypatch, spec):
+    """img2img is unsupported on every modern base; LoRA fail-fast stays in the
+    contract for rows whose capabilities say loras=False (none today — LoRAs
+    were enabled by diffusers-ui-pg6)."""
     worker = _bare_worker(tmp_path, monkeypatch, spec)
-    for kwargs, needle in (({"init_image": "src.png"}, "img2img"),
-                           ({"lora_keys": ["a.safetensors"]}, "LoRA")):
+    cases = [({"init_image": "src.png"}, "img2img")]
+    if not spec.capabilities.loras:
+        cases.append(({"lora_keys": ["a.safetensors"]}, "LoRA"))
+    for kwargs, needle in cases:
         item = _item(**kwargs)
         oom = await worker._run_batch([item])
         assert oom is False
@@ -210,6 +239,39 @@ async def test_img2img_and_loras_fail_fast_before_load(tmp_path, monkeypatch, sp
         assert needle in error and spec.id in error
         worker._queue.mark_failed.reset_mock()
         worker._loader.load.reset_mock()
+
+
+@pytest.mark.parametrize("spec", MODERN_SPECS, ids=MODERN_IDS)
+async def test_lora_load_route_contract(tmp_path, monkeypatch, spec):
+    """loras-capable modern bases generate with adapters injected via exactly
+    the route their BaseSpec declares (diffusers-ui-pg6)."""
+    if not spec.capabilities.loras:
+        pytest.skip(f"{spec.id} declares loras=False")
+    pipe = ContractPipeline(spec)
+    worker = _bare_worker(tmp_path, monkeypatch, spec, pipe)
+
+    item = _item(lora_keys=["style.safetensors"], lora_strengths=[0.8])
+    item.status = ItemStatus.PROCESSING
+    oom = await worker._run_batch([item])
+    assert oom is False
+    worker._queue.mark_completed.assert_awaited_once()
+
+    tags = [t for t, _, _ in pipe.lora_calls]
+    route = f"{spec.lora_target}."
+    assert tags and all(t.startswith(route) for t in tags)
+    assert any(t.endswith("load_lora_weights") if route == "pipeline."
+               else t.endswith("load_lora_adapter") for t in tags)
+    set_call = next((a, k) for t, a, k in pipe.lora_calls if t.endswith("set_adapters"))
+    _, kwargs = set_call
+    weight_kw = "adapter_weights" if route == "pipeline." else "weights"
+    assert kwargs[weight_kw] == [0.8]
+    # second batch, same set -> weights refreshed without re-load
+    item2 = _item(lora_keys=["style.safetensors"], lora_strengths=[0.3])
+    item2.status = ItemStatus.PROCESSING
+    await worker._run_batch([item2])
+    load_tag = ("pipeline.load_lora_weights" if route == "pipeline."
+                else "transformer.load_lora_adapter")
+    assert [t for t, _, _ in pipe.lora_calls].count(load_tag) == 1
 
 
 @pytest.mark.parametrize("spec", MODERN_SPECS, ids=MODERN_IDS)
@@ -284,6 +346,64 @@ def test_int4_quantized_load_contract_on_cuda(spec, capture_pretrained, monkeypa
     assert kw["device_map"] == "balanced"
     # bnb weights cannot be .to()-moved after load
     capture_pretrained["pipeline"].to.assert_not_called()
+
+
+@pytest.mark.parametrize("spec", MODERN_SPECS, ids=MODERN_IDS)
+def test_int8_quantized_load_contract_on_cuda(spec, capture_pretrained, monkeypatch):
+    """diffusers-ui-mxv.1: int8 = TorchAO int8wo via a granular per-library
+    quant_mapping, no device_map, placement via post-load pipeline.to()."""
+    import diffusers
+    import transformers.utils.quantization_config
+    from diffusers.quantizers import PipelineQuantizationConfig
+    from torchao.quantization import Int8WeightOnlyConfig
+
+    monkeypatch.setattr(settings, "device", "cuda")
+    # pin the mxv.1 high-RAM path (jnh low-RAM mode has its own contract test)
+    monkeypatch.setattr(settings, "low_ram_int8_load", "off")
+    entry = ModelEntry(key=f"{spec.id}-q", name="Q", base=spec.id,
+                       source="org/repo", source_type="hf_repo_id",
+                       quantization="int8")
+    PipelineLoader().load(entry)
+
+    kw = capture_pretrained["kwargs"]
+    pqc = kw["quantization_config"]
+    assert isinstance(pqc, PipelineQuantizationConfig)
+    assert pqc.is_granular
+    assert set(pqc.quant_mapping) == set(spec.quantizable_components)
+    assert "vae" not in pqc.quant_mapping
+    assert isinstance(pqc.quant_mapping["transformer"], diffusers.TorchAoConfig)
+    assert isinstance(pqc.quant_mapping["text_encoder"],
+                      transformers.utils.quantization_config.TorchAoConfig)
+    for cfg in pqc.quant_mapping.values():
+        assert isinstance(cfg.quant_type, Int8WeightOnlyConfig)
+    # TorchAO Int8Tensors are .to()-movable: placed post-load, not via
+    # device_map (which would size components in unquantized bf16)
+    assert "device_map" not in kw
+    capture_pretrained["pipeline"].to.assert_called_once_with(
+        device=settings.device)
+
+
+@pytest.mark.parametrize("spec", MODERN_SPECS, ids=MODERN_IDS)
+def test_int8_low_ram_contract_on_cuda(spec, capture_pretrained, monkeypatch):
+    """diffusers-ui-jnh: low-host-RAM int8 adds the explicit device-type map
+    "cuda" to the same granular torchao recipe — bypassing the "balanced"
+    bf16-sizing planner so weights materialize per-shard on the GPU. The
+    post-load .to() stays (legal for device-type maps, no-op when settings
+    matches) and the quant_mapping identity requirements are untouched."""
+    monkeypatch.setattr(settings, "device", "cuda")
+    monkeypatch.setattr(settings, "low_ram_int8_load", "on")
+    entry = ModelEntry(key=f"{spec.id}-q", name="Q", base=spec.id,
+                       source="org/repo", source_type="hf_repo_id",
+                       quantization="int8")
+    PipelineLoader().load(entry)
+
+    kw = capture_pretrained["kwargs"]
+    assert kw["device_map"] == "cuda"  # never "balanced": that sizes in bf16
+    assert kw["quantization_config"].is_granular
+    assert set(kw["quantization_config"].quant_mapping) == set(
+        spec.quantizable_components)
+    capture_pretrained["pipeline"].to.assert_called_once_with(
+        device=settings.device)
 
 
 @pytest.mark.parametrize("spec", MODERN_SPECS, ids=MODERN_IDS)

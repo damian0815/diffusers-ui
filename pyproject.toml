@@ -1,6 +1,6 @@
 [project]
 name = "diffusers-ui"
-version = "0.1.0"
+version = "0.2.0-dev1"
 description = "Self-contained image generation UI wrapping Hugging Face Diffusers"
 requires-python = ">=3.12"
 dependencies = [
@@ -22,6 +22,9 @@ dependencies = [
     "tqdm",
     "compel>=2.5.0",
     "bitsandbytes",
+    # int8 weight-only quantization for modern bases (diffusers-ui-mxv);
+    # py3-none-any wheel exists (macOS-safe), floor matches diffusers' deps.
+    "torchao>=0.15.0",
     "python-multipart",
     "safetensors>=0.4",
     "torchvision>=0.27.1",
