@@ -841,6 +841,24 @@ select option { background: var(--surface); }
   pointer-events: none;
 }
 
+/* Explicit bookmark badge — top-left (star owns top-right, model owns bottom) */
+.bookmark-badge {
+  position: absolute; top: 4px; left: 4px;
+  font-size: 16px; line-height: 1;
+  filter: drop-shadow(0 1px 3px rgba(0,0,0,0.9));
+  pointer-events: none;
+}
+
+/* Bookmark header dropdown: icon-sized trigger, compact count */
+.bookmark-dropdown { width: auto; }
+.bookmark-trigger { display: inline-flex; align-items: center; gap: 3px; }
+.bookmark-count { font-size: 10px; color: var(--text-3); }
+.bookmark-item-meta { font-size: 10px; color: var(--text-3); white-space: nowrap; }
+.bookmark-last-tag {
+  font-size: 9px; text-transform: uppercase; letter-spacing: .05em;
+  color: var(--accent-hi); white-space: nowrap;
+}
+
 /* Hover action overlay on thumbnails */
 .thumb-actions {
   position: absolute;
@@ -868,6 +886,7 @@ select option { background: var(--surface); }
 }
 .thumb-action-btn:hover { background: rgba(255,255,255,0.18); border-color: rgba(255,255,255,0.3); }
 .thumb-action-btn.danger:hover { background: var(--danger-bg); color: var(--danger); border-color: var(--danger); }
+.thumb-action-btn.bookmarked { color: var(--accent-hi); border-color: var(--accent-dim); }
 
 /* Model name badge on comparison-mode thumbnails */
 .thumb-model-badge {

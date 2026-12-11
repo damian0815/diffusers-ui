@@ -624,6 +624,41 @@
             </div>
             <span class="compare-mode-label" x-show="mode === 'compare'">Compare across models</span>
             <button class="icon-btn" title="New gallery" x-show="mode === 'browse'" @click="createGallery()">+</button>
+            <div class="bookmark-dropdown" x-show="mode === 'browse'"
+                 @click.outside="closeMenu()"
+                 x-data="boardDropdown({
+                   items: () => bookmarkRows(),
+                   selected: () => selectedImageName,
+                   onSelect: (name) => jumpToBookmark(name),
+                   placeholder: 'Bookmarks',
+                   triggerLabel: () => 'Bookmarks',
+                   keyOf: (b) => b.image_name,
+                   itemText: (b) => b.prompt || b.image_name,
+                   itemLabel: (b) => b.prompt || b.image_name,
+                   itemMeta: (b) => bookmarkMeta(b),
+                   thumbName: (b) => b.image_name,
+                   menuWidth: 360,
+                 })">
+              <button type="button" class="icon-btn bookmark-trigger" x-ref="trigger" @click="toggle()" title="Bookmarks">🔖<span class="bookmark-count" x-text="bookmarkItems.length"></span></button>
+              <div class="board-dropdown-menu" x-show="open" x-transition :style="menuStyle" x-ref="menu">
+                <div class="board-dropdown-search">
+                  <input type="text" x-ref="filterInput" x-model="filter" placeholder="Filter bookmarks..."
+                    @input="resetHighlight()" @keydown="onFilterKeydown($event)">
+                </div>
+                <template x-for="(opt, idx) in visibleOptions()" :key="keyOf(opt)">
+                  <button type="button" class="board-dropdown-item"
+                    :class="{active: keyOf(opt) === selectedImageName, highlighted: idx === highlight}"
+                    @mousedown.prevent @click="select(keyOf(opt))" @mouseenter="highlight = idx">
+                    <img x-show="thumbSrc(opt)" class="board-dropdown-thumb" :src="thumbSrc(opt)" alt="">
+                    <span class="board-dropdown-item-name" x-text="itemLabel(opt)"></span>
+                    <span class="bookmark-last-tag" x-show="opt.isLast">last viewed</span>
+                    <span class="bookmark-item-meta" x-text="itemMeta(opt)"></span>
+                  </button>
+                </template>
+                <p class="board-dropdown-empty" x-show="visibleOptions().length === 0"
+                   x-text="filter ? 'No matching bookmarks' : 'No bookmarks yet'"></p>
+              </div>
+            </div>
             <button class="icon-btn" title="Gallery options"
                     @click="showOptions = !showOptions">⚙</button>
             <button class="icon-btn" title="Compare across models"
@@ -747,12 +782,17 @@
                 <img :src="`/api/v1/images/i/${img.image_name}/thumbnail`"
                      :alt="img.prompt" loading="lazy">
                 <span x-show="img.starred" class="star-badge">⭐</span>
+                <span class="bookmark-badge" x-show="img.bookmarked">🔖</span>
                 <span class="thumb-model-badge" x-show="mode === 'compare'"
                       :title="img.model_name" x-text="img.model_name"></span>
                 <div class="thumb-actions">
                   <button class="thumb-action-btn danger"
                           @click.stop="deleteImage(img.image_name)"
                           title="Delete">🗑</button>
+                  <button class="thumb-action-btn"
+                          :class="{bookmarked: img.bookmarked}"
+                          @click.stop="toggleBookmark(img.image_name, !img.bookmarked)"
+                          :title="img.bookmarked ? 'Remove bookmark' : 'Bookmark'">🔖</button>
                   <button class="thumb-action-btn"
                           @click.stop="starImage(img.image_name, !img.starred)"
                           :title="img.starred ? 'Unstar' : 'Star'"
@@ -776,6 +816,8 @@
              x-show="selectedImageNames.length > 1"
              x-text="`${selectedImageNames.length} images selected`"></div>
         <button class="ctx-item" @click="openMoveModal()">Move to gallery…</button>
+        <button class="ctx-item" @click="toggleBookmarkSelected()"
+                x-text="selectedAllBookmarked() ? 'Remove bookmark' : 'Bookmark'"></button>
         <button class="ctx-item" @click="useAsImg2imgSource()">
           Use as img2img input
         </button>

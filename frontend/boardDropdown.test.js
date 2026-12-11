@@ -304,3 +304,129 @@ describe('onFilterKeydown — arrows and Enter', () => {
     expect(host.selectedHistory).toEqual([]);
   });
 });
+
+// ── Optional display/identity hooks (bookmarks picker) ──────────────────────
+
+describe('hook defaults (board semantics preserved)', () => {
+  it('keyOf defaults to board_id (null when absent)', () => {
+    const { dd } = makeDropdown();
+    expect(dd.keyOf({ board_id: 'b1' })).toBe('b1');
+    expect(dd.keyOf({})).toBeNull();
+    expect(dd.keyOf(null)).toBeNull();
+  });
+
+  it('itemText/itemLabel/itemMeta/thumbName defaults match legacy markup', () => {
+    const { dd } = makeDropdown();
+    expect(dd.itemText({ board_name: 'Sunsets' })).toBe('Sunsets');
+    expect(dd.itemText({})).toBe('');
+    expect(dd.itemLabel({ board_name: 'Sunsets' })).toBe('Sunsets');
+    expect(dd.itemMeta({ board_id: 'b1', image_count: 3 })).toBe('3 images');
+    expect(dd.itemMeta({ board_id: 'b1' })).toBe('0 images');
+    expect(dd.itemMeta({ board_id: null })).toBe('');   // clear row has no meta
+    expect(dd.thumbName({ latest_image: 'a.jpg' })).toBe('a.jpg');
+    expect(dd.thumbName({ latest_image_name: 'c.png' })).toBe('c.png');
+    expect(dd.thumbName({})).toBeUndefined();
+  });
+
+  it('triggerLabel default path stays "name (count)"', () => {
+    const { dd } = makeDropdown();
+    host_select(dd, 'b3');
+    expect(dd.triggerLabel()).toBe('Portraits (12)');
+  });
+});
+
+describe('custom hooks drive selection identity and display', () => {
+  const ROWS = [
+    { image_name: 'i1.jpg', prompt: 'sunset over the bay', request_serial_number: 9 },
+    { image_name: 'i2.jpg', prompt: 'City lights at night', request_serial_number: 4 },
+  ];
+
+  function makeBookmarkDropdown(overrides = {}) {
+    const host = { selected: null, history: [] };
+    const cfg = {
+      items: () => ROWS,
+      selected: () => host.selected,
+      onSelect: (name) => { host.selected = name; host.history.push(name); },
+      placeholder: 'Bookmarks',
+      keyOf: (b) => b.image_name,
+      itemText: (b) => b.prompt || b.image_name,
+      itemLabel: (b) => b.prompt || b.image_name,
+      itemMeta: (b) => `#${b.request_serial_number}`,
+      thumbName: (b) => b.image_name,
+      ...overrides,
+    };
+    return { dd: window.boardDropdown(cfg), host };
+  }
+
+  it('selectedItem and initialHighlight match via keyOf', () => {
+    const { dd, host } = makeBookmarkDropdown();
+    host.selected = 'i2.jpg';
+    expect(dd.selectedItem().image_name).toBe('i2.jpg');
+    expect(dd.initialHighlight()).toBe(1);
+  });
+
+  it('select() and Enter pass the custom key to the host onSelect', () => {
+    const { dd, host } = makeBookmarkDropdown();
+    dd.select('i1.jpg');
+    expect(host.selected).toBe('i1.jpg');
+
+    dd.openMenu();                    // nothing selected → highlight 0
+    dd.onFilterKeydown(keyEvent('ArrowDown'));
+    dd.onFilterKeydown(keyEvent('Enter'));
+    expect(host.history).toEqual(['i1.jpg', 'i2.jpg']);
+  });
+
+  it('itemText drives filteredItems, including the empty query', () => {
+    const { dd } = makeBookmarkDropdown();
+    expect(dd.filteredItems()).toEqual(ROWS);
+    dd.filter = 'CITY';
+    expect(dd.filteredItems().map(r => r.image_name)).toEqual(['i2.jpg']);
+    dd.filter = 'bay';
+    expect(dd.filteredItems().map(r => r.image_name)).toEqual(['i1.jpg']);
+  });
+
+  it('itemLabel/itemMeta/thumbName drive the display helpers', () => {
+    const { dd } = makeBookmarkDropdown();
+    expect(dd.itemLabel(ROWS[0])).toBe('sunset over the bay');
+    expect(dd.itemMeta(ROWS[1])).toBe('#4');
+    expect(dd.thumbSrc(ROWS[0])).toBe('/api/v1/images/i/i1.jpg/thumbnail');
+  });
+
+  it('triggerLabel override wins over the selection-derived label', () => {
+    const { dd } = makeBookmarkDropdown({ triggerLabel: () => 'Bookmarks' });
+    expect(dd.triggerLabel()).toBe('Bookmarks');
+    dd.select('i1.jpg');
+    expect(dd.triggerLabel()).toBe('Bookmarks');
+  });
+});
+
+describe('positionMenu — menuWidth and horizontal clamping', () => {
+  it('honours cfg.menuWidth over the trigger width', () => {
+    const { dd } = makeDropdown({ menuWidth: 360 });
+    Object.assign(dd, {
+      $refs: { trigger: { getBoundingClientRect: () => ({ top: 100, bottom: 130, left: 40, width: 40 }) } },
+    });
+    dd.positionMenu();
+    expect(dd.menuStyle.width).toBe('360px');
+    expect(dd.menuStyle.left).toBe('40px');  // 40 + 360 fits in a 1024 viewport
+  });
+
+  it('clamps the left edge for a trigger near the right edge', () => {
+    const { dd } = makeDropdown({ menuWidth: 360 });
+    Object.assign(dd, {
+      $refs: { trigger: { getBoundingClientRect: () => ({ top: 100, bottom: 130, left: 1000, width: 20 }) } },
+    });
+    dd.positionMenu();
+    // window.innerWidth (jsdom) = 1024 → max left = 1024 - 360 - 8 = 656
+    expect(dd.menuStyle.left).toBe('656px');
+  });
+
+  it('never moves the menu further left than the pad floor', () => {
+    const { dd } = makeDropdown({ menuWidth: 1000 });
+    Object.assign(dd, {
+      $refs: { trigger: { getBoundingClientRect: () => ({ top: 100, bottom: 130, left: 2, width: 10 }) } },
+    });
+    dd.positionMenu();
+    expect(dd.menuStyle.left).toBe('8px');
+  });
+});

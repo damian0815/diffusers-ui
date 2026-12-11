@@ -406,19 +406,35 @@ class GalleryService:
         return matches[offset:offset + limit], len(matches), ref_hash
 
     async def move_images(self, image_names: list[str], target_board_id: str) -> int:
-        """Move images to a different gallery. Returns count of moved images."""
+        """Move images to a different gallery. Returns count of moved images.
+
+        The ``bookmarked`` flag travels with the image row. A source board's
+        ``last_image_name`` pointer is cleared when it names a moved image
+        (the target board's pointer is left alone — the image is still there).
+        """
         target = await self.get_gallery(target_board_id)
         if target is None:
             raise GalleryNotFoundError(f"Gallery {target_board_id!r} not found")
         count = 0
+        moved_by_source: dict[int, list[str]] = {}  # source gallery_id -> moved names
         for name in image_names:
             result = await self._session.execute(
                 select(ImageRecord).where(ImageRecord.image_name == name)
             )
             record = result.scalar_one_or_none()
             if record is not None:
+                source_id = record.gallery_id
                 record.gallery_id = target.id  # type: ignore[assignment]
                 count += 1
+                if source_id is not None and source_id != target.id:
+                    moved_by_source.setdefault(source_id, []).append(name)
+        for source_id, moved_names in moved_by_source.items():
+            result = await self._session.execute(
+                select(Gallery).where(Gallery.id == source_id)
+            )
+            source = result.scalar_one_or_none()
+            if source is not None and source.last_image_name in moved_names:
+                source.last_image_name = None
         await self._session.flush()
         return count
 
@@ -428,14 +444,19 @@ class GalleryService:
         if record is None:
             raise ImageNotFoundError(f"Image {image_name!r} not found")
         board_id: str | None = None
+        gallery_row: Gallery | None = None
         if record.gallery_id is not None:
             from sqlalchemy import select as _select
             from backend.gallery.models import Gallery as _Gallery
             result = await self._session.execute(
                 _select(_Gallery).where(_Gallery.id == record.gallery_id)
             )
-            g = result.scalar_one_or_none()
-            board_id = g.board_id if g else None
+            gallery_row = result.scalar_one_or_none()
+            board_id = gallery_row.board_id if gallery_row else None
+
+        # Clear the board's last-viewed pointer if it names this image.
+        if gallery_row is not None and gallery_row.last_image_name == image_name:
+            gallery_row.last_image_name = None
 
         self._delete_image_files(image_name)
         await self._session.delete(record)
@@ -498,6 +519,75 @@ class GalleryService:
         tag = tag_result.scalar_one_or_none()
         if tag and tag in record.tags:
             record.tags.remove(tag)
+        await self._session.flush()
+        return record
+
+    # ------------------------------------------------------------------
+    # Bookmarks & last-viewed
+    # ------------------------------------------------------------------
+
+    async def set_bookmarked(self, image_name: str, bookmarked: bool) -> ImageRecord:
+        record = await self.get_image(image_name)
+        if record is None:
+            raise ImageNotFoundError(f"Image {image_name!r} not found")
+        record.bookmarked = bookmarked  # type: ignore[assignment]
+        await self._session.flush()
+        return record
+
+    async def list_bookmarked_images(self, board_id: str) -> list[ImageRecord]:
+        """Explicit bookmarks of one board, newest submission first.
+
+        No pagination: the list is user-curated and small. Unlike
+        ``list_images`` an unknown board is an error, not a silent
+        unscoped query.
+        """
+        gallery = await self.get_gallery(board_id)
+        if gallery is None:
+            raise GalleryNotFoundError(f"Gallery {board_id!r} not found")
+        result = await self._session.execute(
+            select(ImageRecord)
+            .options(selectinload(ImageRecord.tags))
+            .where(
+                ImageRecord.gallery_id == gallery.id,
+                ImageRecord.bookmarked == True,  # noqa: E712
+            )
+            .order_by(
+                ImageRecord.request_serial_number.desc().nullslast(),
+                ImageRecord.created_at.desc(),
+            )
+        )
+        return list(result.scalars().all())
+
+    async def get_last_image(self, board_id: str) -> ImageRecord | None:
+        """The board's implicit last-viewed bookmark, if it still lives here.
+
+        GET-like: a stale pointer (image moved away or deleted) returns None
+        without writing anything.
+        """
+        gallery = await self.get_gallery(board_id)
+        if gallery is None or not gallery.last_image_name:
+            return None
+        result = await self._session.execute(
+            select(ImageRecord)
+            .where(ImageRecord.image_name == gallery.last_image_name)
+            .options(selectinload(ImageRecord.tags))
+        )
+        record = result.scalar_one_or_none()
+        if record is None or record.gallery_id != gallery.id:
+            return None
+        return record
+
+    async def set_last_image(self, image_name: str) -> ImageRecord | None:
+        """Point the image's own board at it as the last-viewed bookmark.
+
+        Returns None when the image has no gallery (no board to point at).
+        """
+        record = await self.get_image_with_gallery(image_name)
+        if record is None:
+            raise ImageNotFoundError(f"Image {image_name!r} not found")
+        if record.gallery is None:
+            return None
+        record.gallery.last_image_name = image_name  # type: ignore[assignment]
         await self._session.flush()
         return record
 

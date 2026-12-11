@@ -244,3 +244,162 @@ async def test_tag_shared_across_images(service):
     assert any(t.name == "shared" for t in r2.tags)
 
 
+# ------------------------------------------------------------------
+# Bookmarks & last-viewed
+# ------------------------------------------------------------------
+
+async def test_set_bookmarked_round_trip(service):
+    g = await service.create_gallery("Board")
+    await service.record_image(make_item(), "img.png", g.board_id, "model")
+    record = await service.set_bookmarked("img.png", True)
+    assert record.bookmarked is True
+    record = await service.set_bookmarked("img.png", False)
+    assert record.bookmarked is False
+
+
+async def test_set_bookmarked_nonexistent_raises(service):
+    with pytest.raises(ImageNotFoundError):
+        await service.set_bookmarked("nope.png", True)
+
+
+async def test_list_bookmarked_images_scoped_and_ordered(service):
+    g = await service.create_gallery("Board")
+    other = await service.create_gallery("Other")
+    await service.record_image(make_item(), "a.png", g.board_id, "model", request_serial_number=1)
+    await service.record_image(make_item(), "b.png", g.board_id, "model", request_serial_number=5)
+    await service.record_image(make_item(), "c.png", g.board_id, "model", request_serial_number=3)
+    await service.record_image(make_item(), "d.png", other.board_id, "model", request_serial_number=9)
+    await service.set_bookmarked("a.png", True)
+    await service.set_bookmarked("b.png", True)
+    await service.set_bookmarked("c.png", False)
+    await service.set_bookmarked("d.png", True)  # other board — must not appear
+
+    rows = await service.list_bookmarked_images(g.board_id)
+    assert [r.image_name for r in rows] == ["b.png", "a.png"]  # serial desc
+
+
+async def test_list_bookmarked_images_null_serial_last(service):
+    g = await service.create_gallery("Board")
+    await service.record_image(make_item(), "with_serial.png", g.board_id, "model",
+                               request_serial_number=1)
+    await service.record_image(make_item(), "no_serial.png", g.board_id, "model")
+    await service.set_bookmarked("with_serial.png", True)
+    await service.set_bookmarked("no_serial.png", True)
+    rows = await service.list_bookmarked_images(g.board_id)
+    assert [r.image_name for r in rows] == ["with_serial.png", "no_serial.png"]
+
+
+async def test_list_bookmarked_unknown_board_raises(service):
+    with pytest.raises(GalleryNotFoundError):
+        await service.list_bookmarked_images("bad-id")
+
+
+async def test_set_last_image_sets_board_pointer(service):
+    g = await service.create_gallery("Board")
+    await service.record_image(make_item(), "img.png", g.board_id, "model")
+    record = await service.set_last_image("img.png")
+    assert record is not None and record.image_name == "img.png"
+    gallery = await service.get_gallery(g.board_id)
+    assert gallery.last_image_name == "img.png"
+
+
+async def test_set_last_image_replaces_pointer(service):
+    g = await service.create_gallery("Board")
+    await service.record_image(make_item(), "one.png", g.board_id, "model")
+    await service.record_image(make_item(), "two.png", g.board_id, "model")
+    await service.set_last_image("one.png")
+    await service.set_last_image("two.png")
+    gallery = await service.get_gallery(g.board_id)
+    assert gallery.last_image_name == "two.png"
+
+
+async def test_set_last_image_without_gallery_returns_none(service):
+    # record_image with an unknown board leaves gallery_id NULL
+    await service.record_image(make_item(), "orphan.png", "no-such-board", "model")
+    assert await service.set_last_image("orphan.png") is None
+
+
+async def test_set_last_image_nonexistent_raises(service):
+    with pytest.raises(ImageNotFoundError):
+        await service.set_last_image("nope.png")
+
+
+async def test_get_last_image_round_trip(service):
+    g = await service.create_gallery("Board")
+    await service.record_image(make_item(), "img.png", g.board_id, "model")
+    await service.set_last_image("img.png")
+    record = await service.get_last_image(g.board_id)
+    assert record is not None
+    assert record.image_name == "img.png"
+
+
+async def test_get_last_image_none_for_unknown_board_or_unset(service):
+    assert await service.get_last_image("bad-id") is None
+    g = await service.create_gallery("Board")
+    assert await service.get_last_image(g.board_id) is None
+
+
+async def test_get_last_image_stale_pointer(service):
+    """Pointer that names an image no longer on the board → None, no write."""
+    g = await service.create_gallery("Board")
+    other = await service.create_gallery("Other")
+    await service.record_image(make_item(), "img.png", g.board_id, "model")
+    await service.set_last_image("img.png")
+    # Simulate the image being reassigned behind the pointer's back.
+    record = await service.get_image("img.png")
+    record.gallery_id = other.id
+    await service._session.flush()
+    assert await service.get_last_image(g.board_id) is None
+    # The pointer itself was not mutated (GET-like).
+    gallery = await service.get_gallery(g.board_id)
+    assert gallery.last_image_name == "img.png"
+
+
+async def test_delete_last_viewed_image_clears_pointer(service):
+    g = await service.create_gallery("Board")
+    await service.record_image(make_item(), "img.png", g.board_id, "model")
+    await service.set_last_image("img.png")
+    await service.delete_image("img.png")
+    gallery = await service.get_gallery(g.board_id)
+    assert gallery.last_image_name is None
+
+
+async def test_delete_other_image_keeps_pointer(service):
+    g = await service.create_gallery("Board")
+    await service.record_image(make_item(), "keep.png", g.board_id, "model")
+    await service.record_image(make_item(), "gone.png", g.board_id, "model")
+    await service.set_last_image("keep.png")
+    await service.delete_image("gone.png")
+    gallery = await service.get_gallery(g.board_id)
+    assert gallery.last_image_name == "keep.png"
+
+
+async def test_move_image_clears_source_pointer_bookmark_survives(service):
+    g = await service.create_gallery("Board")
+    target = await service.create_gallery("Target")
+    await service.record_image(make_item(), "img.png", g.board_id, "model",
+                               request_serial_number=2)
+    await service.set_bookmarked("img.png", True)
+    await service.set_last_image("img.png")
+
+    moved = await service.move_images(["img.png"], target.board_id)
+    assert moved == 1
+
+    source = await service.get_gallery(g.board_id)
+    assert source.last_image_name is None
+    # The bookmark flag travelled with the row.
+    assert [r.image_name for r in await service.list_bookmarked_images(target.board_id)] == ["img.png"]
+    assert await service.list_bookmarked_images(g.board_id) == []
+
+
+async def test_move_keeps_pointer_when_not_last_viewed(service):
+    g = await service.create_gallery("Board")
+    target = await service.create_gallery("Target")
+    await service.record_image(make_item(), "stay.png", g.board_id, "model")
+    await service.record_image(make_item(), "go.png", g.board_id, "model")
+    await service.set_last_image("stay.png")
+    await service.move_images(["go.png"], target.board_id)
+    source = await service.get_gallery(g.board_id)
+    assert source.last_image_name == "stay.png"
+
+

@@ -16,6 +16,18 @@
        allowNone:   true,              // optional clear row (default false)
      })
 
+   Optional display/identity hooks (for non-board pickers, e.g. gallery
+   bookmarks). Defaults reproduce the board-picker behaviour exactly, so the
+   existing sites pass none of these:
+
+     keyOf:        (item) => id,   // selection identity (default item.board_id ?? null)
+     itemText:     (item) => str,  // type-to-filter text (default board_name)
+     itemLabel:    (item) => str,  // row label (default board_name)
+     itemMeta:     (item) => str,  // right-aligned row meta (default "<n> images")
+     thumbName:    (item) => str,  // thumbnail image name (default latest_image[_name])
+     triggerLabel: () => str,      // full trigger-text override
+     menuWidth:    360,            // fixed menu width in px (default: trigger width)
+
    Shared behavior:
    - Opening highlights the current selection and scrolls it into view, so
      the menu always starts on the entry that matters (last-used target
@@ -44,10 +56,23 @@ function boardDropdown(cfg) {
 
     allItems() { return cfg.items() || []; },
 
+    // Identity/display hooks — opt-in via cfg, defaults = board semantics.
+    keyOf(item) { return cfg.keyOf ? cfg.keyOf(item) : (item?.board_id ?? null); },
+    itemText(item) { return cfg.itemText ? cfg.itemText(item) : (item?.board_name || ''); },
+    itemLabel(item) { return cfg.itemLabel ? cfg.itemLabel(item) : item?.board_name; },
+    itemMeta(item) {
+      return cfg.itemMeta
+        ? cfg.itemMeta(item)
+        : (item?.board_id ? `${item.image_count || 0} images` : '');
+    },
+    thumbName(item) {
+      return cfg.thumbName ? cfg.thumbName(item) : (item?.latest_image || item?.latest_image_name);
+    },
+
     filteredItems() {
       const q = this.filter.trim().toLowerCase();
       const items = this.allItems();
-      return q ? items.filter(g => (g.board_name || '').toLowerCase().includes(q)) : items;
+      return q ? items.filter(g => (this.itemText(g) || '').toLowerCase().includes(q)) : items;
     },
 
     noneOption() { return { board_id: null, board_name: cfg.placeholder }; },
@@ -64,7 +89,7 @@ function boardDropdown(cfg) {
     selectedItem() {
       const id = this.selectedId();
       if (id == null) return null;
-      return this.allItems().find(g => g.board_id === id) || null;
+      return this.allItems().find(o => this.keyOf(o) === id) || null;
     },
 
     // cfg is invisible to markup — expose the two static options as methods.
@@ -74,12 +99,13 @@ function boardDropdown(cfg) {
     // ── Trigger display ─────────────────────────────────────────────────────
 
     triggerLabel() {
+      if (cfg.triggerLabel) return cfg.triggerLabel();
       const g = this.selectedItem();
       return g ? `${g.board_name} (${g.image_count || 0})` : cfg.placeholder;
     },
 
     thumbSrc(g) {
-      const name = g && (g.latest_image || g.latest_image_name);
+      const name = g && this.thumbName(g);
       return name ? `/api/v1/images/i/${name}/thumbnail` : null;
     },
 
@@ -90,7 +116,7 @@ function boardDropdown(cfg) {
     initialHighlight() {
       const opts = this.visibleOptions();
       if (!opts.length) return -1;
-      const i = opts.findIndex(o => o.board_id === this.selectedId());
+      const i = opts.findIndex(o => this.keyOf(o) === this.selectedId());
       return i === -1 ? 0 : i;
     },
 
@@ -160,9 +186,14 @@ function boardDropdown(cfg) {
       if (!trigger) return;
       const rect = trigger.getBoundingClientRect();
       const gap = 4, pad = 8, maxH = 260;
+      const width = cfg.menuWidth || rect.width;
       const spaceBelow = window.innerHeight - rect.bottom - gap - pad;
       const spaceAbove = rect.top - gap - pad;
-      const style = { position: 'fixed', left: `${rect.left}px`, width: `${rect.width}px` };
+      // Horizontal: right-align-into-viewport clamp so a menu opened from a
+      // right-edge icon button (with a wider-than-trigger width) stays fully
+      // on screen; never further left than pad.
+      const left = Math.max(pad, Math.min(rect.left, window.innerWidth - width - pad));
+      const style = { position: 'fixed', left: `${left}px`, width: `${width}px` };
       // Prefer opening downward; flip up when below is cramped and above has room.
       if (spaceBelow >= Math.min(maxH, 160) || spaceBelow >= spaceAbove) {
         style.top = `${rect.bottom + gap}px`;
@@ -189,7 +220,7 @@ function boardDropdown(cfg) {
       } else if (e.key === 'Enter') {
         e.preventDefault();
         const opt = this.highlightedOption();
-        if (opt) this.select(opt.board_id);
+        if (opt) this.select(this.keyOf(opt));
       } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
         e.preventDefault();  // keep caret moves and the gallery-grid arrow nav out of it
         this.moveHighlight(e.key === 'ArrowDown' ? 1 : -1);

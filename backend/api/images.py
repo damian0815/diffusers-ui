@@ -212,6 +212,72 @@ async def set_star(image_name: str, starred: bool, session=Depends(get_session))
     return _image_record_to_dict(record)
 
 
+@router.patch("/i/{image_name}/bookmark")
+async def set_bookmark(image_name: str, bookmarked: bool, session=Depends(get_session)):
+    """Toggle the explicit bookmark flag on an image.
+
+    ``bookmarked`` is independent of ``starred`` (which means "high quality").
+    No WebSocket broadcast — same precedent as /star; the local UI updates
+    itself and cross-tab staleness is acceptable.
+    """
+    service = GalleryService(session)
+    try:
+        record = await service.set_bookmarked(image_name, bookmarked)
+    except ImageNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    return _image_record_to_dict(record)
+
+
+@router.get("/bookmarks")
+async def list_bookmarks(board_id: str, session=Depends(get_session)):
+    """Explicit bookmarks of one board plus its implicit last-viewed image.
+
+    Response: ``{"last_viewed": <image dict> | null, "items": [<image dict>, ...]}``
+    with items ordered by request serial desc (nulls last), then created desc.
+
+    Contract: ``last_viewed`` may ALSO be explicitly bookmarked — it is then
+    returned in both places; the client de-duplicates when building dropdown
+    rows. This keeps the two concepts independent.
+    """
+    service = GalleryService(session)
+    try:
+        last_viewed = await service.get_last_image(board_id)
+        items = await service.list_bookmarked_images(board_id)
+    except GalleryNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    return {
+        "last_viewed": _image_record_to_dict(last_viewed) if last_viewed else None,
+        "items": [_image_record_to_dict(r) for r in items],
+    }
+
+
+@router.put("/i/{image_name}/last-viewed")
+async def set_last_viewed(image_name: str, session=Depends(get_session)):
+    """Record ``image_name`` as the last-viewed image of the board it lives on.
+
+    The board is derived server-side from the image, so a selection made from
+    the queue viewer records against the image's own board. When the image has
+    no gallery there is nothing to point at — still 200 with ``board_id: null``.
+    The response is the image dict plus ``board_id`` so the frontend can store
+    it directly as its last-viewed row. No broadcast: navigation state must
+    not yank other tabs around.
+    """
+    service = GalleryService(session)
+    try:
+        record = await service.set_last_image(image_name)
+    except ImageNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    if record is None:
+        # Image exists but lives on no board — set_last_image returns None.
+        record = await service.get_image(image_name)
+        payload = _image_record_to_dict(record)
+        payload["board_id"] = None
+        return payload
+    payload = _image_record_to_dict(record)
+    payload["board_id"] = record.gallery.board_id
+    return payload
+
+
 @router.post("/i/{image_name}/tags/{tag_name}")
 async def add_tag(image_name: str, tag_name: str, session=Depends(get_session)):
     """Add a tag to an image."""
@@ -304,6 +370,7 @@ def _image_record_to_dict(record) -> dict:
         "model_key": record.model_key,
         "model_name": record.model_name,
         "starred": record.starred,
+        "bookmarked": bool(record.bookmarked),
         "request_serial_number": record.request_serial_number,
         "gen_seq": record.request_serial_number,  # legacy alias
         "created_at": record.created_at.strftime("%Y-%m-%d %H:%M:%S.%f") if record.created_at else None,

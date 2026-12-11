@@ -34,7 +34,6 @@ function gallery() {
     selectedImageName: null,
     thumbsPerRow: 3,
     _dragSrcIdx: null,
-    _pendingRestore: false,
 
     // ── Comparison mode ──────────────────────────────────────────────────
     mode: 'browse',                 // 'browse' | 'compare'
@@ -58,6 +57,12 @@ function gallery() {
 
     // ── Navigation state ─────────────────────────────────────────────────
     _isNavigating: false,     // true while jumping to a specific offset/image
+    _jumpToken: 0,            // jumpToImage stale-run guard (bumped per jump)
+
+    // ── Bookmarks (server-side, scoped to the current board) ─────────────
+    lastViewedImage: null,    // implicit bookmark: image dict of last browse selection
+    bookmarkItems: [],        // explicit bookmarks: image dicts, serial desc
+    _lastViewedSaveTimer: null,
 
     // ── Context menu ─────────────────────────────────────────────────────
     ctxMenu: { open: false, x: 0, y: 0 },
@@ -99,11 +104,9 @@ function gallery() {
       this._restoreGalleryUiState();
       await this.loadGalleries();
       this._notifyBoardChanged();
-      this.$watch('selectedBoardId', (newVal, oldVal) => {
+      this.$watch('selectedBoardId', () => {
         this._notifyBoardChanged();
-        this._saveGalleryState(oldVal);
       });
-      this.$watch('selectedImageName', () => this._saveGalleryState(this.selectedBoardId));
 
       for (const f of ['selectedBoardId', 'search', 'sortBy', 'sortDir', 'starredFirst', 'thumbsPerRow',
                        'compareFields', 'compareModels', 'compareKnownModels', 'compareConfig',
@@ -127,72 +130,12 @@ function gallery() {
       });
 
       // Navigate to a specific gallery and select an image (from info overlay).
-      // Loads pages until the target image is found, then assigns all at once
-      // so partial thumbnails are never rendered mid-search.
+      // jumpToImage loads pages until the target is found, then assigns all at
+      // once so partial thumbnails are never rendered mid-search.
       window.addEventListener('navigate-board', async (e) => {
         const { boardId, imageName } = e.detail;
         if (!boardId || !imageName) return;
-        this.mode = 'browse';  // §3.6: board-scoped navigation always exits comparison mode
-        this._isNavigating = true;
-        this.selectedBoardId = boardId;
-        this.$dispatch('select-image', { imageName: null });
-        this.selectedImageName = null;
-        this._clearSelection();
-        this.images = [];
-        this.offset = 0;
-        this.total = 0;
-        this.hasMore = true;
-
-        const temp = [];
-        let loadOff = 0;
-        let found = false;
-        while (!found) {
-          try {
-            const params = new URLSearchParams({
-              board_id: boardId, offset: loadOff, limit: this.limit,
-            });
-            if (this.search) params.set('search', this.search);
-            params.set('sort_by', this.sortBy);
-            params.set('sort_dir', this.sortDir);
-            if (this.starredFirst) params.set('starred_first', 'true');
-            const resp = await fetch(`/api/v1/images/?${params}`);
-            if (!resp.ok) break;
-            const data = await resp.json();
-            this.total = data.total;
-            const batch = data.items;
-            temp.push(...batch);
-
-            const localIdx = batch.findIndex(i => i.image_name === imageName);
-            if (localIdx !== -1) {
-              found = true;
-              this.images = temp;
-              this.offset = loadOff + batch.length;
-              this.hasMore = batch.length === this.limit;
-              const globalIdx = loadOff + localIdx;
-              this.selectImage(imageName, globalIdx);
-              this.$nextTick(() => {
-                document.querySelectorAll('.thumb-wrapper')[globalIdx]
-                  ?.scrollIntoView({ block: 'nearest' });
-              });
-              break;
-            }
-            loadOff += batch.length;
-            if (batch.length < this.limit) break;
-          } catch (_) { break; }
-        }
-        if (!found) {
-          if (temp.length > 0) {
-            this.images = temp.slice(0, this.limit);
-            this.offset = this.limit;
-            this.hasMore = temp.length === this.limit;
-          } else {
-            this.images = [];
-            this.offset = 0;
-            this.hasMore = true;
-            await this.loadMore();
-          }
-        }
-        this._isNavigating = false;
+        await this.jumpToImage(imageName, { boardId, switchBoard: true });
       });
 
       // Receive models list from app component
@@ -221,8 +164,7 @@ function gallery() {
           if (!this.galleries.some(g => g.board_id === this.selectedBoardId)) {
             this.selectedBoardId = this.galleries[0].board_id;
           }
-          this._pendingRestore = true;
-          await this.loadMore();
+          await this.openGallery(this.selectedBoardId);
         }
       } catch (e) {}
     },
@@ -231,13 +173,12 @@ function gallery() {
       this.$dispatch('select-image', { imageName: null });
       this.selectedImageName = null;
       this._clearSelection();
-      this._pendingRestore = true;
-      this.resetAndLoad();
+      this.openGallery(this.selectedBoardId);
     },
 
-    resetAndLoad() {
+    async resetAndLoad() {
       this.images = []; this.offset = 0; this.total = 0; this.hasMore = true;
-      this.loadMore();
+      await this.loadMore();
     },
 
     async selectGallery(boardId) {
@@ -245,12 +186,57 @@ function gallery() {
       this.$dispatch('select-image', { imageName: null });
       this.selectedImageName = null;
       this._clearSelection();
-      this._pendingRestore = true;
-      this.resetAndLoad();
+      await this.openGallery(boardId);
     },
 
-    _galleryStateKey(boardId) {
-      return `gallery-state:${boardId}`;
+    // Fetch the current board's bookmark payload into lastViewedImage /
+    // bookmarkItems. Tolerates failures (keeps the previous values) and
+    // ignores a response for a board that is no longer open.
+    async _loadBookmarks(boardId = this.selectedBoardId) {
+      if (!boardId) return;
+      try {
+        const resp = await fetch(`/api/v1/images/bookmarks?board_id=${encodeURIComponent(boardId)}`);
+        if (!resp.ok) return;
+        const data = await resp.json();
+        if (boardId !== this.selectedBoardId) return;   // switched while fetching
+        this.lastViewedImage = data.last_viewed ?? null;
+        this.bookmarkItems = data.items ?? [];
+      } catch (_) { /* keep the previous values */ }
+    },
+
+    // Single entry point for "the panel now shows board boardId": fetch the
+    // board's bookmark payload, then jump to the implicit last-viewed image
+    // (or load the first page when there is nothing to restore).
+    async openGallery(boardId) {
+      // Reset the previous board's state first so stale rows never flash.
+      this.lastViewedImage = null;
+      this.bookmarkItems = [];
+      await this._loadBookmarks(boardId);
+      const target = this._pickRestoreTarget(
+        this.lastViewedImage?.image_name ?? null, this._loadGalleryState(boardId));
+      if (this.mode === 'browse' && target) {
+        await this.jumpToImage(target, { boardId });
+      } else {
+        await this.resetAndLoad();
+      }
+    },
+
+    // Server-side pointer wins; the legacy gallery-state:<board> localStorage
+    // blob is only a one-time fallback for pre-server bookmarks.
+    _pickRestoreTarget(serverTarget, legacyState) {
+      return serverTarget || legacyState?.selectedImageName || null;
+    },
+
+    // Migration-only READ of the legacy per-board selection blobs written by
+    // older versions (key gallery-state:<boardId>). Nothing writes or deletes
+    // these keys any more — the server-side last-viewed bookmark replaced
+    // them; this fallback exists so pre-existing positions keep working.
+    _loadGalleryState(boardId) {
+      if (!boardId) return null;
+      try {
+        const raw = localStorage.getItem(`gallery-state:${boardId}`);
+        return raw ? JSON.parse(raw) : null;
+      } catch (_) { return null; }
     },
 
     _restoreGalleryUiState() {
@@ -314,35 +300,6 @@ function gallery() {
       }
       if (flush) Persist.flush(GALLERY_STATE_KEY, state);
       else Persist.setDebounced(GALLERY_STATE_KEY, state);
-    },
-
-    _saveGalleryState(boardId) {
-      if (!boardId) return;
-      try {
-        const state = { selectedImageName: this.selectedImageName };
-        localStorage.setItem(this._galleryStateKey(boardId), JSON.stringify(state));
-      } catch (_) {}
-    },
-
-    _loadGalleryState(boardId) {
-      if (!boardId) return null;
-      try {
-        const raw = localStorage.getItem(this._galleryStateKey(boardId));
-        return raw ? JSON.parse(raw) : null;
-      } catch (_) { return null; }
-    },
-
-    _restoreGalleryState() {
-      const state = this._loadGalleryState(this.selectedBoardId);
-      if (!state || !state.selectedImageName) return;
-      const idx = this.images.findIndex(i => i.image_name === state.selectedImageName);
-      if (idx !== -1) {
-        this.selectImage(state.selectedImageName, idx);
-        this.$nextTick(() => {
-          document.querySelectorAll('.thumb-wrapper')[idx]
-            ?.scrollIntoView({ block: 'nearest' });
-        });
-      }
     },
 
     _clearSelection() {
@@ -482,6 +439,88 @@ function gallery() {
 
     // ── Gallery position navigation ──────────────────────────────────────
 
+    // Load pages from offset 0 until imageName is found, then select it and
+    // scroll it into view; assign all loaded pages at once so partial
+    // thumbnails are never rendered mid-search. with switchBoard the panel's
+    // state is reset for the new board first (the old navigate-board flow).
+    // Stale-run protection: a newer jump (or a board change) invalidates this
+    // loop via _jumpToken, so its pages/selection are never applied late.
+    async jumpToImage(imageName, { boardId = this.selectedBoardId, switchBoard = false } = {}) {
+      if (!boardId || !imageName) return;
+      const token = this._jumpToken = (this._jumpToken || 0) + 1;
+      const stale = () => token !== this._jumpToken || this.selectedBoardId !== boardId;
+      this._isNavigating = true;
+      try {
+        this.mode = 'browse';  // §3.6: board-scoped navigation always exits comparison mode
+        if (switchBoard) {
+          this.selectedBoardId = boardId;
+          this.$dispatch('select-image', { imageName: null });
+          this.selectedImageName = null;
+          this._clearSelection();
+          this.images = [];
+          this.offset = 0;
+          this.total = 0;
+          this.hasMore = true;
+        }
+
+        const temp = [];
+        let loadOff = 0;
+        let found = false;
+        while (!found) {
+          let batch = null;
+          try {
+            const params = new URLSearchParams({
+              board_id: boardId, offset: loadOff, limit: this.limit,
+            });
+            if (this.search) params.set('search', this.search);
+            params.set('sort_by', this.sortBy);
+            params.set('sort_dir', this.sortDir);
+            if (this.starredFirst) params.set('starred_first', 'true');
+            const resp = await fetch(`/api/v1/images/?${params}`);
+            if (resp.ok) {
+              const data = await resp.json();
+              this.total = data.total;
+              batch = data.items;
+            }
+          } catch (_) {}
+          if (stale()) return;   // a newer jump/board owns the panel now
+          if (!batch) break;     // fetch failed — fall back to page 1
+          temp.push(...batch);
+
+          const localIdx = batch.findIndex(i => i.image_name === imageName);
+          if (localIdx !== -1) {
+            found = true;
+            this.images = temp;
+            this.offset = loadOff + batch.length;
+            this.hasMore = batch.length === this.limit;
+            const globalIdx = loadOff + localIdx;
+            this.selectImage(imageName, globalIdx);
+            this.$nextTick(() => {
+              document.querySelectorAll('.thumb-wrapper')[globalIdx]
+                ?.scrollIntoView({ block: 'nearest' });
+            });
+            break;
+          }
+          loadOff += batch.length;
+          if (batch.length < this.limit) break;
+        }
+        if (!found) {
+          if (temp.length > 0) {
+            // Image vanished (deleted/moved) or filters exclude it — show page 1.
+            this.images = temp.slice(0, this.limit);
+            this.offset = this.limit;
+            this.hasMore = temp.length === this.limit;
+          } else {
+            if (stale()) return;
+            this._isNavigating = false;   // let the fallback's loadMore run
+            this.resetAndLoad();
+          }
+        }
+      } finally {
+        if (token === this._jumpToken) this._isNavigating = false;
+      }
+    },
+
     async jumpToOffset(offset) {
       if (this.loading || this._isNavigating) return;
       this._isNavigating = true;
@@ -537,12 +576,6 @@ function gallery() {
       } catch (e) {
       } finally {
         this.loading = false;
-        // Per-board restore is a browse-mode concept; in compare mode the
-        // reference is highlighted by loadComparePage() itself.
-        if (this._pendingRestore && this.mode === 'browse') {
-          this._pendingRestore = false;
-          this._restoreGalleryState();
-        }
       }
     },
 
@@ -635,6 +668,28 @@ function gallery() {
       this.selectedImageNames = imageName ? [imageName] : [];
       if (idx !== null) this._lastClickIdx = idx;
       this.$dispatch('select-image', { imageName, fromGallery: true });
+      this._scheduleLastViewedSave(imageName);
+    },
+
+    // Debounced PUT of the implicit last-viewed bookmark for one browse-mode
+    // selection. Rapid arrow-key navigation replaces the timer, so a burst
+    // produces a single request with the final image. Compare-mode selections
+    // are not recorded (compare results span boards). Null is ignored, so the
+    // "clear selection on board switch" flow can never wipe a restore point.
+    _scheduleLastViewedSave(imageName) {
+      if (!imageName || this.mode === 'compare') return;
+      if (this._lastViewedSaveTimer) clearTimeout(this._lastViewedSaveTimer);
+      this._lastViewedSaveTimer = setTimeout(async () => {
+        this._lastViewedSaveTimer = null;
+        try {
+          const resp = await fetch(
+            `/api/v1/images/i/${encodeURIComponent(imageName)}/last-viewed`,
+            { method: 'PUT' },
+          );
+          // The payload carries board_id + metadata the dropdown row needs.
+          if (resp.ok) this.lastViewedImage = await resp.json();
+        } catch (_) { /* swallow — the next selection retries */ }
+      }, 400);
     },
 
     // Click handler for thumbnails — handles plain / shift / cmd(ctrl)
@@ -669,6 +724,9 @@ function gallery() {
       } else {
         this.selectedImageNames = [];
       }
+      // Queue viewer / info overlay selections record against the image's own
+      // board (derived server-side), not whichever board is open here.
+      this._scheduleLastViewedSave(name);
     },
 
     // ── Hover actions ────────────────────────────────────────────────────
@@ -686,6 +744,74 @@ function gallery() {
       } catch (e) {
         if (img) img.starred = !starred;
       }
+    },
+
+    // ── Bookmarks ────────────────────────────────────────────────────────
+
+    // One optimistic PATCH; reverts silently on network failure (matches
+    // starImage). Callers refresh the dropdown state via _loadBookmarks().
+    async _patchBookmark(imageName, bookmarked) {
+      const img = this.images.find(i => i.image_name === imageName);
+      if (img) img.bookmarked = bookmarked;
+      try {
+        const resp = await fetch(
+          `/api/v1/images/i/${encodeURIComponent(imageName)}/bookmark?bookmarked=${bookmarked}`,
+          { method: 'PATCH' },
+        );
+        if (resp.ok && img) img.bookmarked = (await resp.json()).bookmarked;
+      } catch (e) {
+        if (img) img.bookmarked = !bookmarked;
+      }
+    },
+
+    async toggleBookmark(imageName, bookmarked) {
+      await this._patchBookmark(imageName, bookmarked);
+      await this._loadBookmarks();
+    },
+
+    // Rows for the header dropdown: the pinned "Last viewed" row first, then
+    // every explicit bookmark except a duplicate of the last-viewed image.
+    // (The server intentionally returns the image in both places.)
+    bookmarkRows() {
+      const rows = [];
+      const last = this.lastViewedImage;
+      if (last) rows.push({ ...last, isLast: true });
+      for (const b of this.bookmarkItems) {
+        if (!last || b.image_name !== last.image_name) rows.push(b);
+      }
+      return rows;
+    },
+
+    // True when at least one image is selected and all selections are
+    // bookmarked — drives the context-menu label and the bulk decision.
+    selectedAllBookmarked() {
+      if (!this.selectedImageNames.length) return false;
+      return this.selectedImageNames.every(
+        name => this.images.find(i => i.image_name === name)?.bookmarked);
+    },
+
+    // Bulk toggle from the context menu: unbookmark all when every selected
+    // image is bookmarked, otherwise bookmark all. Sequential PATCHes like
+    // deleteSelected, one bookmark reload at the end.
+    async toggleBookmarkSelected() {
+      const names = [...this.selectedImageNames];
+      if (!names.length) return;
+      this.ctxMenu.open = false;
+      const value = !this.selectedAllBookmarked();
+      for (const name of names) await this._patchBookmark(name, value);
+      await this._loadBookmarks();
+    },
+
+    jumpToBookmark(imageName) {
+      this.jumpToImage(imageName, { boardId: this.selectedBoardId });
+    },
+
+    // Secondary text for a bookmark dropdown row: "#<serial> · <YYYY-MM-DD>",
+    // with em-dash placeholders (never raw ISO strings).
+    bookmarkMeta(image) {
+      const serial = image?.request_serial_number ?? null;
+      const date = (image?.created_at || '').slice(0, 10);
+      return `#${serial ?? '—'} · ${date || '—'}`;
     },
 
     async deleteImage(imageName) {
@@ -932,8 +1058,7 @@ function gallery() {
     // ── WebSocket event handler ──────────────────────────────────────────
 
     _handleWsEvent(msg) {
-      const { event, data } = msg;
-      if (event === 'board_created') {
+      const { event, data } = msg;      if (event === 'board_created') {
         if (!this.galleries.some(g => g.board_id === data.board_id)) {
           data.image_count = data.image_count ?? 0;
           data.latest_image = data.latest_image ?? null;
@@ -952,7 +1077,7 @@ function gallery() {
           this.$dispatch('select-image', { imageName: null });
           this.selectedImageName = null;
           this._clearSelection();
-          this.resetAndLoad();
+          this.openGallery(this.selectedBoardId);
         }
       } else if (event === 'image_created') {
         const g = this.galleries.find(x => x.board_id === data.board_id);
@@ -973,6 +1098,10 @@ function gallery() {
           this.total += 1;
         }
       } else if (event === 'image_deleted') {
+        // Keep bookmark state consistent even if the image isn't on the grid
+        // (a delete in another tab / from the queue viewer).
+        this.bookmarkItems = this.bookmarkItems.filter(b => b.image_name !== data.image_name);
+        if (this.lastViewedImage?.image_name === data.image_name) this.lastViewedImage = null;
         const gDel = this.galleries.find(x => x.board_id === data.board_id);
         if (gDel) {
           gDel.image_count = Math.max(0, (gDel.image_count || 0) - 1);
@@ -993,6 +1122,12 @@ function gallery() {
           }
         }
       } else if (event === 'images_moved') {
+        // Bookmarks travel with the image rows — re-fetch the board's rows
+        // whenever the current board is either side of the move.
+        if (data.source_board_id === this.selectedBoardId ||
+            data.target_board_id === this.selectedBoardId) {
+          this._loadBookmarks();
+        }
         const srcG = this.galleries.find(x => x.board_id === data.source_board_id);
         if (srcG) {
           const moved = (data.image_names || []).length;
@@ -1049,7 +1184,7 @@ function gallery() {
           this.galleries.push(g);
           this._notifyGalleriesUpdated();
           this.selectedBoardId = g.board_id;
-          this.resetAndLoad();
+          this.openGallery(g.board_id);
         }
       } catch (e) {}
     },

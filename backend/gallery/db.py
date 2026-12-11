@@ -76,6 +76,14 @@ def _apply_inline_migrations(conn) -> None:
         if "lora_keys" not in existing:
             conn.execute(text("ALTER TABLE images ADD COLUMN lora_keys TEXT"))
             conn.execute(text("ALTER TABLE images ADD COLUMN lora_strengths TEXT"))
+        # Explicit bookmark flag (independent of starred)
+        if "bookmarked" not in existing:
+            conn.execute(text("ALTER TABLE images ADD COLUMN bookmarked BOOLEAN DEFAULT 0"))
+    if "galleries" in tables:
+        existing = _column_names(conn, "galleries")
+        # Implicit "last viewed" bookmark pointer per board
+        if "last_image_name" not in existing:
+            conn.execute(text("ALTER TABLE galleries ADD COLUMN last_image_name VARCHAR"))
     if "queue_items" in tables:
         existing = _column_names(conn, "queue_items")
         if "board_id" not in existing:

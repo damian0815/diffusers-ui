@@ -31,6 +31,10 @@ List all galleries (boards).
 ```
 `image_count` is only present when returned from the list endpoint.
 
+Galleries also store a nullable `last_image_name` column — the implicit "last
+viewed" bookmark maintained by the Images endpoints below; it is not part of
+the boards response.
+
 ### `POST /?board_name=My+Gallery`
 
 Create a new gallery.
@@ -205,6 +209,7 @@ Return generation metadata for an image.
   "model_key": "model-key",
   "model_name": "Model Name",
   "starred": false,
+  "bookmarked": false,
   "request_serial_number": 42,
   "created_at": "2025-01-15 10:30:00.123456",
   "tags": ["tag1", "tag2"],
@@ -246,6 +251,49 @@ Set the starred flag on an image.
 **Query** `starred` (bool, required)
 
 **Response** Full image record dict.
+
+### `PATCH /i/{image_name}/bookmark?bookmarked=true`
+
+Set the explicit bookmark flag (`images.bookmarked`) on an image. `bookmarked`
+is independent of `starred`: starred means "high quality", bookmarked means
+"come back to this".
+
+**Query** `bookmarked` (bool, required)
+
+**Response** Full image record dict. No WebSocket broadcast (same precedent as
+`/star`) — the local UI updates itself; cross-tab staleness is acceptable.
+
+### `GET /bookmarks?board_id=uuid`
+
+The current board's explicit bookmarks plus its implicit last-viewed image.
+
+**Query** `board_id` (str, required) — gallery UUID. `404` when the board does not exist.
+
+**Response**
+```json
+{
+  "last_viewed": { /* image record dict, or null */ },
+  "items": [ /* image record dicts, request_serial_number DESC NULLS LAST then created_at DESC */ ]
+}
+```
+
+`last_viewed` reflects `galleries.last_image_name` and is `null` when unset, or
+when the pointed-to image was deleted or moved to another board. The
+last-viewed image may also be explicitly bookmarked; it is then returned in
+**both** `last_viewed` and `items` — clients de-duplicate when building
+dropdown rows, which keeps the two concepts independent.
+
+### `PUT /i/{image_name}/last-viewed`
+
+Record the image as the last-viewed image of its board (implicit bookmark).
+The board is derived server-side from the image, so a selection made from the
+queue viewer records against the image's own board, not whichever board is
+open. A newer PUT simply replaces the previous pointer; deleting the image or
+moving it to another board clears the old board's pointer.
+
+**Response** Full image record dict plus `"board_id"` (UUID, or `null` when the
+image belongs to no board — still `200`). `404` if the image does not exist.
+No WebSocket broadcast: navigation state must not yank other tabs around.
 
 ### `POST /i/{image_name}/tags/{tag_name}`
 

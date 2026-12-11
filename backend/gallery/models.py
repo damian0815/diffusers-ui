@@ -30,6 +30,9 @@ class Gallery(Base):
     board_id = Column(String, unique=True, index=True)  # UUID string
     name = Column(String, nullable=False)
     created_at = Column(DateTime, default=datetime.utcnow)
+    # Implicit "last viewed" bookmark: image_name of the last image selected
+    # in browse mode on this board. NULL when unset or stale.
+    last_image_name = Column(String, nullable=True)
     images = relationship("ImageRecord", back_populates="gallery")
 
 
@@ -75,6 +78,7 @@ class ImageRecord(Base):
     lora_strengths = Column(String, nullable=True)   # JSON-encoded list of strengths
 
     starred = Column(Boolean, default=False)
+    bookmarked = Column(Boolean, default=False)
     created_at = Column(DateTime, default=datetime.utcnow)
     tags = relationship("Tag", secondary=image_tags, back_populates="images")
 
