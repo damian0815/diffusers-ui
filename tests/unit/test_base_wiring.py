@@ -173,13 +173,18 @@ async def test_worker_fails_img2img_before_load(base):
 
 
 @pytest.mark.parametrize("base", NEW_BASES)
-async def test_worker_fails_loras_before_load(base):
+async def test_worker_accepts_loras_after_the_gate(base):
+    """diffusers-ui-pg6 flipped loras=True on the modern bases: a LoRA request
+    must PASS the capability gate (pipeline load proceeds). The injection
+    route itself is contract-tested in tests/integration/test_modern_bases.py.
+    If a future caps regression re-enables the fail-fast, this fails."""
     worker = _bare_worker()
+    worker._queue.mark_processing = AsyncMock()
     entry = make_base_entry("mk", base)
     worker._registry.get.return_value = entry
-    item = QueueItem(params=make_params(model_key="mk", lora_keys=["a.safetensors"]))
-    oom = await worker._run_batch([item])
-    assert oom is False
-    worker._loader.load.assert_not_called()
-    error = worker._queue.mark_failed.await_args.args[1]
-    assert "LoRA" in error and base in error
+    item = QueueItem(params=make_params(
+        model_key="mk", lora_keys=["a.safetensors"], lora_strengths=[1.0]))
+    await worker._run_batch([item])
+    worker._loader.load.assert_called_once()
+    fail_errors = [c.args[1] for c in worker._queue.mark_failed.await_args_list]
+    assert not any("LoRA" in e for e in fail_errors), fail_errors

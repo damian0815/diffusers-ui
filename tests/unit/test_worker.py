@@ -1,6 +1,7 @@
 """Unit tests for PipelineWorker — submission serial preservation."""
 import pytest
 from unittest.mock import AsyncMock, MagicMock
+from types import SimpleNamespace
 
 from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker
 from sqlalchemy.pool import StaticPool
@@ -173,7 +174,7 @@ async def test_load_loras_loads_and_activates_new_lora(worker_ctx):
     pipeline = FakePipeline()
     filename = "my_lora.safetensors"
 
-    await worker._load_loras(pipeline, [_item_with_lora(filename, 0.7)])
+    await worker._load_loras(pipeline, [_item_with_lora(filename, 0.7)], "sdxl")
 
     pipeline.load_lora_weights.assert_called_once_with(
         settings.loras_dir, weight_name=filename, adapter_name="lora_adapter_0"
@@ -190,8 +191,8 @@ async def test_load_loras_same_set_only_updates_weights(worker_ctx):
     pipeline = FakePipeline()
     filename = "my_lora.safetensors"
 
-    await worker._load_loras(pipeline, [_item_with_lora(filename, 0.5)])
-    await worker._load_loras(pipeline, [_item_with_lora(filename, 0.9)])
+    await worker._load_loras(pipeline, [_item_with_lora(filename, 0.5)], "sdxl")
+    await worker._load_loras(pipeline, [_item_with_lora(filename, 0.9)], "sdxl")
 
     pipeline.load_lora_weights.assert_called_once()
     pipeline.set_adapters.assert_called_with(["lora_adapter_0"], adapter_weights=[0.9])
@@ -205,8 +206,8 @@ async def test_load_loras_unloads_with_unload_lora_weights(worker_ctx):
     pipeline = FakePipeline()
     filename = "my_lora.safetensors"
 
-    await worker._load_loras(pipeline, [_item_with_lora(filename, 0.5)])
-    await worker._load_loras(pipeline, [QueueItem(params=make_params())])
+    await worker._load_loras(pipeline, [_item_with_lora(filename, 0.5)], "sdxl")
+    await worker._load_loras(pipeline, [QueueItem(params=make_params())], "sdxl")
 
     pipeline.unload_lora_weights.assert_called_once()
     pipeline.unload_lora.assert_not_called()
@@ -226,7 +227,46 @@ async def test_load_loras_skips_failed_load_but_keeps_others(worker_ctx):
     )
     item = QueueItem(params=make_params(lora_keys=[good, bad], lora_strengths=[1.0, 1.0]))
 
-    await worker._load_loras(pipeline, [item])
+    await worker._load_loras(pipeline, [item], "sdxl")
 
     assert worker._loaded_loras == {good}
     pipeline.set_adapters.assert_called_once_with(["lora_adapter_1"], adapter_weights=[1.0])
+
+
+class FakeTransformer:
+    """Records the model-level PEFT calls the transformer route makes."""
+
+    def __init__(self):
+        self.load_lora_adapter = MagicMock()
+        self.unload_lora = MagicMock()
+        self.enable_lora = MagicMock()
+        self.set_adapters = MagicMock()
+
+
+@pytest.mark.asyncio
+async def test_load_loras_transformer_route_when_lora_target_is_transformer(worker_ctx):
+    """openmoss (BaseSpec.lora_target="transformer"): no pipeline-level LoRA API
+    exists, so adapters go onto pipeline.transformer with model-level call
+    shapes (weights=, unload_lora) — diffusers-ui-pg6."""
+    _, _, _, worker = worker_ctx
+    transformer = FakeTransformer()
+    pipeline = SimpleNamespace(transformer=transformer)  # no pipeline-level lora attrs
+    filename = "mossy_lora.safetensors"
+
+    await worker._load_loras(pipeline, [_item_with_lora(filename, 0.6)], "openmoss")
+
+    transformer.load_lora_adapter.assert_called_once()
+    call = transformer.load_lora_adapter.call_args
+    assert call.args[0] == settings.loras_dir
+    assert call.kwargs["weight_name"] == filename
+    assert call.kwargs["adapter_name"] == "lora_adapter_0"
+    # missing file -> header unreadable -> prefix None (bare keys assumed)
+    assert call.kwargs["prefix"] is None
+    transformer.enable_lora.assert_called_once()
+    transformer.set_adapters.assert_called_once_with(["lora_adapter_0"], weights=[0.6])
+    assert worker._loaded_loras == {filename}
+
+    # set change -> model-level unload (not pipeline.unload_lora_weights)
+    await worker._load_loras(pipeline, [QueueItem(params=make_params())], "openmoss")
+    transformer.unload_lora.assert_called_once()
+    assert worker._loaded_loras == set()

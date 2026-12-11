@@ -93,8 +93,22 @@ def test_public_dict_variant_defaults_shape():
 def test_public_dict_omits_loader_internals():
     d = spec_to_public_dict(spec_for("openmoss"))
     for hidden in ("loader_kind", "dtype", "quantizable_components",
-                   "custom_pipeline", "reinit_scheduler"):
+                   "custom_pipeline", "reinit_scheduler", "lora_target"):
         assert hidden not in d
+
+
+def test_modern_bases_support_loras_via_declared_routes():
+    """diffusers-ui-pg6: LoRAs are enabled on every modern base, injected via
+    the pipeline mixin where diffusers implements it and via transformer-level
+    PEFT for the remote-code openmoss pipeline."""
+    for base in ("krea2", "openmoss", "zimage"):
+        assert spec_for(base).capabilities.loras is True, base
+    assert spec_for("krea2").lora_target == "pipeline"
+    assert spec_for("zimage").lora_target == "pipeline"
+    assert spec_for("openmoss").lora_target == "transformer"
+    # img2img remains unsupported on all modern bases
+    for base in ("krea2", "openmoss", "zimage"):
+        assert spec_for(base).capabilities.img2img is False, base
 
 
 # ── registry rejects unknown bases (HTTP 400 at the API) ──────────────────

@@ -16,6 +16,7 @@ from diffusers import SanaPAGPipeline
 
 from backend.config import settings
 from backend.domain import GenerationCancelled, QueueItem, ItemStatus
+from backend.model_registry.bases import spec_for
 from backend.pipeline.batcher import get_critical_params
 from backend.pipeline.capabilities import (
     capabilities_for,
@@ -350,12 +351,19 @@ class PipelineWorker:
         logger.warning("Force-enabling VAE slicing as an OOM fallback.")
         self.set_vae_slicing(True)
 
-    async def _load_loras(self, pipeline, batch: list[QueueItem]) -> None:
+    async def _load_loras(self, pipeline, batch: list[QueueItem], base: str) -> None:
         """Load and activate LoRAs for the current batch.
 
         Compares the batch's LoRA set against the currently loaded set and
-        only loads/unloads when the set changes. After loading, calls
-        set_adapters with per-item weights.
+        only loads/unloads when the set changes. After loading, sets the
+        per-item adapter weights.
+
+        The injection ROUTE follows the base's ``BaseSpec.lora_target``
+        (diffusers-ui-pg6): native pipelines take adapters through their
+        LoraPipeline mixin (``pipeline.load_lora_weights`` — which also runs
+        the community-format converters for krea2/zimage); remote-code
+        pipelines without a pipeline-level LoRA API (openmoss) get PEFT
+        adapters injected directly on their ``ModelMixin`` transformer.
         """
         # Collect unique LoRA filenames from the batch
         batch_loras: dict[str, float] = {}
@@ -365,6 +373,40 @@ class PipelineWorker:
                     batch_loras[key] = strength
 
         batch_lora_set = set(batch_loras.keys())
+        if not batch_lora_set and not self._loaded_loras:
+            return  # nothing to do — never touch pipeline LoRA state at all
+
+        if spec_for(base).lora_target == "pipeline":
+            def load_one(filename: str, adapter_name: str) -> None:
+                pipeline.load_lora_weights(
+                    settings.loras_dir, weight_name=filename, adapter_name=adapter_name
+                )
+            def enable() -> None:
+                pipeline.enable_lora()
+            def set_weights(names: list[str], weights: list[float]) -> None:
+                pipeline.set_adapters(names, adapter_weights=weights)
+            def unload() -> None:
+                pipeline.unload_lora_weights()
+        else:
+            # Attribute lookups stay INSIDE the closures: a no-op batch must not
+            # require pipeline.transformer to exist.
+            def load_one(filename: str, adapter_name: str) -> None:
+                pipeline.transformer.load_lora_adapter(
+                    settings.loras_dir,
+                    weight_name=filename,
+                    adapter_name=adapter_name,
+                    # State dicts may be bare (transformer module names),
+                    # ``transformer.``-prefixed, or ComfyUI-style with a
+                    # ``diffusion_model.`` prefix — resolve from the file.
+                    prefix=self._adapter_key_prefix(settings.loras_dir / filename),
+                )
+            def enable() -> None:
+                pipeline.transformer.enable_lora()
+            def set_weights(names: list[str], weights: list[float]) -> None:
+                pipeline.transformer.set_adapters(names, weights=weights)
+            def unload() -> None:
+                pipeline.transformer.unload_lora()
+
         # Assign short, stable adapter names. Sorted so the same set always maps
         # the same file to the same name across batch boundaries.
         adapter_name_for = {
@@ -377,15 +419,13 @@ class PipelineWorker:
             if batch_lora_set:
                 adapter_names = [adapter_name_for[f] for f in batch_lora_set]
                 weights = [batch_loras[f] for f in batch_lora_set]
-                await asyncio.to_thread(pipeline.enable_lora)
-                await asyncio.to_thread(
-                    pipeline.set_adapters, adapter_names, adapter_weights=weights
-                )
+                await asyncio.to_thread(enable)
+                await asyncio.to_thread(set_weights, adapter_names, weights)
             return
 
         # Unload previous LoRAs if any
         if self._loaded_loras:
-            await asyncio.to_thread(pipeline.unload_lora_weights)
+            await asyncio.to_thread(unload)
             self._loaded_loras.clear()
 
         # Load new LoRAs
@@ -393,12 +433,7 @@ class PipelineWorker:
             loaded = set()
             for filename in batch_lora_set:
                 try:
-                    await asyncio.to_thread(
-                        pipeline.load_lora_weights,
-                        settings.loras_dir,
-                        weight_name=filename,
-                        adapter_name=adapter_name_for[filename],
-                    )
+                    await asyncio.to_thread(load_one, filename, adapter_name_for[filename])
                     loaded.add(filename)
                 except Exception as exc:
                     logger.error("Failed to load LoRA %s: %s", filename, exc)
@@ -409,11 +444,29 @@ class PipelineWorker:
             adapter_names = [adapter_name_for[f] for f in loaded]
             weights = [batch_loras[f] for f in loaded]
             if adapter_names:
-                await asyncio.to_thread(pipeline.enable_lora)
-                await asyncio.to_thread(
-                    pipeline.set_adapters, adapter_names, adapter_weights=weights
-                )
+                await asyncio.to_thread(enable)
+                await asyncio.to_thread(set_weights, adapter_names, weights)
             self._loaded_loras = loaded
+
+    @staticmethod
+    def _adapter_key_prefix(weights_file) -> str | None:
+        """State-dict prefix a transformer-level ``load_lora_adapter`` call
+        must filter on (diffusers-ui-pg6). Reads only the safetensors header.
+
+        ``None`` means the file uses bare transformer module names — pass no
+        filter so every key is kept.
+        """
+        try:
+            from safetensors import safe_open
+            with safe_open(str(weights_file), framework="pt") as f:
+                keys = list(f.keys())
+        except Exception:
+            return None
+        if any(k.startswith("transformer.") for k in keys):
+            return "transformer"
+        if any(k.startswith("diffusion_model.") for k in keys):
+            return "diffusion_model"
+        return None
 
     async def _apply_embedding(self, pipeline, embedding_path: str, name: str) -> None:
         """Load a .safetensors TI and inject its weights into the text encoder.
@@ -504,7 +557,8 @@ class PipelineWorker:
 
         # Capability gate: consult the per-base table BEFORE loading/inference and
         # fail the batch with a clear message when the request uses a feature the
-        # base does not support (img2img/LoRAs on flow-match custom bases).
+        # base does not support (img2img on the flow-match bases; LoRAs only on
+        # bases whose row sets loras=False — all modern bases accept them now).
         caps = capabilities_for(entry.base)
         params = batch[0].params
         unsupported_error = None
@@ -559,7 +613,7 @@ class PipelineWorker:
                 )
 
         # Load and activate LoRAs for this batch
-        await self._load_loras(pipeline, batch)
+        await self._load_loras(pipeline, batch, entry.base)
 
         # Scan prompts for <name> TI tokens, load & rewrite
         raw_prompts = [item.params.prompt for item in batch]

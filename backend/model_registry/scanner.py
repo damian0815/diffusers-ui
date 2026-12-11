@@ -104,6 +104,15 @@ def detect_lora_base(weights_file: Path) -> str:
     """
     Best-effort LoRA base detection from the safetensors key prefixes.
     Falls back to a name-based guess when the header can't be read.
+
+    Modern-base tokens (diffusers-ui-pg6) cover BOTH the raw diffusers key
+    layout (module paths of the transformer class) and the community layouts
+    handled by diffusers' converters — krea2 community files (ComfyUI
+    ``diffusion_model.`` / AI-Toolkit ``base_model.model.``) rename
+    ``text_fusion`` to ``txtfusion`` and ``time_mod_proj`` to ``tproj``, and
+    use ``attn.wq`` where the diffusers model says ``attn.to_q``. Order is
+    distinctive-token-first; zimage/openmoss/krea2 signatures cannot collide
+    with the sana kohya prefix.
     """
     try:
         from safetensors import safe_open
@@ -112,6 +121,14 @@ def detect_lora_base(weights_file: Path) -> str:
     except Exception:
         return _guess_base_from_name(weights_file.parent.name)
 
+    if any("noise_refiner" in k or "context_refiner" in k for k in keys):
+        return "zimage"
+    if any("ffn_up_gate" in k or "video_embedder" in k or "shared_block_modulation" in k
+           for k in keys):
+        return "openmoss"
+    if any("text_fusion" in k or "txtfusion" in k or "time_mod_proj" in k or "tproj." in k
+           or "_tproj" in k or "attn.wq" in k or "attn_wq" in k for k in keys):
+        return "krea2"
     if any("lora_transformer" in k for k in keys):
         return "sana"
     if any("lora_te1" in k or "lora_te2" in k for k in keys):

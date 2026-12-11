@@ -81,6 +81,12 @@ class BaseSpec:
     dtype: str | dict[str, str] = "bfloat16"     # str, or per-module dict with a "default" key
     quantizable_components: tuple[str, ...] = () # e.g. ("transformer", "text_encoder"); VAE never listed
     custom_pipeline: str | None = None           # remote-code pipeline module, e.g. "pipeline_moss_image"
+    lora_target: Literal["pipeline", "transformer"] = "pipeline"
+    # Where the worker injects LoRAs (diffusers-ui-pg6): "pipeline" = the native
+    # LoraPipeline mixin (pipeline.load_lora_weights — includes the community
+    # format converters for krea2/zimage); "transformer" = remote-code pipelines
+    # without a pipeline-level LoRA API (openmoss) get PEFT adapters injected
+    # directly on the ModelMixin transformer (transformer.load_lora_adapter).
     reinit_scheduler: bool = False               # rebuild scheduler from its config after load
     default_vae_tiling: bool = False             # best-effort VAE tiling even when entry.vae_tiling is False
     load_error_hint: str | None = None           # extra guidance appended to load failures
@@ -101,7 +107,7 @@ BASE_SPECS: dict[str, BaseSpec] = {
         ),
         capabilities=BaseCapabilities(
             resolution_step=16, preview_variant=None, scheduler_swap=False, step_callback=True,
-            compel=False, cfg_rescale=False, fp16_autocast=False, img2img=False, loras=False,
+            compel=False, cfg_rescale=False, fp16_autocast=False, img2img=False, loras=True,
             merges=False, quantization=True,
         ),
         class_names=("Krea2Pipeline",),
@@ -127,7 +133,7 @@ BASE_SPECS: dict[str, BaseSpec] = {
         ),
         capabilities=BaseCapabilities(
             resolution_step=16, preview_variant=None, scheduler_swap=False, step_callback=False,
-            compel=False, cfg_rescale=False, fp16_autocast=False, img2img=False, loras=False,
+            compel=False, cfg_rescale=False, fp16_autocast=False, img2img=False, loras=True,
             merges=False, quantization=True,
         ),
         class_names=("MOSSImagePipeline",),
@@ -141,6 +147,11 @@ BASE_SPECS: dict[str, BaseSpec] = {
         dtype={"default": "bfloat16", "vae": "float32"},
         quantizable_components=("transformer", "text_encoder"),
         custom_pipeline="pipeline_moss_image",
+        # pipeline_moss_image.py (verified Dec 2026 against OpenMOSS-Team/
+        # MOSS-Image-Base source) has no pipeline-level LoRA API, but its
+        # MOSSImageTransformer is a plain diffusers ModelMixin — so the worker
+        # injects PEFT adapters at transformer level (diffusers-ui-pg6).
+        lora_target="transformer",
         reinit_scheduler=True,
         default_vae_tiling=True,
         load_error_hint=(
@@ -159,7 +170,7 @@ BASE_SPECS: dict[str, BaseSpec] = {
         # Apache 2.0, ungated — no install hint needed.
         capabilities=BaseCapabilities(
             resolution_step=16, preview_variant=None, scheduler_swap=False, step_callback=True,
-            compel=False, cfg_rescale=False, fp16_autocast=False, img2img=False, loras=False,
+            compel=False, cfg_rescale=False, fp16_autocast=False, img2img=False, loras=True,
             merges=False, quantization=True,
         ),
         class_names=("ZImagePipeline",),
