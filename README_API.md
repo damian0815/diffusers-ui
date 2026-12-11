@@ -541,6 +541,39 @@ List all registered models.
 }
 ```
 
+### `GET /bases`
+
+List the declarative model-base registry (`backend/model_registry/bases.py`
+`BASE_SPECS`) that drives the frontend: base dropdown options, install hints,
+sampling defaults (including name-substring variants like `turbo`), and the
+per-base capability flags the UI keys its controls off. Adding a base is a
+one-entry Python change — no frontend or HTML edits.
+
+**Response**
+```json
+{
+  "bases": [
+    {
+      "id": "krea2",
+      "label": "Krea 2",
+      "badge_label": "Krea 2",
+      "install_hint": "Krea 2 repos are gated by the Krea Community License: ...",
+      "name_patterns": ["krea"],
+      "default_steps": 28,
+      "default_cfg": 4.5,
+      "variant_defaults": [{ "substring": "turbo", "steps": 8, "cfg": 0.0 }],
+      "capabilities": {
+        "resolutionStep": 16, "preview": null, "schedulerSwap": false,
+        "stepCallback": true, "compel": false, "cfgRescale": false,
+        "img2img": false, "loras": false, "merges": false, "quantization": true
+      }
+    }
+  ]
+}
+```
+Ordered newest / most-specific first. Loader internals (`loader_kind`,
+`dtype`, `custom_pipeline`, …) are deliberately not exposed.
+
 ### `GET /get_by_attrs?name=...&type=...&base=...`
 
 Find a model by attributes (InvokeAI-compatible). Returns 404 if not found.
@@ -569,11 +602,13 @@ Register a new model.
 ```
 
 `source_type`: `hf_repo_id` (default) or `local_path`  
-`base`: `sd-1`, `sd-2`, `sdxl`, `sana`, `krea2`, `openmoss`  
+`base`: `sd-1`, `sd-2`, `sdxl`, `sana`, `krea2`, `openmoss`, `zimage` — the
+canonical list is the `BaseSpec` registry, served by [`GET /bases`](#get-bases);
+unknown values → **400**.  
 `quantization`: `int8`, `int4`, or `null` — accepted for every base (any other
-string → **400**), but only honored by bases whose loader implements it
-(`sana`, `openmoss`; `krea2` arrives in diffusers-ui-004.8). Quantized loading
-requires a CUDA device.  
+string → **400**), but only honored by bases whose `BaseSpec` capability row
+sets `quantization: true` (`sana`, `krea2`, `openmoss`, `zimage`); other bases
+reject it with **400**. Quantized loading requires a CUDA device.  
 `vae_tiling`: enable VAE tiling on load (lower VRAM)  
 `use_compel`: encode prompts via Compel (default `true`; supports weighted syntax and long prompts)
 

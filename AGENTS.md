@@ -26,6 +26,7 @@ Tests use `pytest-asyncio` with `asyncio_mode = auto` (configured in `pyproject.
 - **No REST polling for queue updates** — the frontend relies on WebSocket events (`queue_item_completed`, `queue_item_cancelled`, etc.) pushed from `PreviewBroadcaster.broadcast_event()`. The `ws-gallery-event` DOM event bridges WS → Alpine.
 - **Alpine component registration** — always use `x-data="componentName()"` with parentheses (direct function call from a global `function` declaration). Do NOT use `Alpine.data()` registration with bare `x-data="componentName"`; the `alpine:init` event can fire before the registration callback runs, causing "not defined" errors.
 - **Gallery board dropdowns are shared** — all three custom pickers (Generate "Target Gallery", gallery header `#board-select`, move dialog) instantiate the same `boardDropdown(cfg)` factory (`frontend/boardDropdown.js`); the per-site markup is identical except the `x-data` config closures (`items`/`selected`/`onSelect`). Behavior: opening focuses a type-to-filter input and highlights the current selection, scrolled into view (Generate → the persisted `targetBoardId`; header → the open `selectedBoardId`; move dialog → the remembered `_moveTargetBoardId`, persisted as `move:target` in the gallery UI-state blob and pre-selected by `openMoveModal()`). Arrow keys move the highlight (clamped, no wrap), Enter selects it; Esc clears the filter, then closes (stopPropagation'd so it never reaches the move-modal Esc handler in `gallery.js`). The menu is `position: fixed`, placed from the trigger rect — never reintroduce `position: absolute` menus inside modals/scroll panels (`.modal-box { overflow: hidden }` truncates them).
+- **Per-base metadata lives in ONE declaration** — `backend/model_registry/bases.py` (`BASE_SPECS`, a `BaseSpec` per base) owns capability rows, scanner detection rules, install hints, sampling defaults (incl. `turbo`-style name variants), and loader config. `backend/pipeline/capabilities.py` derives `CAPABILITIES` from it; the scanner projects its detection rules into lookup tables; `GET /api/v2/models/bases` serves it and `frontend/bases.js` hydrates the UI from that endpoint. Adding a modern diffusers base = one `BaseSpec` entry + a test fixture, nothing else.
 - **Cross-component state** — the `app()` and `gallery()` Alpine components talk exclusively via `window.dispatchEvent(new CustomEvent(...))`. Don't try to share data directly.
 
 ## Key files
@@ -39,6 +40,8 @@ Tests use `pytest-asyncio` with `asyncio_mode = auto` (configured in `pyproject.
 | `backend/api/queue.py` | Queue API routes (`/api/v1/queue/default/...`) |
 | `backend/api/websocket.py` | WebSocket endpoint + broadcaster forwarding |
 | `backend/config.py` | Singleton settings — auto-detects CUDA/MPS/CPU |
+| `backend/model_registry/loader.py` | Load/unload — generic `_load_modern_pipeline()` for `loader_kind="modern"` bases |
+| `backend/model_registry/bases.py` | `BASE_SPECS` — single declarative source of truth per model base |
 | `backend/model_registry/scanner.py` | `scan_hf_cache()` + recursive `scan_local_dir()`; returns scan candidates |
 | `backend/api/loras.py` | LoRA discovery + install endpoints |
 | `frontend/index.html` | Single-page HTML with Alpine `x-data`, `x-show`, `@click` etc. |
@@ -63,13 +66,16 @@ Tests use `pytest-asyncio` with `asyncio_mode = auto` (configured in `pyproject.
 - `PUT /prune` — remove terminal (completed/failed/cancelled) items from tracking.
 - `POST /i/{item_id}/resubmit` — re-enqueue any item.
 - LoRA endpoints (`/api/v1/loras/`): `GET /` lists `.safetensors`/`.pt` files in `settings.loras_dir`; `POST /install` copies a weight file (or folder with `pytorch_lora_weights.safetensors`) into `loras_dir`.
+- Models endpoints (`/api/v2/models/`): `GET /bases` serves the `BaseSpec` registry (labels, install hints, sampling defaults, capabilities) that drives the frontend's base dropdowns and controls.
 - Full API reference in `README_API.md`.
 
 ## Notable gotchas
 
 - The `PipelineWorker._run_batch` runs inference in a thread pool via `asyncio.to_thread(_run_pipeline)` — the step callback `on_step` must use thread-safe patterns (e.g. `threading.Event`, not `asyncio.Event`).
 - Database uses SQLAlchemy async with `aiosqlite`. Schema migrations are done inline in `backend/gallery/db.py:_apply_inline_migrations()` — there's also an Alembic setup but it's unused for main tables.
-- Resolution step is 8 for SD1/SDXL, 32 for SANA. The frontend snaps width/height via `snapResolution()`.
+- Resolution step is declared per base in its `BaseSpec` capabilities row: 8 for SD1/SDXL, 32 for SANA, 16 for the flow-match modern bases (krea2/openmoss/zimage). The frontend snaps width/height via `snapResolution()` using the step from `GET /api/v2/models/bases`.
+- Bases with `step_callback: False` (currently openmoss — its remote-code `__call__` doesn't accept `callback_on_step_end`) do in-flight cancel + progress via a temporary `pipeline.scheduler.step` wrapper in `_run_pipeline` instead. Never pass the callback kwargs to such pipelines.
+- The flow-match bases (krea2/openmoss/zimage) ignore sampler swap, `prediction_type`, `cfg_rescale`, and Compel (controls hidden in the UI; `scheduler_swap: False` keeps their tuned schedulers untouched). img2img **fails fast** with `unsupported_feature_error` — never silently ignore it. LoRAs are supported (diffusers-ui-pg6) via the route in `BaseSpec.lora_target`: krea2/zimage use the pipeline mixin (diffusers auto-converts ComfyUI/AI-Toolkit/kohya key layouts); openmoss has no pipeline-level LoRA API, so the worker injects PEFT adapters on `pipeline.transformer` (`load_lora_adapter`, resolved `transformer.`/`diffusion_model.`/bare key prefix, model-level `set_adapters(weights=...)`/`unload_lora`).
 - `CriticalParams` dataclass controls batch grouping — items with different `model_key`, `width`/`height`, `init_image`, etc. go to separate pipeline calls.
 - The `_cancel_event` is cleared at the start of each `_run_batch()` so new generations aren't pre-cancelled.
 
@@ -105,9 +111,15 @@ Unload sequence (4 steps for max VRAM recovery):
 SD1/SDXL loading: `DiffusionPipeline.from_pretrained()` with xformers > SDPA/Flash > standard attention.
 SANA loading: float32 base, then bfloat16 cast for text_encoder + transformer. Supports int8/int4 via BitsAndBytes with `device_map="balanced"`.
 
-`ModelRegistry` (`backend/model_registry/registry.py`): reads/writes `models.json` keyed by UUID. Each `ModelEntry` has: key (UUID), name, base (sd-1/sd-2/sdxl/sana), source, source_type, optional hf_api_key, optional quantization, optional `kind` (default `"model"`; scan candidates use `"lora"`).
+Modern bases (`loader_kind="modern"` — krea2, openmoss, zimage, future FLUX/SD3.5) all load through ONE generic `_load_modern_pipeline()`, driven entirely by their `BaseSpec` loader fields: `dtype` (string or per-module dict), quantization (CUDA-only; the VAE is never quantized) — int8 via TorchAO int8wo using a granular `PipelineQuantizationConfig(quant_mapping=...)` of per-library-native `TorchAoConfig(Int8WeightOnlyConfig())` instances (diffusers' class for `transformer*`, transformers' for `text_encoder*`), placement via post-load `pipeline.to()` and NO device_map — except on low-host-RAM hosts, where it instead passes the device-type map `device_map="cuda"` so components materialize shard-by-shard on the GPU already quantized (host peak ~one shard instead of ~full bf16 weights; `_use_low_ram_int8_device_map()`, gated by `settings.low_ram_int8_load` = `auto`/`on`/`off`, env `DIFFUSERS_UI_LOW_RAM_INT8_LOAD`; torchao-only — bnb crashes on meta dispatch; diffusers-ui-jnh), int4 via bitsandbytes NF4 with `device_map="balanced"` — optional `custom_pipeline` remote-code module, and `reinit_scheduler` (rebuild the scheduler from its config after load to strip serialized state).
+- **Krea 2** (`Krea2Pipeline`): bf16; both repos (`krea/Krea-2-Raw`, `krea/Krea-2-Turbo`) are gated by the Krea Community License — the user needs an HF token (`hf_api_key`) and must have accepted the license. `FlowMatchEulerDiscreteScheduler` with dynamic shifting — `_apply_scheduler` must never replace it. Pass UI `cfg` through unchanged (Krea 2's velocity convention means `gs=0` disables the negative branch).
+- **MOSS-Image** (`openmoss`): not a native diffusers pipeline — loads with `DiffusionPipeline.from_pretrained(..., custom_pipeline="pipeline_moss_image", trust_remote_code=True)`. Mixed dtype must stay as shipped: bf16 DiT + LLM text encoder, **fp32 VAE**. `reinit_scheduler=True` and `default_vae_tiling=True`. CUDA-required (its load-error hint points at version/repo-access checks).
+
+`ModelRegistry` (`backend/model_registry/registry.py`): reads/writes `models.json` keyed by UUID. Each `ModelEntry` has: key (UUID), name, base (an id from `BASE_SPECS` — validated at registration, not a hardcoded Literal), source, source_type, optional hf_api_key, optional quantization, optional `kind` (default `"model"`; scan candidates use `"lora"`).
 
 ### Model discovery / scanning (`backend/model_registry/scanner.py`)
+
+Pipeline detection rules (`_CLASS_NAME_BASES`, `_PIPELINE_FILE_SIGNATURES`, `_guess_base_from_name` patterns) are **projected from `BASE_SPECS`** — declared per base as `class_names` / `file_signatures` / `name_patterns`, matched in specificity order (file > class > name; `sd-1` is the fallback). New bases need no scanner edits.
 
 `scan_local_dir()` walks **recursively** with `os.walk` and finds two marker types:
 - **Pipelines** — a directory containing `model_index.json` (candidate `kind="model"`)
@@ -117,7 +129,7 @@ After a match, `dirs[:] = []` prunes descent so pipeline submodules (`unet/`, `v
 
 ### LoRA add flow
 
-The Generate-panel LoRA picker only sees loose `.safetensors`/`.pt` files directly in `settings.loras_dir`, and `PipelineWorker._load_loras` calls `load_lora_weights(settings.loras_dir, weight_name=filename, adapter_name=filename)` — the adapter name is the full filename **including extension**. So a LoRA found anywhere else must be **copied into `loras_dir`** to be usable: `POST /api/v1/loras/install` (`{source, name}`) accepts a weight file or a folder containing `pytorch_lora_weights.safetensors`, copies it in as `<name>.safetensors` (idempotent), and returns a `LoRAEntry`. On the Models page, `kind === 'lora'` candidates route to this endpoint (via `installLoraCandidate()`), hide the quant select, and `isInstalled()` checks against `loraEntries` by name.
+The Generate-panel LoRA picker only sees loose `.safetensors`/`.pt` files directly in `settings.loras_dir`. `PipelineWorker._load_loras` loads each one under a short stable adapter name (`lora_adapter_{i}`, assigned per sorted batch set — NOT the filename) and sets per-item strengths via `set_adapters`, on the pipeline or transformer route chosen by `BaseSpec.lora_target`. So a LoRA found anywhere else must be **copied into `loras_dir`** to be usable: `POST /api/v1/loras/install` (`{source, name}`) accepts a weight file or a folder containing `pytorch_lora_weights.safetensors`, copies it in as `<name>.safetensors` (idempotent), and returns a `LoRAEntry` whose `base_models` comes from `detect_lora_base()` (key-signature rules now cover sana/krea2/openmoss/zimage layouts; the `GET /loras/` list endpoint still reports empty `base_models`). On the Models page, `kind === 'lora'` candidates route to this endpoint (via `installLoraCandidate()`), hide the quant select, and `isInstalled()` checks against `loraEntries` by name.
 
 ## Gallery system
 
