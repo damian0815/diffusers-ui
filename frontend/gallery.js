@@ -974,6 +974,8 @@ function gallery() {
             cfg_rescale_multiplier: meta.cfg_rescale_multiplier || 0.0,
             sampler: meta.sampler,
             prediction_type: meta.prediction_type || "default",
+            // Reproduce the original CFG-null choice (diffusers-ui-gs7).
+            null_conditioning: meta.null_conditioning || "trained",
             model_key: modelKey,
             board_id: this.selectedBoardId,
             count: 1,

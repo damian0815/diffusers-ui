@@ -4,7 +4,6 @@ import asyncio
 import logging
 import os
 from contextlib import asynccontextmanager
-from pathlib import Path
 
 logging.basicConfig(
     level=logging.INFO,
@@ -15,6 +14,7 @@ from fastapi import FastAPI
 from fastapi.staticfiles import StaticFiles
 
 from backend.config import settings
+from backend import resources
 from backend.domain import _init_counter
 from backend.gallery.db import init_db, AsyncSessionLocal
 from backend.gallery.models import Gallery
@@ -246,6 +246,6 @@ app.include_router(loras.router)
 app.include_router(training.router)
 
 # Serve the frontend as static files (must be last — catch-all)
-_frontend_dir = Path(__file__).parent.parent / "frontend"
+_frontend_dir = resources.frontend_dir()
 if _frontend_dir.exists():
     app.mount("/", StaticFiles(directory=str(_frontend_dir), html=True), name="frontend")

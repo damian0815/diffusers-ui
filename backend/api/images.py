@@ -367,6 +367,7 @@ def _image_record_to_dict(record) -> dict:
         "sampler": record.sampler,
         "scheduler": record.sampler, # duplicate, for annoying client
         "prediction_type": getattr(record, 'prediction_type', 'default') or 'default',
+        "null_conditioning": getattr(record, 'null_conditioning', 'trained') or 'trained',
         "model_key": record.model_key,
         "model_name": record.model_name,
         "starred": record.starred,

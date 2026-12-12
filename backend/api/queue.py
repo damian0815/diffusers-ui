@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 import random
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, Body, HTTPException, Request
 from pydantic import BaseModel, ValidationError
@@ -40,6 +40,9 @@ class BatchParams(BaseModel):
     crop_height: float = 0.0
     lora_keys: list[str] = []
     lora_strengths: list[float] = []
+    # Per-generation CFG null for bases that have a trained one (SANA):
+    # "trained" (y_embedding) | "empty" (the encoded ""). See domain.NullConditioning.
+    null_conditioning: Literal["trained", "empty"] = "trained"
     priority: int | None = 1  # queue ordering rank: higher renders/processed earlier; serial breaks ties
 
 
@@ -281,6 +284,7 @@ async def enqueue_batch(queue_id: str, request: Request, body: dict = Body(...))
             crop_height=batch.crop_height,
             lora_keys=batch.lora_keys,
             lora_strengths=batch.lora_strengths,
+            null_conditioning=batch.null_conditioning,
         )
         _priority = batch.priority if batch.priority is not None else 1
         item = QueueItem(params=params, priority_value=_priority)
@@ -588,6 +592,7 @@ def _queue_item_to_image_dict(item: QueueItem, model_name: str | None) -> dict:
         "cfg_rescale_multiplier": p.cfg_rescale_multiplier,
         "sampler": p.sampler,
         "prediction_type": p.prediction_type,
+        "null_conditioning": p.null_conditioning,
         "model_key": p.model_key,
         "model_name": model_name,
         "board_id": p.board_id,

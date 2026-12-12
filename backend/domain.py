@@ -41,6 +41,17 @@ Sampler = Literal[
     'euler_flowmatch_dynshift', 'euler_flowmatch_shift1', 'euler_flowmatch_shift8'
 ]
 
+# What conditions the uncond (CFG-negative) branch when the item's negative
+# prompt is BLANK (diffusers-ui-gs7):
+#   "trained" — the base's trained CFG null, if the loader recovered one (SANA's
+#               transformer ``y_embedding`` buffer — what the model actually saw
+#               during CFG-drop training). Falls back to "empty" when absent.
+#   "empty"   — the text encoder's embedding of the empty string "" (the classic
+#               ComfyUI/A1111 negative).
+# Bases without a trained null (everything except SANA today) ignore the value:
+# their only unconditional is the encoded string.
+NullConditioning = Literal['trained', 'empty']
+
 
 @dataclass
 class LoRAEntry:
@@ -74,6 +85,9 @@ class ImageGenerationParams:
     crop_height: float = 0.0
     lora_keys: list[str] = field(default_factory=list)       # filenames
     lora_strengths: list[float] = field(default_factory=list) # parallel list, same length
+    # Per-generation CFG-null choice (only meaningful for bases with the
+    # `trained_null` capability — SANA; see NullConditioning).
+    null_conditioning: NullConditioning = 'trained'
 
 
 @dataclass(frozen=True)
@@ -89,6 +103,10 @@ class CriticalParams:
     prediction_type: str = 'default'
     init_image: str | None = None
     lora_keys: tuple[str, ...] = ()
+    # NOTE: `null_conditioning` is deliberately absent. The trained-null swap is
+    # applied per batch row in compel_encoder.apply_sana_trained_null, so a
+    # single pipeline call can serve items that disagree — batching them together
+    # is a win, not a correctness risk.
 
 
 class ItemStatus(str, Enum):

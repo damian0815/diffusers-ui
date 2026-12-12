@@ -33,7 +33,15 @@ from typing import Literal
 @dataclass(frozen=True)
 class BaseCapabilities:
     resolution_step: int             # dims must snap to a multiple of this
-    preview_variant: str | None      # TAESD variant key, or None => no live preview frames
+    preview_variant: str | None      # live-preview decoder key: a TAESD variant
+                                     # ("sd1"/"sdxl"/"sana"), a TAE-family tiny
+                                     # decoder for a 16/32-ch flow-match space
+                                     # ("taef1"→FLUX.1-shape, "taef2"→FLUX.2,
+                                     # "taew21"→Wan 2.1 — diffusers-ui-j2a),
+                                     # "vae" (decode the scheduler's x̂₀ with
+                                     # the pipeline's own VAE — generic
+                                     # fallback for spaces with no TAE),
+                                     # or None => no live preview frames
     scheduler_swap: bool             # may _apply_scheduler replace the serialized scheduler?
                                      # (False => prediction_type is ignored too)
     step_callback: bool              # does the pipeline accept callback_on_step_end?
@@ -45,6 +53,14 @@ class BaseCapabilities:
     loras: bool
     merges: bool
     quantization: bool               # does the loader honor int8/int4?
+    # Does this base have a *trained* CFG null the user can pick at inference
+    # time instead of the encoding of ""? True only for SANA (diffusers-ui-gs7):
+    # its training-time CFG-drop swaps the caption for the transformer's
+    # ``y_embedding`` buffer, which the loader can recover from a sidecar
+    # (``settings.sana_null_embeds_dir``). Bases without such a buffer always
+    # condition the uncond branch on the negative prompt as typed (empty string
+    # when blank). Defaulted so the table stays append-only for new bases.
+    trained_null: bool = False
 
 
 @dataclass(frozen=True)
@@ -55,6 +71,44 @@ class VariantDefault:
     steps: int
     cfg: float
 
+
+# ---------------------------------------------------------------------------
+# Sampler families (names only)
+#
+# Which samplers a base can denoise with is decided by what the base's model is
+# trained to predict — NOT by whether the worker may swap the scheduler:
+#
+#   "epsilon" — noise / velocity prediction (SD 1.x, SD 2.x, SDXL): the DPMSolver,
+#               Euler, DDIM, LMS and KDPM2 samplers.
+#   "flow"    — linear-flow (rectified-flow) prediction (SANA, krea2, openmoss,
+#               zimage): only the euler flow-match family.
+#
+# The names live HERE (not in ``worker.SAMPLER_MAP``) because this module must
+# stay torch-free and because the API, the worker and the frontend all need the
+# same policy; ``worker.SAMPLER_MAP`` owns the name → scheduler-class mapping and
+# tests/unit/test_bases.py asserts the two lists never drift.
+#
+# Getting this wrong is not loud: ``_apply_scheduler`` builds the new scheduler
+# from the *serialized* config, which for a flow base carries
+# ``prediction_type="flow_prediction"``, and diffusers copies that field into
+# whatever class is asked for. ``EulerAncestralDiscreteScheduler`` accepts it at
+# construction and only then refuses it inside its first ``step()`` —
+# "prediction_type given as flow_prediction must be one of `epsilon`, or
+# `v_prediction`" — i.e. minutes into a run, after the VRAM was spent.
+# ---------------------------------------------------------------------------
+EPSILON_SAMPLERS: tuple[str, ...] = (
+    "dpmpp", "dpmpp_sde", "dpmpp_sde_k", "dpmpp_2m", "dpmpp_2m_sde",
+    "dpmpp_2m_sde_k", "dpmpp_3m", "euler", "euler_a", "ddim", "lms", "kdpm_2_a",
+)
+FLOW_MATCH_SAMPLERS: tuple[str, ...] = (
+    # index 0 is the default for every flow base (see ``samplers_for_base``)
+    "euler_flowmatch_dynshift", "euler_flowmatch_shift1", "euler_flowmatch_shift8",
+)
+
+_SAMPLER_FAMILIES: dict[str, tuple[str, ...]] = {
+    "epsilon": EPSILON_SAMPLERS,
+    "flow": FLOW_MATCH_SAMPLERS,
+}
 
 @dataclass(frozen=True)
 class BaseSpec:
@@ -74,6 +128,10 @@ class BaseSpec:
     default_steps: int | None = None
     default_cfg: float | None = None
     variant_defaults: tuple[VariantDefault, ...] = ()
+    # Which sampler family this base's model can run — see ``EPSILON_SAMPLERS``.
+    # Drives the Generate-panel sampler list, the ``enqueue_batch`` default and
+    # its family-mismatch rejection, and the worker's pre-swap guard.
+    sampler_family: Literal["epsilon", "flow"] = "epsilon"
 
     # ── loader configuration (consumed by loader._load_modern_pipeline /
     #    PipelineLoader.load dispatch) ────────────────────────────────
@@ -106,7 +164,13 @@ BASE_SPECS: dict[str, BaseSpec] = {
             "the model page and paste an HF token."
         ),
         capabilities=BaseCapabilities(
-            resolution_step=16, preview_variant=None, scheduler_swap=False, step_callback=True,
+            # preview_variant="taew21" (diffusers-ui-j2a): Krea 2 ships the
+            # Qwen-Image VAE = the Wan 2.1 video VAE (f8, 16-ch), and madebyollin
+            # trains taew2_1 against exactly that diffusion-latent space (InvokeAI
+            # and mlx-taef map Krea-2 → TAEW2.1). Latents are packed token
+            # sequences during sampling; preview.py unpacks them and caps frames
+            # at 512px long edge (heavier tiny decoder). Full-VAE fallback.
+            resolution_step=16, preview_variant="taew21", scheduler_swap=False, step_callback=True,
             compel=False, cfg_rescale=False, fp16_autocast=False, img2img=False, loras=True,
             merges=False, quantization=True,
         ),
@@ -118,6 +182,7 @@ BASE_SPECS: dict[str, BaseSpec] = {
         loader_kind="modern",
         dtype="bfloat16",
         quantizable_components=("transformer", "text_encoder"),
+        sampler_family="flow",
         load_error_hint=(
             "Krea 2 repos are gated by the Krea Community License: accept it on "
             "the model page and paste an HF token (hf_api_key)."
@@ -132,7 +197,15 @@ BASE_SPECS: dict[str, BaseSpec] = {
             "install from OpenMOSS official sources."
         ),
         capabilities=BaseCapabilities(
-            resolution_step=16, preview_variant=None, scheduler_swap=False, step_callback=False,
+            # preview_variant="taef2" (diffusers-ui-j2a): MOSS-Image denoises in
+            # the FLUX.2 latent space — upstream taesd maps FLUX.2/MOSS-Image to
+            # taef2. Diffusion latents are 2×2-patchified (B,128,H/16,W/16);
+            # preview.py unpatchifies to the VAE grid WITHOUT the pipeline's
+            # batch-norm denormalization (the tiny net consumes raw diffusion
+            # latents — madebyollin's own wrapper installs an identity BatchNorm
+            # to prove it). step_callback=False ⇒ frames are emitted from the
+            # worker's combined cancel/x̂₀-stash scheduler wrapper.
+            resolution_step=16, preview_variant="taef2", scheduler_swap=False, step_callback=False,
             compel=False, cfg_rescale=False, fp16_autocast=False, img2img=False, loras=True,
             merges=False, quantization=True,
         ),
@@ -146,6 +219,7 @@ BASE_SPECS: dict[str, BaseSpec] = {
         # FLUX.2 VAE. The mixed dtype must stay exactly as shipped.
         dtype={"default": "bfloat16", "vae": "float32"},
         quantizable_components=("transformer", "text_encoder"),
+        sampler_family="flow",
         custom_pipeline="pipeline_moss_image",
         # pipeline_moss_image.py (verified Dec 2026 against OpenMOSS-Team/
         # MOSS-Image-Base source) has no pipeline-level LoRA API, but its
@@ -168,8 +242,14 @@ BASE_SPECS: dict[str, BaseSpec] = {
         label="Z-Image",
         badge_label="Z-Image",
         # Apache 2.0, ungated — no install hint needed.
+        # preview_variant="taef1" (diffusers-ui-j2a, superseding the "vae" path
+        # from diffusers-ui-bi4): Z-Image ships the actual FLUX.1-dev VAE, and
+        # madebyollin's taef1 tiny decoder is trained against that latent space
+        # (upstream taesd README names Z-Image explicitly). preview.py feeds it
+        # the scheduler's raw x̂₀ and falls back to the pipeline's resident VAE
+        # when the weights or the decode are unavailable.
         capabilities=BaseCapabilities(
-            resolution_step=16, preview_variant=None, scheduler_swap=False, step_callback=True,
+            resolution_step=16, preview_variant="taef1", scheduler_swap=False, step_callback=True,
             compel=False, cfg_rescale=False, fp16_autocast=False, img2img=False, loras=True,
             merges=False, quantization=True,
         ),
@@ -182,6 +262,7 @@ BASE_SPECS: dict[str, BaseSpec] = {
         loader_kind="modern",
         dtype="bfloat16",
         quantizable_components=("transformer", "text_encoder"),
+        sampler_family="flow",
     ),
     "sana": BaseSpec(
         id="sana",
@@ -190,11 +271,17 @@ BASE_SPECS: dict[str, BaseSpec] = {
         capabilities=BaseCapabilities(
             resolution_step=32, preview_variant="sana", scheduler_swap=True, step_callback=True,
             compel=True, cfg_rescale=False, fp16_autocast=False, img2img=True, loras=True,
-            merges=True, quantization=True,
+            merges=True, quantization=True, trained_null=True,
         ),
         name_patterns=("sana",),
         loader_kind="sana",
         dtype="bfloat16",
+        # SANA is a linear-flow transformer: its serialized scheduler config
+        # says prediction_type="flow_prediction", and _apply_scheduler copies
+        # that config into whichever scheduler the request names. An
+        # epsilon-family sampler (the queue-wide "euler_a" default) therefore
+        # constructs fine and dies mid-denoise (diffusers-ui-43e).
+        sampler_family="flow",
     ),
     "sdxl": BaseSpec(
         id="sdxl",
@@ -251,6 +338,44 @@ def all_base_specs() -> list[BaseSpec]:
     return list(BASE_SPECS.values())
 
 
+def samplers_for_base(base: str) -> tuple[str, ...]:
+    """Samplers ``base`` can denoise with, preference-ordered.
+
+    Index 0 is the default the UI selects and that ``enqueue_batch`` fills in
+    when the request omits ``sampler``. Unknown bases raise (like ``spec_for``).
+    """
+    return _SAMPLER_FAMILIES[spec_for(base).sampler_family]
+
+
+def default_sampler_for_base(base: str) -> str:
+    """The first allowed sampler of ``base`` — see ``samplers_for_base``."""
+    return samplers_for_base(base)[0]
+
+
+def sampler_conflict_error(base: str, sampler: str) -> str | None:
+    """Return a human-readable error when ``sampler`` cannot run ``base``.
+
+    ``None`` means the pair is fine. Only meaningful for bases whose scheduler
+    the worker actually replaces (``capabilities.scheduler_swap``): a swap-less
+    base keeps its serialized scheduler and ignores the sampler entirely, so a
+    foreign name there is inert rather than fatal — callers gate on that.
+    """
+    allowed = samplers_for_base(base)
+    if sampler in allowed:
+        return None
+    family = spec_for(base).sampler_family
+    if sampler not in EPSILON_SAMPLERS and sampler not in FLOW_MATCH_SAMPLERS:
+        return (
+            f"Unknown sampler {sampler!r} — this app knows: "
+            f"{', '.join(EPSILON_SAMPLERS + FLOW_MATCH_SAMPLERS)}."
+        )
+    return (
+        f"Sampler {sampler!r} cannot run base {base!r}: a {family}-prediction "
+        f"base needs {' or '.join(allowed)} (default "
+        f"{default_sampler_for_base(base)!r})."
+    )
+
+
 def spec_to_public_dict(spec: BaseSpec) -> dict:
     """JSON-safe projection of a spec for ``GET /api/v2/models/bases``.
 
@@ -272,6 +397,10 @@ def spec_to_public_dict(spec: BaseSpec) -> dict:
             {"substring": v.substring, "steps": v.steps, "cfg": v.cfg}
             for v in spec.variant_defaults
         ],
+        # Preference-ordered samplers for this base (index 0 = the default the
+        # Generate panel selects and enqueue_batch fills in) — see
+        # EPSILON_SAMPLERS / FLOW_MATCH_SAMPLERS.
+        "allowed_samplers": list(samplers_for_base(spec.id)),
         "capabilities": {
             "resolutionStep": caps.resolution_step,
             "preview": caps.preview_variant,
@@ -283,5 +412,6 @@ def spec_to_public_dict(spec: BaseSpec) -> dict:
             "loras": caps.loras,
             "merges": caps.merges,
             "quantization": caps.quantization,
+            "trainedNull": caps.trained_null,
         },
     }

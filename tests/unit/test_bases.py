@@ -79,15 +79,35 @@ def test_public_dict_shape():
     caps = d["capabilities"]
     # camelCase keys matching frontend/bases.js
     for key in ("resolutionStep", "preview", "schedulerSwap", "stepCallback",
-                "compel", "cfgRescale", "img2img", "loras", "merges", "quantization"):
+                "compel", "cfgRescale", "img2img", "loras", "merges", "quantization",
+                "trainedNull"):
         assert key in caps
     assert caps["quantization"] is True
     assert caps["resolutionStep"] == 16
 
 
+def test_public_dict_trained_null_flag():
+    """frontend/bases.js shows the per-generation CFG-null switch from exactly
+    this key (diffusers-ui-gs7) — SANA yes, everything else no."""
+    assert spec_to_public_dict(spec_for("sana"))["capabilities"]["trainedNull"] is True
+    for base in ("krea2", "openmoss", "zimage", "sdxl", "sd-2", "sd-1"):
+        assert spec_to_public_dict(spec_for(base))["capabilities"]["trainedNull"] is False, base
+
+
 def test_public_dict_variant_defaults_shape():
     d = spec_to_public_dict(spec_for("krea2"))
     assert d["variant_defaults"] == [{"substring": "turbo", "steps": 8, "cfg": 0.0}]
+
+
+def test_modern_rows_declare_tae_preview_variants():
+    """diffusers-ui-j2a acceptance: GET /api/v2/models/bases must report the
+    tiny-decoder variants for the three 16/32-ch flow-match rows."""
+    assert spec_for("zimage").capabilities.preview_variant == "taef1"
+    assert spec_for("openmoss").capabilities.preview_variant == "taef2"
+    assert spec_for("krea2").capabilities.preview_variant == "taew21"
+    # "vae" stays as the generic sentinel key (still served, still dispatched)
+    assert "vae" not in {spec_for(b).capabilities.preview_variant
+                         for b in ("zimage", "openmoss", "krea2")}
 
 
 def test_public_dict_omits_loader_internals():

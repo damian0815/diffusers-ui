@@ -1,0 +1,9 @@
+# uv builds the wheel from the unpacked sdist, so every file setup.py and the
+# packaging config need must be listed here (frontend/ and taesd/ are not
+# Python packages and would otherwise be left out).
+include README.md
+recursive-include backend *.py
+recursive-include frontend *.html *.js *.css
+include taesd/taesd.py
+include taesd/LICENSE
+include taesd/*_decoder.pth

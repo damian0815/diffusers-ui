@@ -176,11 +176,15 @@ async def test_generation_call_contract(tmp_path, monkeypatch, spec):
     pipe = ContractPipeline(spec)
     worker = _bare_worker(tmp_path, monkeypatch, spec, pipe)
 
-    # preview must never be attempted for bases without a TAESD variant
+    # preview must never be attempted for bases without a preview_variant;
+    # every base WITH one (zimage "taef1", openmoss "taef2", krea2 "taew21"
+    # — diffusers-ui-j2a) decodes through latents_to_preview_image with the
+    # live pipeline handed over; step_callback=False bases emit from the
+    # combined scheduler wrapper (so exactly ONE wrap exists at a time)
     preview_calls: list = []
     monkeypatch.setattr(
         "backend.pipeline.worker.latents_to_preview_image",
-        lambda *a, **k: preview_calls.append(a),
+        lambda *a, **k: preview_calls.append(k),
     )
 
     item = _item(width=500, height=600, steps=4, sampler="euler_a",
@@ -204,8 +208,15 @@ async def test_generation_call_contract(tmp_path, monkeypatch, spec):
     assert "guidance_rescale" not in kw
     # callback_on_step_end present iff step_callback
     assert ("callback_on_step_end" in kw) is caps.step_callback
-    # preview_variant None => the (hrp.2-guarded) decode path is dead code here
-    assert preview_calls == []
+    if caps.preview_variant is None:
+        # preview_variant None => the (hrp.2-guarded) decode path is dead code
+        assert preview_calls == []
+    else:
+        assert preview_calls, "base declares a preview variant but decoded nothing"
+        assert all(c["variant"] == caps.preview_variant for c in preview_calls)
+        assert all(c.get("pipeline") is pipe for c in preview_calls)
+    # the scheduler.step wrap (cancel and/or x̂₀ stash) must never leak
+    assert pipe.scheduler.step.__func__ is ContractScheduler.step
     # scheduler_swap=False => serialized scheduler untouched
     worker._queue.mark_completed.assert_awaited_once()
 

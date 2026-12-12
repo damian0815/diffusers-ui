@@ -87,6 +87,11 @@ async def test_record_image(service):
     assert record.model_name == "my-model"
     assert record.prompt == item.params.prompt
     assert record.request_serial_number == item.item_id
+    # The CFG-null choice is recorded for reproduction (diffusers-ui-gs7).
+    assert record.null_conditioning == "trained"
+    empty_item = make_item(null_conditioning="empty")
+    empty_record = await service.record_image(empty_item, "img1b.png", g.board_id, "my-model")
+    assert empty_record.null_conditioning == "empty"
 
 
 async def test_get_image(service):

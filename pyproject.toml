@@ -31,8 +31,26 @@ dependencies = [
     "peft>=0.20.0",
 ]
 
-[tool.setuptools]
-py-modules = []
+[project.scripts]
+diffusers-ui = "backend.cli:main"
+
+[build-system]
+# setuptools>=68 for the recursive "**" globs in package-data below.
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["backend*"]
+
+# backend/_assets/ is populated at build time by setup.py (frontend/ and the
+# taesd submodule live outside the package in the checkout; the wheel must be
+# self-contained). See backend/resources.py for the runtime lookup order.
+[tool.setuptools.package-data]
+backend = [
+    "_assets/frontend/*",
+    "_assets/frontend/**/*",
+    "_assets/taesd/*",
+]
 
 [project.optional-dependencies]
 gpu = [

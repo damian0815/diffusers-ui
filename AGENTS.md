@@ -1,5 +1,13 @@
 # diffusers-ui — Agent Guidance
 
+## Remote GPU
+
+Do not download large model files here. Instead use the remote GPU at
+
+`ssh -S /tmp/ed_gpu_ssh/ssh.sock -o BatchMode=yes root@121.123.61.16`
+
+Check for contention (nvidia-smi or a torch lib call) before launching memory heavy processes.
+
 ## Run
 
 ```bash
@@ -42,6 +50,7 @@ Tests use `pytest-asyncio` with `asyncio_mode = auto` (configured in `pyproject.
 | `backend/config.py` | Singleton settings — auto-detects CUDA/MPS/CPU |
 | `backend/model_registry/loader.py` | Load/unload — generic `_load_modern_pipeline()` for `loader_kind="modern"` bases |
 | `backend/model_registry/bases.py` | `BASE_SPECS` — single declarative source of truth per model base |
+| `backend/model_registry/null_embed.py` | SANA `y_embedding` sidecar probe + range-read extraction + background jobs (diffusers-ui-0p6) |
 | `backend/model_registry/scanner.py` | `scan_hf_cache()` + recursive `scan_local_dir()`; returns scan candidates |
 | `backend/api/loras.py` | LoRA discovery + install endpoints |
 | `frontend/index.html` | Single-page HTML with Alpine `x-data`, `x-show`, `@click` etc. |
@@ -76,6 +85,8 @@ Tests use `pytest-asyncio` with `asyncio_mode = auto` (configured in `pyproject.
 - Resolution step is declared per base in its `BaseSpec` capabilities row: 8 for SD1/SDXL, 32 for SANA, 16 for the flow-match modern bases (krea2/openmoss/zimage). The frontend snaps width/height via `snapResolution()` using the step from `GET /api/v2/models/bases`.
 - Bases with `step_callback: False` (currently openmoss — its remote-code `__call__` doesn't accept `callback_on_step_end`) do in-flight cancel + progress via a temporary `pipeline.scheduler.step` wrapper in `_run_pipeline` instead. Never pass the callback kwargs to such pipelines.
 - The flow-match bases (krea2/openmoss/zimage) ignore sampler swap, `prediction_type`, `cfg_rescale`, and Compel (controls hidden in the UI; `scheduler_swap: False` keeps their tuned schedulers untouched). img2img **fails fast** with `unsupported_feature_error` — never silently ignore it. LoRAs are supported (diffusers-ui-pg6) via the route in `BaseSpec.lora_target`: krea2/zimage use the pipeline mixin (diffusers auto-converts ComfyUI/AI-Toolkit/kohya key layouts); openmoss has no pipeline-level LoRA API, so the worker injects PEFT adapters on `pipeline.transformer` (`load_lora_adapter`, resolved `transformer.`/`diffusion_model.`/bare key prefix, model-level `set_adapters(weights=...)`/`unload_lora`).
+- SANA's trained CFG null is **not** Gemma's `""` — during training, `CaptionEmbedder.token_drop` swaps dropped caption rows for the transformer's `y_embedding` buffer ([300, 2304] in text-encoder space, pre `caption_projection`). The diffusers conversion drops that buffer (`convert_sana_to_diffusers.py` pops it), so it must be recovered from the official raw `.pth` into a safetensors sidecar (key `y_embedding`). Convention (diffusers-ui-vus): file in `settings.sana_null_embeds_dir` named after the model source basename (`_diffusers` suffix ignored); `_load_sana_pipeline` validates `caption_channels` and attaches `pipeline._sana_null_embed`; `build_sana_prompt_embeds` → `apply_sana_trained_null` replaces the negative rows of **blank-negative** items with the null prefix and copies their *positive* attention-mask rows (training semantics). The source is a **per-generation choice** (diffusers-ui-gs7): `ImageGenerationParams.null_conditioning` is `"trained"` (y_embedding, the default) or `"empty"` (Gemma's `""`), applied row-by-row so a mixed batch still shares one pipeline call; the switch reaches the encoder as the `use_trained_null` flag list. The capability row `BaseCapabilities.trained_null` (sana only, served as `capabilities.trainedNull`) is what makes the Generate panel show the control — never branch on `base === 'sana'`. The trained null only exists in precomputed embeddings, so it is applied by BOTH sana encoders: `build_sana_prompt_embeds` (Compel on) and `build_sana_prompt_embeds_native` (Compel off — calls `pipeline.encode_prompt` with `__call__`'s own arguments, so prompt semantics are unchanged, then overrides the rows). It is deliberately **not** coupled to `use_compel`. When no sidecar is attached the worker rewrites the item's `null_conditioning` to `"empty"` so gallery metadata describes the render rather than the request. Recovered sidecars for SANA1.5 live on the GPU host under `/root/diffusers-ui/sana_null_embeds/`.
+  - **Provisioning a sidecar is automatic** (`backend/model_registry/null_embed.py`, diffusers-ui-0p6): `GET/POST /api/v2/models/sana-null-embed` + a Models-tab card offer it whenever a SANA model lacks one. Tiers, cheapest first — a `.pth` already in the HF cache/local dir (**no network**), else **HTTP range reads** of the remote `.pth` (zip central dir + `data.pkl` + the one storage member ≈3 MB instead of ≈6.4 GB; validated byte-identical to the hand-made sidecar), else a full `allow_download` fetch that is deleted after extraction, else `copy_from` an existing sidecar (merges/composed). The probe is network-free by design (`expected_caption_channels(..., allow_remote=False)`; only `install` may read the small remote `transformer/config.json`, which is also the reshape width). Naming rules live in that ONE module — `loader._attach_sana_null_embed` calls `null_embed.sidecar_candidates()`.
 - `CriticalParams` dataclass controls batch grouping — items with different `model_key`, `width`/`height`, `init_image`, etc. go to separate pipeline calls.
 - The `_cancel_event` is cleared at the start of each `_run_batch()` so new generations aren't pre-cancelled.
 
@@ -224,9 +235,11 @@ InvokeAI-style `{a|b|c}` syntax produces cartesian product; each variant enqueue
 
 ## Preview system (`backend/pipeline/preview.py`)
 
-Two methods:
+Three methods:
 1. **TAESD** (higher quality) — Tiny autoencoder from `taesd/` submodule. Variants: `sd1`, `sdxl`, `sana`. Lazy-loaded, thread-safe.
 2. **Approx** (fallback, faster) — Linear RGB projection from latent space using fixed color factor matrices.
+3. **VAE decode** (`preview_variant="vae"` — generic fallback for 16-ch flow-match spaces without a tiny decoder) — the worker temporarily wraps `scheduler.step` to stash the denoised estimate `x̂₀` (`scheduler._last_pred_original_sample`, read via `USE_PRED_ORIGINAL_SAMPLE`), and preview.py decodes it with the pipeline's own resident VAE (inverting the pipeline's exact final-decode normalization: scalar `scaling_factor`/`shift_factor`, per-channel batch-norm, or `latents_mean`/`latents_std`).
+4. **TAE-family tiny decoders** (`preview_variant="taef1"`/`"taef2"`/`"taew21"` for zimage/openmoss/krea2 — diffusers-ui-j2a) — pre-built MIT weights vendored in `taesd/` (madebyollin); the heavy `taew2_1` decoder class is ported in `backend/pipeline/taehv_decoder.py`. CRITICAL convention: tiny decoders consume the **raw diffusion latents** (no normalization inversion — their configs ship `scaling_factor=1.0`; applying the real VAE's inversion yields dark/oversaturated frames). Structural conversion only: openmoss's 2×2-patchified `(B,128,h,w)` unpatchifies to `(B,32,2h,2w)`, krea2's packed `(B,S,64)` unpacks via `pipeline._unpack_latents` (needs the snapped output dims, passed by the worker), and taew21 frames are capped at 512px long edge by downscaling the latent grid. Same x̂₀ stash as (3); any tiny-decoder failure falls back to the full-VAE path, then to a placeholder. For `step_callback=False` bases (openmoss) the frames are emitted from the combined cancel+x̂₀ scheduler wrapper (exactly ONE wrapper — never chain two).
 
 `PreviewBroadcaster` maintains WebSocket connection set. Frames are **dropped** for slow consumers; domain events are **never** dropped.
 

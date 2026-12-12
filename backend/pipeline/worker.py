@@ -16,7 +16,12 @@ from diffusers import SanaPAGPipeline
 
 from backend.config import settings
 from backend.domain import GenerationCancelled, QueueItem, ItemStatus
-from backend.model_registry.bases import spec_for
+from backend.model_registry.bases import (
+    EPSILON_SAMPLERS,
+    FLOW_MATCH_SAMPLERS,
+    sampler_conflict_error,
+    spec_for,
+)
 from backend.pipeline.batcher import get_critical_params
 from backend.pipeline.capabilities import (
     capabilities_for,
@@ -25,8 +30,16 @@ from backend.pipeline.capabilities import (
     prompt_encoder_for,
     unsupported_feature_error,
 )
-from backend.pipeline.preview import latents_to_preview_image, PreviewBroadcaster
-from backend.pipeline.compel_encoder import build_prompt_embeds, build_sana_prompt_embeds
+from backend.pipeline.preview import (
+    X0_STASH_VARIANTS,
+    latents_to_preview_image,
+    PreviewBroadcaster,
+)
+from backend.pipeline.compel_encoder import (
+    build_prompt_embeds,
+    build_sana_prompt_embeds,
+    build_sana_prompt_embeds_native,
+)
 from backend.pipeline.mem_stats import MemoryAdvisor
 from backend.prompt_utils import EMBEDDING_RE, expand_prompt
 
@@ -106,13 +119,22 @@ SAMPLER_MAP: dict[str, tuple[str, dict]] = {
 }
 
 # SAMPLER_MAP keys that are (variants of) euler flow-match — the family the
-# serialized custom schedulers of swap-less bases (openmoss) approximate.
-# Used only for the "sampler ignored" warning, never to swap anything.
-_FLOW_MATCH_SAMPLERS = frozenset({
-    "euler_flowmatch_dynshift",
-    "euler_flowmatch_shift1",
-    "euler_flowmatch_shift8",
-})
+# serialized custom schedulers of swap-less bases (openmoss) approximate, and
+# the only family flow-prediction bases (sana) can run. Declared once in
+# BASE_SPECS (bases.py); this is the same tuple, re-exported for the "sampler
+# ignored" warning. Never used to swap anything.
+_FLOW_MATCH_SAMPLERS = frozenset(FLOW_MATCH_SAMPLERS)
+
+# SAMPLER_MAP must know a class for every sampler name the BaseSpec table
+# declares — bases.py stays torch-free so the pairing is asserted here, at
+# import time.
+_declared_samplers = set(EPSILON_SAMPLERS) | set(FLOW_MATCH_SAMPLERS)
+_missing_samplers = _declared_samplers - set(SAMPLER_MAP)
+if _missing_samplers:
+    raise RuntimeError(
+        "BASE_SPECS declares samplers missing from SAMPLER_MAP: "
+        f"{sorted(_missing_samplers)}"
+    )
 
 # Samplers that use Karras sigma sigmas
 KARRAS_SAMPLERS = {"dpmpp_sde_k", "dpmpp_2m_sde_k"}
@@ -129,6 +151,26 @@ def _is_oom(exc: Exception) -> bool:
         pass
     msg = str(exc).lower()
     return "out of memory" in msg or "outofmemory" in msg
+
+
+def _flow_match_x0_estimate(sched, model_output, timestep, sample):
+    """Denoised estimate x̂₀ = x_t − σ_t·v for a flow-match scheduler.
+
+    Mirrors FlowMatchEulerDiscreteScheduler.step()'s pred_original_sample —
+    including capturing sigma BEFORE step() advances _step_index (see
+    diffusers-ui-bi4). Never raises: returns None when the scheduler doesn't
+    quack like a flow-match one (or model_output is missing, e.g. test
+    fakes), letting the preview fall back to the raw latent.
+    """
+    try:
+        import torch
+        if sched.step_index is None:
+            sched._init_step_index(timestep)
+        sigma = sched.sigmas[sched.step_index]
+        return (sample.to(torch.float32)
+                - sigma * model_output.to(torch.float32)).to(model_output.dtype)
+    except Exception:
+        return None  # preview embellishment must never break a run
 
 
 class PipelineWorker:
@@ -534,6 +576,22 @@ class PipelineWorker:
         # 3. Rewrite prompts.
         return [expand_prompt(p, loaded) for p in prompts], [expand_prompt(p, loaded) for p in neg_prompts]
 
+    async def _fail_batch(self, batch: list[QueueItem], error: str) -> None:
+        """Fail every item of a batch with the same *error* (and log it once).
+
+        The single way ``_run_batch`` reports work that cannot run at all —
+        unknown model, unsupported feature, unusable sampler, load failure —
+        so the message the queue shows is always the real cause, never a
+        half-started generation that dies later.
+        """
+        for item in batch:
+            await self._queue.mark_failed(item, error)
+            await self._broadcaster.broadcast_event(
+                "queue_item_failed",
+                {"item_id": item.item_id, "error": error},
+            )
+        logger.error(error)
+
     async def _run_batch(self, batch: list[QueueItem]) -> bool:
         """Run a single batch: load model, generate, save, record.
 
@@ -546,13 +604,7 @@ class PipelineWorker:
         entry = self._registry.get(batch[0].params.model_key)
         if entry is None:
             error_msg = f"Model key {batch[0].params.model_key!r} not found in registry (have: {[e.key for e in self._registry.all()]})"
-            for item in batch:
-                await self._queue.mark_failed(item, error_msg)
-                await self._broadcaster.broadcast_event(
-                    "queue_item_failed",
-                    {"item_id": item.item_id, "error": error_msg},
-                )
-            logger.error(error_msg)
+            await self._fail_batch(batch, error_msg)
             return False
 
         # Capability gate: consult the per-base table BEFORE loading/inference and
@@ -567,25 +619,13 @@ class PipelineWorker:
         elif params.lora_keys and not caps.loras:
             unsupported_error = unsupported_feature_error(entry.base, "LoRAs")
         if unsupported_error is not None:
-            for item in batch:
-                await self._queue.mark_failed(item, unsupported_error)
-                await self._broadcaster.broadcast_event(
-                    "queue_item_failed",
-                    {"item_id": item.item_id, "error": unsupported_error},
-                )
-            logger.error(unsupported_error)
+            await self._fail_batch(batch, unsupported_error)
             return False
 
         try:
             pipeline = await asyncio.to_thread(self._loader.load, entry, self.vae_slicing)
         except Exception as exc:
-            for item in batch:
-                await self._queue.mark_failed(item, str(exc))
-                await self._broadcaster.broadcast_event(
-                    "queue_item_failed",
-                    {"item_id": item.item_id, "error": str(exc)},
-                )
-            logger.error("Pipeline load failed: %s", exc)
+            await self._fail_batch(batch, f"Pipeline load failed: {exc}")
             return False
 
         self._loaded_model_key = entry.key
@@ -595,21 +635,39 @@ class PipelineWorker:
         preview_variant = caps.preview_variant
 
         if caps.scheduler_swap:
-            await asyncio.to_thread(
-                self._apply_scheduler,
-                pipeline,
-                batch[0].params.sampler,
-                batch[0].params.prediction_type,
-            )
+            # The swap is decided by the base's sampler family (bases.py):
+            # handing a flow-prediction base an epsilon sampler builds a
+            # scheduler that only fails inside step(), minutes into the run,
+            # and vice versa silently generates noise. Fail the batch here
+            # instead. enqueue_batch rejects the same pair up front — this
+            # guard covers items restored from the DB and resubmits.
+            conflict = sampler_conflict_error(entry.base, params.sampler)
+            if conflict is not None:
+                await self._fail_batch(batch, conflict)
+                return False
+            try:
+                await asyncio.to_thread(
+                    self._apply_scheduler,
+                    pipeline,
+                    params.sampler,
+                    params.prediction_type,
+                )
+            except Exception as exc:
+                await self._fail_batch(
+                    batch,
+                    f"Sampler {params.sampler!r} could not be applied to model "
+                    f"{entry.name!r}: {exc}",
+                )
+                return False
         else:
             # The base ships its own tuned scheduler (openmoss) — swapping it
             # would break the serialized shift semantics, and prediction_type
             # is ignored for such bases as well.
-            if batch[0].params.sampler not in _FLOW_MATCH_SAMPLERS:
+            if params.sampler not in _FLOW_MATCH_SAMPLERS:
                 logger.warning(
                     "Base %r uses its serialized flow-match scheduler: sampler "
                     "%r and prediction_type are ignored.", entry.base,
-                    batch[0].params.sampler,
+                    params.sampler,
                 )
 
         # Load and activate LoRAs for this batch
@@ -640,25 +698,79 @@ class PipelineWorker:
         # text encoder. When OFF, pass raw strings and let the pipeline encode
         # internally. Encoding runs in a thread because it calls the GPU-bound
         # text encoder.
+        # Per-item CFG-null choice (diffusers-ui-gs7): rows that asked for the
+        # trained null need us to hold the negative embeddings, which both sana
+        # encoders do — the choice is deliberately independent of use_compel.
+        trained_null_flags = [i.params.null_conditioning == "trained" for i in batch]
         if entry.use_compel and caps.compel:
             encoder = prompt_encoder_for(entry.base)
             if encoder == "sana":
                 prompt_kwargs: dict = await asyncio.to_thread(
-                    build_sana_prompt_embeds, pipeline, prompts, neg_prompts
+                    build_sana_prompt_embeds, pipeline, prompts, neg_prompts,
+                    trained_null_flags,
                 )
             else:
                 prompt_kwargs = await asyncio.to_thread(
                     build_prompt_embeds, pipeline, prompts, neg_prompts,
                     is_sdxl=(encoder == "sdxl"),
                 )
+        elif caps.trained_null and any(
+            wanted and not n.strip()
+            for wanted, n in zip(trained_null_flags, neg_prompts)
+        ):
+            # Compel off, but a trained null is asked for: precompute with the
+            # pipeline's own encoder — same prompt semantics as the raw-string
+            # path, and the override becomes possible (diffusers-ui-gs7).
+            prompt_kwargs = await asyncio.to_thread(
+                build_sana_prompt_embeds_native, pipeline, prompts, neg_prompts,
+                trained_null_flags,
+                guidance_scale=params.cfg,
+                complex_human_instruction=pipeline_call_extras(entry.base).get(
+                    "complex_human_instruction"),
+            )
         else:
             prompt_kwargs = {
                 "prompt": prompts if len(prompts) > 1 else prompts[0],
                 "negative_prompt": neg_prompts if len(neg_prompts) > 1 else neg_prompts[0],
             }
 
+        # Metadata must describe the render: with no recovered y_embedding, a blank
+        # negative used the encoded empty string whatever was asked. (Items with a
+        # typed negative keep their value — the choice is inert there, and recording
+        # "empty" would misdescribe a render that used their prompt.)
+        if caps.trained_null and getattr(pipeline, "_sana_null_embed", None) is None:
+            for item in batch:
+                if (item.params.null_conditioning == "trained"
+                        and not item.params.negative_prompt.strip()):
+                    item.params.null_conditioning = "empty"
+
         step_counter: dict[str, int] = {"n": 0}
+        # snapped output dims — filled by _run_pipeline before the call; the
+        # tiny decoders need them to unpack packed (token-sequence) latents.
+        preview_dims: dict[str, int] = {}
         event_loop = asyncio.get_event_loop()
+
+        def _emit_preview_frames(pipe, step_no: int, sample) -> None:
+            """Decode + broadcast a preview frame for every batch item.
+            Never raises — a preview failure must not break a run."""
+            if sample is None:
+                return
+            for i, item in enumerate(batch):
+                try:
+                    preview = latents_to_preview_image(
+                        sample[i: i + 1], variant=preview_variant,
+                        pipeline=pipe,
+                        height=preview_dims.get("height"),
+                        width=preview_dims.get("width"),
+                    )
+                    asyncio.run_coroutine_threadsafe(
+                        self._broadcaster.broadcast(
+                            item.item_id, step_no, params.steps, preview
+                        ),
+                        event_loop,
+                    )
+                except Exception:
+                    pass  # preview failure is non-fatal
 
         def on_step(pipe, step: int, timestep, callback_kwargs: dict) -> dict:
             # Check for user-requested cancellation on every denoising step.
@@ -667,8 +779,13 @@ class PipelineWorker:
 
             step_counter["n"] += 1
             # preview_variant None => this base's latent space has no decoder
-            # here (e.g. krea2/zimage 16-ch). The step callback still runs so
-            # cancellation stays per-step, but decoding is skipped entirely.
+            # here. The step callback still runs so cancellation stays
+            # per-step, but decoding is skipped entirely.
+            # "vae" (diffusers-ui-bi4) decodes the x̂₀ estimate with the
+            # pipeline's own resident VAE; "taef1"/"taef2"/"taew21"
+            # (diffusers-ui-j2a) decode it with the matching TAE-family tiny
+            # decoder. The pipeline object is passed so preview.py can reach
+            # pipeline.vae / pipeline._unpack_latents.
             if (preview_variant is not None
                     and step_counter["n"] % settings.preview_every_n_steps == 0):
                 # ------------------------------------------------------------------
@@ -696,20 +813,7 @@ class PipelineWorker:
                     sample = callback_kwargs.get("latents")
                 # ------------------------------------------------------------------
 
-                if sample is not None:
-                    for i, item in enumerate(batch):
-                        try:
-                            preview = latents_to_preview_image(
-                                sample[i: i + 1], variant=preview_variant
-                            )
-                            asyncio.run_coroutine_threadsafe(
-                                self._broadcaster.broadcast(
-                                    item.item_id, step, params.steps, preview
-                                ),
-                                event_loop,
-                            )
-                        except Exception:
-                            pass  # preview failure is non-fatal
+                _emit_preview_frames(pipe, step, sample)
             return callback_kwargs
 
         try:
@@ -752,6 +856,9 @@ class PipelineWorker:
                     _step = caps.resolution_step
                     w = max(256, round(params.width  / _step) * _step)
                     h = max(256, round(params.height / _step) * _step)
+                    # preview unpacking (packed-latent bases) wants the REAL
+                    # output dims, not the requested ones.
+                    preview_dims.update(width=w, height=h)
                     call_kwargs = dict(
                         **prompt_kwargs,
                         width=w,
@@ -854,26 +961,65 @@ class PipelineWorker:
                             call_kwargs['guidance_rescale'] = params.cfg_rescale_multiplier
                     try:
                         #logger.warning(f"running pipeline with kwargs {call_kwargs}")
-                        if not caps.step_callback:
-                            # openmoss-style pipeline: no callback_on_step_end hook,
-                            # so cancellation rides a temporary scheduler.step wrapper.
-                            # Mirrors the sana img2patch precedent. Progress-only
-                            # broadcasts are skipped — PreviewBroadcaster.broadcast
-                            # cannot send frame-less updates, so the frontend keeps
-                            # the spinner for such bases.
+                        # AT MOST ONE temporary scheduler.step instance-patch,
+                        # restored in the finally below. Two reasons to wrap:
+                        #
+                        # 1. step_callback=False (openmoss): no callback hook
+                        #    exists, so cancellation rides the wrapper (worker
+                        #    bead precedent), and since diffusers-ui-j2a the
+                        #    preview frames are emitted from it too — do NOT
+                        #    add a second scheduler patch.
+                        # 2. X0_STASH_VARIANTS (diffusers-ui-bi4 + j2a): the
+                        #    "vae"/taef1/taef2/taew21 previews need the
+                        #    scheduler's denoised estimate x̂₀ = x_t − σ_t·v.
+                        #    These bases keep their stock flow-match
+                        #    scheduler (scheduler_swap=False) and its step()
+                        #    does not expose x̂₀, so we stash it on
+                        #    scheduler._last_pred_original_sample — the
+                        #    attribute the USE_PRED_ORIGINAL_SAMPLE path in
+                        #    on_step() already prefers.
+                        _sched_step_restore = None
+                        if not caps.step_callback or preview_variant in X0_STASH_VARIANTS:
                             orig_step = pipeline.scheduler.step
 
-                            def _cancel_step(*a, **kw):
-                                if self._cancel_event.is_set():
-                                    raise GenerationCancelled()
-                                return orig_step(*a, **kw)
+                            if not caps.step_callback:
+                                def _wrapped_step(model_output, timestep, sample, *a, **kw):
+                                    if self._cancel_event.is_set():
+                                        raise GenerationCancelled()
+                                    x0 = _flow_match_x0_estimate(
+                                        pipeline.scheduler, model_output, timestep, sample)
+                                    out = orig_step(
+                                        model_output, timestep, sample, *a, **kw)
+                                    if x0 is not None:
+                                        pipeline.scheduler._last_pred_original_sample = x0
+                                    # Progress + preview from the same wrapper:
+                                    # broadcast needs frames, and this base has
+                                    # no other per-step hook.
+                                    step_counter["n"] += 1
+                                    if (preview_variant is not None
+                                            and step_counter["n"] % settings.preview_every_n_steps == 0):
+                                        _emit_preview_frames(
+                                            pipeline, step_counter["n"],
+                                            x0 if x0 is not None else sample,
+                                        )
+                                    return out
+                            else:
+                                def _wrapped_step(model_output, timestep, sample, *a, **kw):
+                                    x0 = _flow_match_x0_estimate(
+                                        pipeline.scheduler, model_output, timestep, sample)
+                                    out = orig_step(
+                                        model_output, timestep, sample, *a, **kw)
+                                    if x0 is not None:
+                                        pipeline.scheduler._last_pred_original_sample = x0
+                                    return out
 
-                            pipeline.scheduler.step = _cancel_step
+                            pipeline.scheduler.step = _wrapped_step
+                            _sched_step_restore = orig_step
                         try:
                             return pipeline(**call_kwargs)
                         finally:
-                            if not caps.step_callback:
-                                pipeline.scheduler.step = orig_step
+                            if _sched_step_restore is not None:
+                                pipeline.scheduler.step = _sched_step_restore
                     finally:
                         if _img2img_cleanup is not None:
                             _img2img_cleanup()
@@ -1044,6 +1190,7 @@ class PipelineWorker:
                     "cfg_rescale_multiplier": item.params.cfg_rescale_multiplier,
                     "sampler": item.params.sampler,
                     "prediction_type": item.params.prediction_type,
+                    "null_conditioning": item.params.null_conditioning,
                     "model_key": item.params.model_key,
                     "model_name": model_name,
                     "lora_keys": item.params.lora_keys,

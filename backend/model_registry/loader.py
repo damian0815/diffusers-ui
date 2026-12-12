@@ -11,6 +11,7 @@ from tqdm.auto import tqdm
 
 from backend.config import settings
 from backend.domain import ModelEntry
+from backend.model_registry import null_embed
 from backend.model_registry.bases import BaseSpec, spec_for
 
 class _MatMulCastLogFilter(logging.Filter):
@@ -172,6 +173,55 @@ class PipelineLoader:
 # SANA-specific loader
 # ---------------------------------------------------------------------------
 
+def _attach_sana_null_embed(pipeline, entry: ModelEntry) -> None:
+    """Attach the model's trained CFG null (y_embedding) to a SANA pipeline.
+
+    Why this exists (diffusers-ui-vus): SANA trains its CFG unconditional by
+    having ``CaptionEmbedder.token_drop`` replace dropped caption rows with the
+    transformer's ``y_embedder.y_embedding`` buffer ([model_max_length,
+    caption_channels] in *text-encoder* space, i.e. pre caption_projection).
+    Gemma's encoding of "" — what ``SanaPipeline`` falls back to — is NOT that
+    vector, so plain diffusers CFG steers along an untrained direction. The
+    diffusers conversion drops the buffer
+    (convert_sana_to_diffusers.py: ``state_dict.pop("y_embedder.y_embedding")``),
+    so it is recovered once from the official raw .pth into a sidecar under
+    ``settings.sana_null_embeds_dir`` (see that setting's comment for naming).
+
+    Silently no-ops when no sidecar exists or it doesn't match the transformer:
+    behavior then stays as before (encoded "" negatives).
+    """
+    from safetensors.torch import load_file
+
+    # Defensive attribute chain: test doubles / odd pipelines may not expose a
+    # real transformer config — this feature must fail soft into "no sidecar".
+    config = getattr(getattr(pipeline, "transformer", None), "config", None)
+    cc = getattr(config, "caption_channels", None)
+    if not cc:
+        return
+
+    # ONE naming rule, shared with the provisioning module (diffusers-ui-0p6):
+    # the source basename, and that name with "_diffusers" stripped (the raw
+    # checkpoint the buffer comes from has no such suffix).
+    for path in null_embed.sidecar_candidates(entry.source):
+        if not path.is_file():
+            continue
+        try:
+            y = load_file(str(path))["y_embedding"]
+        except Exception as exc:
+            logging.warning("SANA null embed %s unusable: %s — ignoring", path, exc)
+            continue
+        if y.ndim != 2 or y.shape[1] != cc:
+            logging.warning(
+                "SANA null embed %s has shape %s but the transformer expects "
+                "caption_channels=%s — ignoring", path, tuple(y.shape), cc,
+            )
+            continue
+        pipeline._sana_null_embed = y.to(torch.float32)
+        logging.info("SANA trained CFG null (y_embedding, %s) loaded from %s",
+                     tuple(y.shape), path)
+        return
+
+
 def _load_sana_pipeline(entry: ModelEntry):
     """
     Load a SanaPipeline with optional bitsandbytes quantization.
@@ -254,6 +304,9 @@ def _load_sana_pipeline(entry: ModelEntry):
 
     # ── img2img monkey patches ──────────────────────────────────────
     _apply_sana_img2img_patches(pipeline)
+
+    # ── trained CFG null sidecar, if recovered for this model (vus) ─
+    _attach_sana_null_embed(pipeline, entry)
 
     return pipeline
 

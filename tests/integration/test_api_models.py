@@ -364,7 +364,7 @@ async def test_bases_endpoint_row_fields(client):
         # camelCase keys matching frontend/bases.js
         for key in ("resolutionStep", "preview", "schedulerSwap", "stepCallback",
                     "compel", "cfgRescale", "img2img", "loras", "merges",
-                    "quantization"):
+                    "quantization", "trainedNull"):
             assert key in caps, f"{base} capabilities missing {key}"
         assert caps["quantization"] == spec.capabilities.quantization
     assert rows["krea2"]["variant_defaults"] == [
@@ -379,3 +379,144 @@ async def test_install_unknown_base_400(client):
     )
     assert resp.status_code == 400
     assert "not-a-base" in resp.json()["detail"]
+
+
+# ── trained CFG null (y_embedding) provisioning — diffusers-ui-0p6 ───────────
+
+import json as _json
+import time as _time
+
+import torch as _torch
+
+from backend.config import settings as _settings
+from backend.model_registry import null_embed as _null
+
+
+@pytest.fixture
+def null_dir(tmp_path, monkeypatch):
+    """Provisioning target + a clean job registry."""
+    root = tmp_path / "null_embeds"
+    root.mkdir()
+    monkeypatch.setattr(_settings, "sana_null_embeds_dir", root)
+    _null.jobs.reset()
+    return root
+
+
+def _make_sana_dir(tmp_path, name: str, *, caption_channels: int = 16) -> str:
+    """A local diffusers-shaped SANA dir + a raw .pth carrying the buffer."""
+    from safetensors.torch import save_file as _save
+
+    model_dir = tmp_path / name
+    (model_dir / "transformer").mkdir(parents=True)
+    (model_dir / "transformer" / "config.json").write_text(
+        _json.dumps({"caption_channels": caption_channels}))
+    (model_dir / "checkpoints").mkdir()
+    y = _torch.randn(300, caption_channels)
+    _torch.save({"state_dict": {"y_embedder.y_embedding": y,
+                                "model.x": _torch.randn(8, 8)}},
+                str(model_dir / "checkpoints" / f"{name}.pth"))
+    return str(model_dir)
+
+
+def _wait_job(source: str, timeout: float = 10.0) -> dict:
+    deadline = _time.time() + timeout
+    while _time.time() < deadline:
+        job = _null.jobs.get(source)
+        if job is not None and job.snapshot()["state"] != "running":
+            return job.snapshot()
+        _time.sleep(0.01)
+    raise AssertionError(f"null-embed job for {source} never finished")
+
+
+@pytest.mark.asyncio
+async def test_null_embed_status_empty_registry(client, null_dir):
+    """Needs the isolated sidecar dir: without it this reads whatever really
+    exists in settings.sana_null_embeds_dir (the GPU host has one)."""
+    resp = await client.get("/api/v2/models/sana-null-embed")
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["items"] == [] and data["sidecars"] == []
+    assert data["dir"].endswith("null_embeds")
+
+
+@pytest.mark.asyncio
+async def test_null_embed_status_lists_sana_models_only(client, tmp_path, null_dir):
+    sana_dir = _make_sana_dir(tmp_path, "SanaStatus")
+    sana_key = await _install_sana(client, sana_dir, "Sana Status")
+    await client.post(
+        "/api/v2/models/install?source=org/sdxl",
+        json={"name": "Not Sana", "base": "sdxl", "source_type": "hf_repo_id"},
+    )
+
+    items = (await client.get("/api/v2/models/sana-null-embed")).json()["items"]
+
+    assert [i["model_key"] for i in items] == [sana_key]
+    probe = items[0]["probe"]
+    assert probe["exists"] is False
+    assert probe["caption_channels"] == 16
+    assert probe["cached_pth"].endswith("SanaStatus.pth")
+
+
+@pytest.mark.asyncio
+async def test_null_embed_install_endpoint_writes_the_sidecar(client, tmp_path, null_dir):
+    sana_dir = _make_sana_dir(tmp_path, "SanaInstall")
+    key = await _install_sana(client, sana_dir, "Sana Install")
+
+    resp = await client.post("/api/v2/models/sana-null-embed", json={"model_key": key})
+    assert resp.status_code == 200
+    assert resp.json()["started"] is True
+
+    snap = _wait_job(sana_dir)
+    assert snap["state"] == "done", snap
+    assert snap["result"]["method"] == "cache"
+
+    data = (await client.get("/api/v2/models/sana-null-embed")).json()
+    assert data["items"][0]["probe"]["exists"] is True
+    assert [s["stem"] for s in data["sidecars"]] == ["SanaInstall"]
+
+
+@pytest.mark.asyncio
+async def test_null_embed_install_is_idempotent_over_api(client, tmp_path, null_dir):
+    sana_dir = _make_sana_dir(tmp_path, "SanaTwice")
+    key = await _install_sana(client, sana_dir, "Sana Twice")
+    await client.post("/api/v2/models/sana-null-embed", json={"model_key": key})
+    _wait_job(sana_dir)
+    before = (null_dir / "SanaTwice.safetensors").read_bytes()
+
+    await client.post("/api/v2/models/sana-null-embed", json={"model_key": key})
+    assert _wait_job(sana_dir)["result"]["method"] == "already-present"
+    assert (null_dir / "SanaTwice.safetensors").read_bytes() == before
+
+
+@pytest.mark.asyncio
+async def test_null_embed_install_rejects_duplicate_jobs(client, tmp_path, null_dir):
+    sana_dir = _make_sana_dir(tmp_path, "SanaBusy")
+    key = await _install_sana(client, sana_dir, "Sana Busy")
+    _null.jobs._jobs[sana_dir] = _null.Job(source=sana_dir)   # pretend it's running
+
+    resp = await client.post("/api/v2/models/sana-null-embed", json={"model_key": key})
+    assert resp.status_code == 409
+
+
+@pytest.mark.asyncio
+async def test_null_embed_install_reports_failure_to_the_ui(client, tmp_path, null_dir):
+    model_dir = tmp_path / "SanaNothing"    # no .pth anywhere
+    model_dir.mkdir()
+    key = await _install_sana(client, str(model_dir), "Sana Nothing")
+
+    resp = await client.post("/api/v2/models/sana-null-embed", json={"model_key": key})
+    assert resp.status_code == 200
+    snap = _wait_job(str(model_dir))
+    assert snap["state"] == "error"
+    assert "pth_path" in snap["error"]
+    # and the status endpoint surfaces the same failure
+    items = (await client.get("/api/v2/models/sana-null-embed")).json()["items"]
+    assert items[0]["job"]["state"] == "error"
+
+
+@pytest.mark.asyncio
+async def test_null_embed_install_validates_input(client, null_dir):
+    assert (await client.post("/api/v2/models/sana-null-embed", json={})).status_code == 400
+    resp = await client.post("/api/v2/models/sana-null-embed",
+                             json={"model_key": "no-such-key"})
+    assert resp.status_code == 404

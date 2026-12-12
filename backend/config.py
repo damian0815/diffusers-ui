@@ -34,6 +34,19 @@ class Settings:
     batch_window_s: float = 0.3   # how long to wait collecting items before batching
     loras_dir: Path = field(default_factory=lambda: Path("loras"))
     embeddings_dir: Path = field(default_factory=lambda: Path("embeddings"))
+    # SANA "trained CFG null" sidecars (diffusers-ui-vus). The diffusers
+    # conversion of SANA drops the transformer's y_embedder.y_embedding buffer
+    # — the exact conditioning CFG-drop saw during training — so it must be
+    # recovered from the official raw .pth into
+    # ``<sana_null_embeds_dir>/<model source basename>[_diffusers stripped].safetensors``
+    # (key "y_embedding", [seq_len, caption_channels], fp32). When present, the
+    # sana encoder uses it as the CFG unconditional for items with a blank
+    # negative prompt; when absent, behavior is unchanged (encoded "" as before).
+    sana_null_embeds_dir: Path = field(
+        default_factory=lambda: Path(
+            os.environ.get("DIFFUSERS_UI_SANA_NULL_EMBEDS_DIR", "sana_null_embeds")
+        )
+    )
     preview_every_n_steps: int = 1
     # Preview method: "taesd" (higher quality, uses tiny neural decoder) or
     # "approx" (linear RGB projection — fast, no extra weights required).

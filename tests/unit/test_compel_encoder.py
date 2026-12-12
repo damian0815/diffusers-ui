@@ -1,8 +1,14 @@
 """Unit tests for backend/pipeline/compel_encoder.py."""
 import compel
 import pytest
+import torch
 
-from backend.pipeline.compel_encoder import build_prompt_embeds, build_sana_prompt_embeds
+from backend.pipeline.compel_encoder import (
+    apply_sana_trained_null,
+    build_prompt_embeds,
+    build_sana_prompt_embeds,
+    build_sana_prompt_embeds_native,
+)
 
 
 class FakeConditioning:
@@ -155,3 +161,253 @@ def test_build_prompt_embeds_sdxl_uses_compel_for_sdxl_with_pooled(fake_prompt_w
     assert fake_prompt_wrappers["sdxl"]["prompts"] == prompts
     assert fake_prompt_wrappers["sdxl"]["negative_prompt"] == neg_prompts
     assert fake_prompt_wrappers["sd"] is None
+
+
+# ── trained CFG null (y_embedding) override — diffusers-ui-vus ──────────────
+
+
+def _make_kwargs(b=3, seq=8, channels=16, seed=0):
+    """Plausible CompelForSana output: pos/neg embeds padded to one seq len."""
+    g = torch.Generator().manual_seed(seed)
+    prompt_embeds = torch.randn(b, seq, channels, generator=g)
+    negative_prompt_embeds = torch.randn(b, seq, channels, generator=g)
+    prompt_attention_mask = torch.ones(b, seq, dtype=torch.long)
+    prompt_attention_mask[:, seq // 2:] = 0
+    negative_attention_mask = torch.ones(b, seq, dtype=torch.long)
+    return {
+        "prompt_embeds": prompt_embeds,
+        "negative_prompt_embeds": negative_prompt_embeds,
+        "prompt_attention_mask": prompt_attention_mask,
+        "negative_prompt_attention_mask": negative_attention_mask,
+    }
+
+
+def test_apply_sana_trained_null_overrides_only_blank_negative_rows():
+    kwargs = _make_kwargs()
+    orig_neg = kwargs["negative_prompt_embeds"].clone()
+    y_null = torch.randn(300, 16)
+
+    apply_sana_trained_null(kwargs, y_null, ["", "watermark", "  "])
+
+    # rows 0 and 2 blank → replaced with the y_embedding prefix...
+    for row in (0, 2):
+        assert torch.equal(kwargs["negative_prompt_embeds"][row], y_null[:8])
+        # ...and their negative mask becomes the positive mask row
+        assert torch.equal(
+            kwargs["negative_prompt_attention_mask"][row],
+            kwargs["prompt_attention_mask"][row],
+        )
+    # row 1 has a real negative → untouched, incl. its mask
+    assert torch.equal(kwargs["negative_prompt_embeds"][1], orig_neg[1])
+    assert kwargs["negative_prompt_attention_mask"][1].sum() == 8
+
+
+def test_apply_sana_trained_null_tiles_short_buffer():
+    """seq longer than the null grid: tile it, then slice to the seq len."""
+    kwargs = _make_kwargs(seq=8)
+    y_null = torch.randn(3, 16)
+
+    apply_sana_trained_null(kwargs, y_null, [""])
+
+    expected = torch.cat([y_null, y_null, y_null, y_null])[:8]
+    assert torch.equal(kwargs["negative_prompt_embeds"][0], expected)
+
+
+def test_apply_sana_trained_null_casts_to_embeds_dtype():
+    kwargs = _make_kwargs()
+    kwargs["prompt_embeds"] = kwargs["prompt_embeds"].to(torch.bfloat16)
+    kwargs["negative_prompt_embeds"] = kwargs["negative_prompt_embeds"].to(torch.bfloat16)
+    y_null = torch.randn(300, 16)  # sidecars load as fp32
+
+    apply_sana_trained_null(kwargs, y_null, [""])
+
+    row = kwargs["negative_prompt_embeds"][0]
+    assert row.dtype == torch.bfloat16
+    assert torch.equal(row, y_null[:8].to(torch.bfloat16))
+
+
+def test_apply_sana_trained_null_skips_rows_that_chose_empty_string():
+    """Per-generation switch (diffusers-ui-gs7): a blank negative only becomes the
+    trained null when that item asked for it."""
+    kwargs = _make_kwargs(b=3, seq=8)
+    orig_neg = kwargs["negative_prompt_embeds"].clone()
+    y_null = torch.randn(300, 16)
+
+    apply_sana_trained_null(
+        kwargs, y_null, ["", "", "watermark"], [True, False, True]
+    )
+
+    # row 0: blank + trained → swapped
+    assert torch.equal(kwargs["negative_prompt_embeds"][0], y_null[:8])
+    assert torch.equal(
+        kwargs["negative_prompt_attention_mask"][0],
+        kwargs["prompt_attention_mask"][0],
+    )
+    # row 1: blank but chose the encoded "" → left as Compel produced it
+    assert torch.equal(kwargs["negative_prompt_embeds"][1], orig_neg[1])
+    # row 2: a real negative is untouched regardless of the flag
+    assert torch.equal(kwargs["negative_prompt_embeds"][2], orig_neg[2])
+
+
+def test_apply_sana_trained_null_all_empty_flags_is_a_noop():
+    kwargs = _make_kwargs()
+    snapshot = {k: v.clone() for k, v in kwargs.items()}
+
+    apply_sana_trained_null(kwargs, torch.randn(300, 16), ["", ""], [False, False])
+
+    for key, value in kwargs.items():
+        assert torch.equal(value, snapshot[key])
+
+
+def test_apply_sana_trained_null_noops_without_null_or_blanks():
+    kwargs = _make_kwargs()
+    snapshot = {k: v.clone() for k, v in kwargs.items()}
+
+    apply_sana_trained_null(kwargs, None, ["", ""])          # no sidecar
+    apply_sana_trained_null(kwargs, torch.randn(300, 16), ["a", "b"])  # no blanks
+
+    for key, value in kwargs.items():
+        assert torch.equal(value, snapshot[key])
+
+
+def test_build_sana_prompt_embeds_uses_pipeline_attached_null(monkeypatch):
+    """The `_sana_null_embed` attribute set by the loader must flow into the kwargs."""
+    fake = FakeConditioning(
+        embeds=torch.zeros(2, 4, 8),
+        negative_embeds=torch.ones(2, 4, 8),
+        attention_mask=torch.ones(2, 4, dtype=torch.long),
+        negative_attention_mask=torch.ones(2, 4, dtype=torch.long),
+    )
+    monkeypatch.setattr(compel, "CompelForSana", lambda pipe: lambda *a, **k: fake)
+
+    class FakePipe:
+        _sana_null_embed = torch.arange(300 * 8, dtype=torch.float32).reshape(300, 8)
+
+    kwargs = build_sana_prompt_embeds(FakePipe(), ["a cat", "a dog"], ["", "ugly"])
+
+    y = FakePipe._sana_null_embed
+    assert torch.equal(kwargs["negative_prompt_embeds"][0], y[:4])
+    assert torch.equal(kwargs["negative_prompt_embeds"][1], torch.ones(4, 8))
+
+
+def test_build_sana_prompt_embeds_honours_per_item_null_choice(monkeypatch):
+    """The worker passes one flag per batch row (diffusers-ui-gs7): the row that
+    chose the empty string keeps its encoded "" negative."""
+    fake = FakeConditioning(
+        embeds=torch.zeros(2, 4, 8),
+        negative_embeds=torch.ones(2, 4, 8),
+        attention_mask=torch.ones(2, 4, dtype=torch.long),
+        negative_attention_mask=torch.ones(2, 4, dtype=torch.long),
+    )
+    monkeypatch.setattr(compel, "CompelForSana", lambda pipe: lambda *a, **k: fake)
+
+    class FakePipe:
+        _sana_null_embed = torch.arange(300 * 8, dtype=torch.float32).reshape(300, 8)
+
+    y = FakePipe._sana_null_embed
+    kwargs = build_sana_prompt_embeds(FakePipe(), ["a cat", "a dog"], ["", ""], [True, False])
+
+    assert torch.equal(kwargs["negative_prompt_embeds"][0], y[:4])
+    assert torch.equal(kwargs["negative_prompt_embeds"][1], torch.ones(4, 8))
+
+
+def test_build_sana_prompt_embeds_native_precomputes_and_overrides(monkeypatch):
+    """Compel off must still get the trained null (diffusers-ui-gs7): the native
+    builder calls pipeline.encode_prompt and overrides only opted-in blank rows."""
+    calls = {}
+
+    class FakePipe:
+        _execution_device = "cpu"
+        _sana_null_embed = torch.arange(300 * 8, dtype=torch.float32).reshape(300, 8)
+
+        def encode_prompt(self, prompt, do_cfg, *, negative_prompt=None,
+                          num_images_per_prompt=1, device=None, clean_caption=False,
+                          max_sequence_length=300, complex_human_instruction=None):
+            calls.update(prompt=prompt, do_cfg=do_cfg, negative_prompt=negative_prompt,
+                         nipp=num_images_per_prompt, device=device,
+                         max_sequence_length=max_sequence_length,
+                         complex_human_instruction=complex_human_instruction)
+            b = len(prompt)
+            return (torch.zeros(b, 8, 8), torch.ones(b, 8, dtype=torch.long),
+                    torch.ones(b, 8, 8), torch.ones(b, 8, dtype=torch.long))
+
+        def _text_preprocessing(self, prompts, clean_caption=False):
+            return prompts
+
+    kwargs = build_sana_prompt_embeds_native(
+        FakePipe(), ["a cat", "a dog"], ["", ""], [True, False], guidance_scale=6.0)
+
+    # the pipeline's own encoding is reused, with __call__-equivalent arguments
+    assert calls["do_cfg"] is True and calls["nipp"] == 1
+    assert calls["device"] == "cpu" and calls["max_sequence_length"] == 300
+    assert calls["complex_human_instruction"] is None
+    assert calls["negative_prompt"] == ["", ""]
+    # row 0 opted into the trained null, row 1 kept the encoded ""
+    y = FakePipe._sana_null_embed
+    assert torch.equal(kwargs["negative_prompt_embeds"][0], y[:8])
+    assert torch.equal(kwargs["negative_prompt_attention_mask"][0],
+                       kwargs["prompt_attention_mask"][0])
+    assert torch.equal(kwargs["negative_prompt_embeds"][1], torch.ones(8, 8))
+    # strings suppressed so __call__ does not re-encode
+    assert kwargs["prompt"] is None and kwargs["negative_prompt"] is None
+
+
+def test_build_sana_prompt_embeds_native_without_cfg_has_no_negative_branch():
+    """guidance_scale <= 1 → the pipeline produces no uncond embeddings; the
+    override must be skipped instead of touching None."""
+    class FakePipe:
+        _execution_device = "cpu"
+        _sana_null_embed = torch.zeros(300, 8)
+
+        def encode_prompt(self, prompt, do_cfg, **kwargs):
+            b = len(prompt)
+            ones = torch.ones(b, 8, 8)
+            masks = torch.ones(b, 8, dtype=torch.long)
+            if not do_cfg:
+                return torch.zeros(b, 8, 8), masks, None, None
+            return torch.zeros(b, 8, 8), masks, ones, ones
+
+    kwargs = build_sana_prompt_embeds_native(
+        FakePipe(), ["a cat"], [""], [True], guidance_scale=0.0)
+
+    assert kwargs["negative_prompt_embeds"] is None
+    assert kwargs["negative_prompt_attention_mask"] is None
+
+
+def test_build_sana_prompt_embeds_native_warns_when_no_sidecar_attached(caplog):
+    class FakePipe:
+        _execution_device = "cpu"
+
+        def encode_prompt(self, prompt, do_cfg, **kwargs):
+            b = len(prompt)
+            return (torch.zeros(b, 8, 8), torch.ones(b, 8, dtype=torch.long),
+                    torch.ones(b, 8, 8), torch.ones(b, 8, dtype=torch.long))
+
+    with caplog.at_level("WARNING"):
+        build_sana_prompt_embeds_native(FakePipe(), ["a cat"], [""], [True],
+                                        guidance_scale=6.0)
+    assert "y_embedding" in caplog.text
+
+
+def test_build_sana_prompt_embeds_warns_when_no_sidecar_attached(monkeypatch, caplog):
+    """Requesting the trained null without a recovered y_embedding must be loud,
+    not a silent downgrade to the encoded empty string."""
+    fake = FakeConditioning(
+        embeds=torch.zeros(1, 4, 8),
+        negative_embeds=torch.ones(1, 4, 8),
+        attention_mask=torch.ones(1, 4, dtype=torch.long),
+        negative_attention_mask=torch.ones(1, 4, dtype=torch.long),
+    )
+    monkeypatch.setattr(compel, "CompelForSana", lambda pipe: lambda *a, **k: fake)
+
+    class FakePipe:  # no _sana_null_embed — sidecar missing for this model
+        pass
+
+    with caplog.at_level("WARNING"):
+        build_sana_prompt_embeds(FakePipe(), ["a cat"], [""], [True])
+    assert "y_embedding" in caplog.text
+
+    caplog.clear()
+    with caplog.at_level("WARNING"):
+        build_sana_prompt_embeds(FakePipe(), ["a cat"], [""], [False])
+    assert caplog.text == ""

@@ -134,6 +134,7 @@ class GalleryService:
             cfg=p.cfg,
             cfg_rescale_multiplier=p.cfg_rescale_multiplier,
             sampler=p.sampler,
+            null_conditioning=p.null_conditioning,
             model_key=p.model_key,
             model_name=model_name,
             request_serial_number=request_serial_number,

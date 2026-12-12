@@ -206,6 +206,7 @@ Return generation metadata for an image.
   "sampler": "dpmpp_2m",
   "scheduler": "dpmpp_2m",
   "prediction_type": "default",
+  "null_conditioning": "trained",
   "model_key": "model-key",
   "model_name": "Model Name",
   "starred": false,
@@ -348,6 +349,7 @@ Enqueue one or more generation jobs. Accepts both the native flat format and the
     "cfg_rescale_multiplier": 0.0,
     "sampler": "dpmpp_2m",
     "prediction_type": "default",
+    "null_conditioning": "trained",
     "model_key": "model-key",
     "board_id": "uuid",
     "count": 1,
@@ -366,6 +368,14 @@ Enqueue one or more generation jobs. Accepts both the native flat format and the
 
 When `count > 1` and `seed >= 0`, successive items auto-increment the seed.  
 When `seed == -1`, each item gets an independent random seed.
+
+`null_conditioning` picks what conditions the CFG (uncond) branch when
+`negative_prompt` is blank: `"trained"` uses the base's trained CFG null —
+SANA's transformer `y_embedding` buffer, recovered from a sidecar in
+`settings.sana_null_embeds_dir` (see `GET /api/v2/models/bases` →
+`capabilities.trainedNull`) — while `"empty"` uses the text encoder's embedding
+of `""`. A non-blank negative is always encoded as typed, so the field is inert
+then; bases without a trained null ignore it.
 
 `batch.priority` is an ordering rank: higher numbers render/process earlier
 (within equal rank, submission order is kept). Default `1`. There is no
@@ -392,6 +402,7 @@ max+1). The legacy graph format accepts `batch.priority` the same way.
       "cfg_rescale_multiplier": 0.0,
       "sampler": "dpmpp_2m",
       "prediction_type": "default",
+      "null_conditioning": "trained",
       "model_key": "model-key",
       "model_name": "Model Name",
       "board_id": "uuid",
@@ -611,16 +622,73 @@ one-entry Python change — no frontend or HTML edits.
       "default_cfg": 4.5,
       "variant_defaults": [{ "substring": "turbo", "steps": 8, "cfg": 0.0 }],
       "capabilities": {
-        "resolutionStep": 16, "preview": null, "schedulerSwap": false,
+        "resolutionStep": 16, "preview": "taew21", "schedulerSwap": false,
         "stepCallback": true, "compel": false, "cfgRescale": false,
-        "img2img": false, "loras": false, "merges": false, "quantization": true
+        "img2img": false, "loras": true, "merges": false, "quantization": true,
+        "trainedNull": false
       }
     }
   ]
 }
 ```
 Ordered newest / most-specific first. Loader internals (`loader_kind`,
-`dtype`, `custom_pipeline`, …) are deliberately not exposed.
+`dtype`, `custom_pipeline`, …) are deliberately not exposed. `trainedNull`
+(true only for `sana`) is what makes the Generate panel offer the per-generation
+`null_conditioning` switch.
+
+### `GET /sana-null-embed`
+
+Trained-CFG-null (`y_embedding`) provisioning state for every registered model
+whose base declares `capabilities.trainedNull` (SANA). **Never touches the
+network** — it reads the sidecar dir, the local pipeline dir and the HF cache.
+
+**Response**
+```json
+{
+  "items": [
+    {
+      "model_key": "uuid", "name": "SANA 1.5", "loaded": false,
+      "probe": {
+        "source": "Efficient-Large-Model/SANA1.5_1.6B_1024px_diffusers",
+        "stem": "SANA1.5_1.6B_1024px",
+        "path": "sana_null_embeds/SANA1.5_1.6B_1024px.safetensors",
+        "exists": false, "size_bytes": null, "provenance": null,
+        "caption_channels": null, "cached_pth": null,
+        "repos": ["Efficient-Large-Model/SANA1.5_1.6B_1024px_diffusers",
+                  "Efficient-Large-Model/SANA1.5_1.6B_1024px"]
+      },
+      "job": null
+    }
+  ],
+  "sidecars": [{ "stem": "SANA1.5_1.6B_1024px",
+                 "file": "SANA1.5_1.6B_1024px.safetensors",
+                 "size_bytes": 2765160, "provenance": { "method": "range" } }],
+  "dir": "sana_null_embeds"
+}
+```
+
+### `POST /sana-null-embed`
+
+Starts provisioning the sidecar; returns immediately. Poll
+`GET /sana-null-embed` for `job.state` (`running` → `done` | `error`, with
+`job.step` progress text).
+
+**Body** (all optional; `model_key` preferred, else `source`)
+```json
+{ "model_key": "uuid", "copy_from": null, "pth_path": null, "allow_download": false }
+```
+
+Tiers, cheapest first (diffusers-ui-0p6):
+1. `cache` — a raw `.pth` already on disk (local dir or HF cache): no network.
+2. `range` — HTTP **range reads** of just the target storage member of the remote
+   `.pth` (zip central directory + `data.pkl` + ~2.7 MB): ≈3 MB instead of ≈6.4 GB.
+3. `download` — only with `allow_download: true`: the whole `.pth`, deleted after.
+4. `copy` — `copy_from: "<sidecar stem>"` clones an existing sidecar (right for
+   merges / composed entries), rejected if `caption_channels` disagrees.
+
+Sidecars are written as `<source basename, _diffusers stripped>.safetensors`
+(key `y_embedding`, fp32, `[model_max_length, caption_channels]`) beside a
+`<same>.json` provenance record (repo, file, key, member, shape, dtype, sha256).
 
 ### `GET /get_by_attrs?name=...&type=...&base=...`
 
@@ -776,7 +844,12 @@ Scan a local directory for installable models (does not modify the registry).
 
 ### `WS /ws/preview`
 
-Live latent preview frames during generation.
+Live latent preview frames during generation. Frames are produced per
+`capabilities.preview` of the active base's row: `"sd1"`/`"sdxl"`/`"sana"`
+(TAESD), `"taef1"`/`"taef2"`/`"taew21"` (TAE-family tiny decoders for the
+flow-match spaces — zimage/openmoss/krea2, diffusers-ui-j2a; full-VAE
+fallback when the tiny decode is unavailable), `"vae"` (full VAE decode of
+the x̂₀ estimate), or `null` (no preview frames).
 
 The server pushes JSON messages:
 ```json

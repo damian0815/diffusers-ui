@@ -33,6 +33,8 @@ class PersistedQueueItem(Base):
     model_key = Column(String, nullable=False)
     board_id = Column(String, nullable=True)           # target gallery board
     prediction_type = Column(String, nullable=False, default="default")
+    # Per-generation CFG null ("trained" | "empty") — SANA only, diffusers-ui-gs7
+    null_conditioning = Column(String, nullable=False, default="trained")
 
     output_image_name = Column(String, nullable=True)
     error = Column(String, nullable=True)

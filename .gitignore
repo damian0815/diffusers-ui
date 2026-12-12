@@ -10,3 +10,6 @@ uv.lock
 *.gate.lock*
 *_PLAN.md
 node_modules
+sana_null_embeds/
+gallery.db gallery.db-shm gallery.db-wal
+*.egg-info

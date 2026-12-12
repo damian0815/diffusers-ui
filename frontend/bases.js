@@ -13,7 +13,7 @@
 const DEFAULT_SD_CAPS = {
   resolutionStep: 8, preview: 'sd1', schedulerSwap: true, stepCallback: true,
   compel: true, cfgRescale: true, img2img: true, loras: true, merges: false,
-  quantization: false,
+  quantization: false, trainedNull: false,
 };
 
 // Same shape as one spec_to_public_dict() row from /api/v2/models/bases,
@@ -22,7 +22,11 @@ const FALLBACK_BASE_SPECS = [
   { id: 'sana', label: 'SANA', badge_label: 'sana', name_patterns: ['sana'],
     capabilities: { resolutionStep: 32, preview: 'sana', schedulerSwap: true,
                     stepCallback: true, compel: true, cfgRescale: false,
-                    img2img: true, loras: true, merges: true, quantization: true } },
+                    img2img: true, loras: true, merges: true, quantization: true,
+                    // SANA's training CFG-drop used the transformer's y_embedding
+                    // buffer, so the Generate panel offers the null switch
+                    // (diffusers-ui-gs7).
+                    trainedNull: true } },
   { id: 'sdxl', label: 'SDXL', badge_label: 'sdxl', name_patterns: ['xl', 'sdxl'],
     capabilities: { ...DEFAULT_SD_CAPS, preview: 'sdxl' } },
   { id: 'sd-2', label: 'SD 2.x', badge_label: 'sd-2',

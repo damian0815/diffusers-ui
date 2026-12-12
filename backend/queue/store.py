@@ -47,6 +47,7 @@ class QueueStore:
                     model_key=item.params.model_key,
                     board_id=item.params.board_id,
                     prediction_type=item.params.prediction_type,
+                    null_conditioning=item.params.null_conditioning,
                     output_image_name=item.output_image_name,
                     error=item.error,
                     priority_value=item.priority_value,
@@ -112,6 +113,8 @@ def _row_to_domain(row: PersistedQueueItem) -> QueueItem:
         model_key=row.model_key,
         board_id=row.board_id,
         prediction_type=row.prediction_type if row.prediction_type else "default",
+        # Rows written before diffusers-ui-gs7 read back as the pre-switch choice.
+        null_conditioning=(row.null_conditioning or "trained"),
         lora_keys=json.loads(row.lora_keys) if row.lora_keys else [],
         lora_strengths=json.loads(row.lora_strengths) if row.lora_strengths else [],
     )

@@ -14,12 +14,14 @@ from backend.pipeline.capabilities import (
 )
 
 # (resolution_step, preview_variant, scheduler_swap, step_callback, compel,
-#  cfg_rescale, fp16_autocast, img2img, loras, merges, quantization)
+#  cfg_rescale, fp16_autocast, img2img, loras, merges, quantization, trained_null)
 EXPECTED_ROWS = {
     "sd-1": BaseCapabilities(8, "sd1", True, True, True, True, True, True, True, False, False),
     "sd-2": BaseCapabilities(8, "sd1", True, True, True, True, True, True, True, False, False),
     "sdxl": BaseCapabilities(8, "sdxl", True, True, True, True, True, True, True, False, False),
-    "sana": BaseCapabilities(32, "sana", True, True, True, False, False, True, True, True, True),
+    # trained_null=True is what makes the Generate panel offer the CFG-null switch
+    # for SANA only (diffusers-ui-gs7).
+    "sana": BaseCapabilities(32, "sana", True, True, True, False, False, True, True, True, True, True),
 }
 
 
@@ -34,6 +36,14 @@ def test_table_covers_every_domain_base():
     for base, spec in BASE_SPECS.items():
         assert spec.id == base
         assert CAPABILITIES[base] is spec.capabilities
+
+
+def test_trained_null_is_sana_only():
+    """The per-generation CFG-null switch (diffusers-ui-gs7) is offered only for
+    bases that actually have a trained null — SANA's y_embedding."""
+    assert capabilities_for("sana").trained_null is True
+    for base in ("sd-1", "sd-2", "sdxl", "krea2", "openmoss", "zimage"):
+        assert capabilities_for(base).trained_null is False, base
 
 
 def test_bogus_base_raises():

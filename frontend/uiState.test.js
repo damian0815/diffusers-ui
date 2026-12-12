@@ -25,7 +25,7 @@ const API_BASE_SPECS = [
     variant_defaults: [{ substring: 'turbo', steps: 8, cfg: 0.0 }],
     capabilities: { resolutionStep: 16, preview: null, schedulerSwap: false,
       stepCallback: true, compel: false, cfgRescale: false, img2img: false,
-      loras: false, merges: false, quantization: true },
+      loras: false, merges: false, quantization: true, trainedNull: false },
   },
   {
     id: 'openmoss', label: 'MOSS-Image (OpenMOSS)', badge_label: 'MOSS-Image',
@@ -34,7 +34,7 @@ const API_BASE_SPECS = [
     variant_defaults: [],
     capabilities: { resolutionStep: 16, preview: null, schedulerSwap: false,
       stepCallback: false, compel: false, cfgRescale: false, img2img: false,
-      loras: false, merges: false, quantization: true },
+      loras: false, merges: false, quantization: true, trainedNull: false },
   },
   {
     id: 'sana', label: 'SANA', badge_label: 'sana',
@@ -42,7 +42,7 @@ const API_BASE_SPECS = [
     default_steps: null, default_cfg: null, variant_defaults: [],
     capabilities: { resolutionStep: 32, preview: 'sana', schedulerSwap: true,
       stepCallback: true, compel: true, cfgRescale: false, img2img: true,
-      loras: true, merges: true, quantization: true },
+      loras: true, merges: true, quantization: true, trainedNull: true },
   },
   {
     id: 'sdxl', label: 'SDXL', badge_label: 'sdxl',
@@ -50,7 +50,7 @@ const API_BASE_SPECS = [
     default_steps: null, default_cfg: null, variant_defaults: [],
     capabilities: { resolutionStep: 8, preview: 'sdxl', schedulerSwap: true,
       stepCallback: true, compel: true, cfgRescale: true, img2img: true,
-      loras: true, merges: false, quantization: false },
+      loras: true, merges: false, quantization: false, trainedNull: false },
   },
   {
     id: 'sd-2', label: 'SD 2.x', badge_label: 'sd-2',
@@ -58,7 +58,7 @@ const API_BASE_SPECS = [
     default_steps: null, default_cfg: null, variant_defaults: [],
     capabilities: { resolutionStep: 8, preview: 'sd1', schedulerSwap: true,
       stepCallback: true, compel: true, cfgRescale: true, img2img: true,
-      loras: true, merges: false, quantization: false },
+      loras: true, merges: false, quantization: false, trainedNull: false },
   },
   {
     id: 'sd-1', label: 'SD 1.x', badge_label: 'sd-1',
@@ -66,7 +66,7 @@ const API_BASE_SPECS = [
     default_steps: null, default_cfg: null, variant_defaults: [],
     capabilities: { resolutionStep: 8, preview: 'sd1', schedulerSwap: true,
       stepCallback: true, compel: true, cfgRescale: true, img2img: true,
-      loras: true, merges: false, quantization: false },
+      loras: true, merges: false, quantization: false, trainedNull: false },
   },
 ];
 
@@ -304,7 +304,7 @@ describe('dynamic BaseSpec hydration (hrp.3)', () => {
       variant_defaults: [{ substring: 'turbo', steps: 6, cfg: 0.0 }],
       capabilities: { resolutionStep: 16, preview: null, schedulerSwap: false,
         stepCallback: true, compel: false, cfgRescale: false, img2img: false,
-        loras: false, merges: false, quantization: true },
+        loras: false, merges: false, quantization: true, trainedNull: false },
     },
     ...API_BASE_SPECS,
   ];
@@ -446,5 +446,153 @@ describe('gallery state', () => {
     g._moveTargetBoardId = 'b1';     // the board we're currently viewing
     g.openMoveModal();
     expect(g.moveModal.targetBoardId).toBeNull();
+  });
+});
+
+describe('per-generation CFG null switch (diffusers-ui-gs7)', () => {
+  beforeEach(() => window.setBaseSpecs(API_BASE_SPECS));
+
+  it('shows for sana only, driven by the capability row', () => {
+    const c = window.app();
+    c.models = [{ key: 's1', base: 'sana', name: 'SANA 1.5' }];
+    c.modelKey = 's1';
+    expect(c.genCaps().trainedNull).toBe(true);
+
+    for (const base of ['sd-1', 'sdxl', 'krea2', 'openmoss', 'zimage']) {
+      c.models = [{ key: 'x', base, name: 'M' }];
+      c.modelKey = 'x';
+      expect(c.genCaps().trainedNull).toBe(false);   // undefined ⇒ hidden
+    }
+  });
+
+  it('imageCaps gates the info-overlay row on the image\'s own model base', () => {
+    const c = window.app();
+    c.models = [{ key: 's1', base: 'sana', name: 'SANA 1.5' },
+                { key: 'x1', base: 'sdxl', name: 'SDXL' }];
+    c.modelKey = 'x1';                                   // SDXL selected now…
+    expect(c.genCaps().trainedNull).toBe(false);
+    expect(c.imageCaps({ model_key: 's1' }).trainedNull).toBe(true);  // …but a SANA image still shows the row
+    expect(c.imageCaps(null).trainedNull).toBe(false);   // no image → safe
+  });
+
+  it('defaults to the trained null and is sent with every enqueue', () => {
+    const c = window.app();
+    expect(c.nullConditioning).toBe('trained');
+    expect(c._buildEnqueueBody(false).batch.null_conditioning).toBe('trained');
+
+    c.nullConditioning = 'empty';
+    expect(c._buildEnqueueBody(false).batch.null_conditioning).toBe('empty');
+  });
+
+  it('persists and restores with the other control scalars', () => {
+    const c = window.app();
+    c.nullConditioning = 'empty';
+    c._persistUiState(true);
+    const raw = JSON.parse(localStorage.getItem(APP_STATE_KEY));
+    expect(raw.nullConditioning).toBe('empty');
+
+    const c2 = window.app();
+    c2._restoreUiState();
+    expect(c2.nullConditioning).toBe('empty');
+  });
+
+  it('adopting the negative prompt also adopts the recorded CFG-null choice', () => {
+    const c = window.app();
+    c.selectedImageMeta = { negative_prompt: 'blur', null_conditioning: 'empty' };
+    c.adoptSettings('negative');
+    expect(c.negativePrompt).toBe('blur');
+    expect(c.nullConditioning).toBe('empty');
+
+    // images recorded before the switch existed fall back to "trained"
+    c.selectedImageMeta = { negative_prompt: 'blur' };
+    c.nullConditioning = 'empty';
+    c.adoptSettings('negative');
+    expect(c.nullConditioning).toBe('trained');
+  });
+});
+
+describe('null-embed provisioning (diffusers-ui-0p6)', () => {
+  const item = (over = {}) => ({
+    model_key: 'm1', name: 'Sana',
+    probe: { source: 'Efficient-Large-Model/SANA1.5_1.6B_1024px_diffusers',
+             stem: 'SANA1.5_1.6B_1024px', exists: false, repos: ['a', 'b'],
+             cached_pth: null, ...(over.probe || {}) },
+    job: over.job || null,
+  });
+
+  it('looks up the row state by model key', () => {
+    const c = window.app();
+    c.nullEmbeds = { items: [item()], sidecars: [] };
+    expect(c.nullEmbedFor('m1')).not.toBeNull();
+    expect(c.nullEmbedFor('nope')).toBeNull();
+  });
+
+  it('the hint says what the fetch will cost', () => {
+    const c = window.app();
+    expect(c.nullEmbedHint(item())).toMatch(/range-reading/);
+    expect(c.nullEmbedHint(item({ probe: { cached_pth: '/cache/SANA.pth' } })))
+      .toMatch(/cached SANA\.pth — no download/);
+    expect(c.nullEmbedHint(item({ probe: { repos: [] } }))).toMatch(/local \.pth/);
+    expect(c.nullEmbedHint(null)).toBe('');
+  });
+
+  it('ready line summarises provenance for the settled state', () => {
+    const c = window.app();
+    expect(c.nullEmbedReadyLine(item({
+      probe: { exists: true, size_bytes: 2765160,
+               provenance: { method: 'range', shape: [300, 2304] } },
+    }))).toBe('range · 300×2304 · 2.6 MB');
+    expect(c.nullEmbedReadyLine(item({ probe: { provenance: null } }))).toBe('installed');
+  });
+
+  it('copy candidates exclude the model\'s own sidecar', () => {
+    const c = window.app();
+    c.nullEmbeds = { items: [item()],
+                     sidecars: [{ stem: 'SANA1.5_1.6B_1024px' }, { stem: 'Other' }] };
+    expect(c.nullEmbedCopies('m1').map(s => s.stem)).toEqual(['Other']);
+  });
+
+  it('fetch posts the model key and shows progress immediately', async () => {
+    const calls = [];
+    window.fetch = async (url, opts) => {
+      calls.push({ url, opts });
+      return { ok: true, status: 200, json: async () => ({ started: true, job: { state: 'running', step: 'extracting' } }) };
+    };
+    const c = window.app();
+    c.nullEmbeds = { items: [item()], sidecars: [] };
+    await c.fetchNullEmbed(c.nullEmbedFor('m1'), { copyFrom: 'Other' });
+
+    expect(calls[0].url).toBe('/api/v2/models/sana-null-embed');
+    expect(JSON.parse(calls[0].opts.body)).toEqual({ model_key: 'm1', copy_from: 'Other' });
+    expect(c.nullEmbedFor('m1').job.state).toBe('running');
+    expect(c.nullEmbedRunning()).toBe(true);
+    c._stopNullEmbedPolling();
+    expect(c._nullEmbedTimer).toBeNull();
+  });
+
+  it('a rejected fetch surfaces the server detail, not a stack', async () => {
+    window.fetch = async () => ({
+      ok: false, status: 409,
+      json: async () => ({ detail: 'A null-embed job for this model is already running' }),
+    });
+    const c = window.app();
+    c.nullEmbeds = { items: [item()], sidecars: [] };
+    await c.fetchNullEmbed(c.nullEmbedFor('m1'));
+    expect(c.errorMessage).toMatch('already running');
+  });
+});
+
+describe('null-embed reload hint (diffusers-ui-0p6)', () => {
+  it('tells the user a loaded model keeps its old null until reload', () => {
+    const c = window.app();
+    const mk = (over = {}) => ({ model_key: 'm1', loaded: false, probe: { exists: true },
+                                 job: null, ...over });
+    expect(c.nullEmbedNeedsReload(mk({ loaded: true,
+      job: { state: 'done', result: { method: 'range' } } }))).toBe(true);
+    expect(c.nullEmbedNeedsReload(mk({ loaded: true,
+      job: { state: 'done', result: { method: 'already-present' } } }))).toBe(false);
+    expect(c.nullEmbedNeedsReload(mk({ loaded: false,
+      job: { state: 'done', result: { method: 'cache' } } }))).toBe(false);
+    expect(c.nullEmbedNeedsReload(null)).toBe(false);
   });
 });

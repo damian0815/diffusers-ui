@@ -79,6 +79,9 @@ def _apply_inline_migrations(conn) -> None:
         # Explicit bookmark flag (independent of starred)
         if "bookmarked" not in existing:
             conn.execute(text("ALTER TABLE images ADD COLUMN bookmarked BOOLEAN DEFAULT 0"))
+        # Per-generation CFG null choice (SANA trained y_embedding vs "")
+        if "null_conditioning" not in existing:
+            conn.execute(text("ALTER TABLE images ADD COLUMN null_conditioning VARCHAR DEFAULT 'trained'"))
     if "galleries" in tables:
         existing = _column_names(conn, "galleries")
         # Implicit "last viewed" bookmark pointer per board
@@ -97,6 +100,9 @@ def _apply_inline_migrations(conn) -> None:
             conn.execute(text("ALTER TABLE queue_items ADD COLUMN priority BOOLEAN NOT NULL DEFAULT 0"))
         if "priority_value" not in existing:
             conn.execute(text("ALTER TABLE queue_items ADD COLUMN priority_value INTEGER NOT NULL DEFAULT 1"))
+        # Per-generation CFG null choice (diffusers-ui-gs7)
+        if "null_conditioning" not in existing:
+            conn.execute(text("ALTER TABLE queue_items ADD COLUMN null_conditioning VARCHAR NOT NULL DEFAULT 'trained'"))
 
 
 async def init_db() -> None:

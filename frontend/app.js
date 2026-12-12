@@ -4,7 +4,7 @@ const UI_STATE_KEY = 'diffusers-ui:app-state';
 const UI_STATE_SCALARS = [
   'prompt', 'negativePrompt', 'seed', 'width', 'height', 'steps', 'cfg',
   'cfgRescale', 'sampler', 'predictionType', 'batchCount', 'prependPriority',
-  'autoSelectLatest',
+  'nullConditioning', 'autoSelectLatest',
   'showPreview', 'showInfoOverlay', 'lockAspectRatio', 'selectedAspectRatio',
   'sourceStrength', 'activeTab', 'localScanPath', 'modelKey', 'targetBoardId',
 ];
@@ -38,6 +38,10 @@ function app() {
     predictionType: 'default',
     modelKey: '',
     batchCount: 1,
+    // SANA CFG-null choice (diffusers-ui-gs7): 'trained' = the model's
+    // y_embedding null, 'empty' = the encoded "". Sent with every enqueue; only
+    // bases whose capability row says trainedNull use it.
+    nullConditioning: 'trained',
     prependPriority: 2,         // rank sent by the ⏫ prepend button (min 2; higher = earlier)
     targetBoardId: null,
     _galleries: [],
@@ -45,6 +49,11 @@ function app() {
     // ---- UI state ----
     activeTab: 'generate',
     models: [],
+    // GET /api/v2/models/sana-null-embed snapshot (Models tab, diffusers-ui-0p6):
+    // {items: [{model_key, name, loaded, probe, job}], sidecars: [...], dir}.
+    nullEmbeds: { items: [], sidecars: [], dir: '' },
+    nullEmbedCopyFrom: {},    // model key → sidecar stem chosen in the row
+    _nullEmbedTimer: null,
     // BaseSpec rows hydrated from GET /api/v2/models/bases (bases.js).
     availableBases: getBaseSpecs(),
     selectedImageName: null,
@@ -373,7 +382,7 @@ function app() {
         width: this.width, height: this.height, steps: this.steps, cfg: this.cfg,
         cfgRescale: this.cfgRescale, sampler: this.sampler,
         predictionType: this.predictionType, batchCount: this.batchCount,
-        prependPriority: this.prependPriority,
+        prependPriority: this.prependPriority, nullConditioning: this.nullConditioning,
         autoSelectLatest: this.autoSelectLatest, showPreview: this.showPreview,
         showInfoOverlay: this.showInfoOverlay, lockAspectRatio: this.lockAspectRatio,
         selectedAspectRatio: this.selectedAspectRatio, sourceStrength: this.sourceStrength,
@@ -586,6 +595,7 @@ function app() {
         cfg_rescale_multiplier: this.cfgRescale,
         sampler: this.sampler,
         prediction_type: this.predictionType,
+        null_conditioning: this.nullConditioning,
         model_key: this.modelKey,
         board_id: this.targetBoardId || this._currentBoardId,
         count: this.batchCount,
@@ -1032,7 +1042,11 @@ function app() {
       const meta = this.selectedImageMeta;
       if (!meta) return;
       if (what === 'all' || what === 'positive')  { this.prompt = meta.prompt || ''; }
-      if (what === 'all' || what === 'negative')  { this.negativePrompt = meta.negative_prompt || ''; }
+      // The CFG-null choice is part of the negative condition, so it rides with it.
+      if (what === 'all' || what === 'negative')  {
+        this.negativePrompt = meta.negative_prompt || '';
+        this.nullConditioning = meta.null_conditioning || 'trained';
+      }
       if (what === 'all' || what === 'prompt')    { this.prompt = meta.prompt || ''; this.negativePrompt = meta.negative_prompt || ''; }
       if (what === 'all' || what === 'loras')     {
         const keys = meta.lora_keys || [];
@@ -1565,7 +1579,103 @@ function app() {
         const data = await resp.json();
         this.models = data.models || [];
         if (this.models.length > 0 && !this.modelKey) this.modelKey = this.models[0].key;
+        // Advisory panel state for the Models tab; never blocks the list.
+        this.loadNullEmbeds();
       } catch (e) {}
+    },
+
+    // ----------------------------------------------------------------
+    // SANA trained CFG null (y_embedding) provisioning — diffusers-ui-0p6
+    // ----------------------------------------------------------------
+
+    async loadNullEmbeds() {
+      try {
+        const resp = await fetch('/api/v2/models/sana-null-embed');
+        if (!resp.ok) return;
+        this.nullEmbeds = await resp.json();
+      } catch (e) {
+        /* status only — a failure just hides the panel */
+      }
+    },
+
+    nullEmbedFor(modelKey) {
+      return (this.nullEmbeds.items || []).find(i => i.model_key === modelKey) || null;
+    },
+
+    nullEmbedRunning() {
+      return (this.nullEmbeds.items || []).some(i => i.job?.state === 'running');
+    },
+
+    // What clicking Fetch will cost, from the probe the server already ran.
+    nullEmbedHint(item) {
+      if (!item) return '';
+      if (item.job?.state === 'error') return '';
+      if (item.probe?.cached_pth) {
+        const name = item.probe.cached_pth.split('/').pop();
+        return `from the cached ${name} — no download`;
+      }
+      if ((item.probe?.repos || []).length) return 'by range-reading the raw .pth (~3 MB)';
+      return 'from a local .pth or an existing sidecar';
+    },
+
+    nullEmbedReadyLine(item) {
+      const p = item?.probe?.provenance || {};
+      const size = item?.probe?.size_bytes
+        ? ` · ${(item.probe.size_bytes / 1048576).toFixed(1)} MB` : '';
+      const shape = p.shape ? ` · ${p.shape.join('×')}` : '';
+      return `${p.method || 'installed'}${shape}${size}`;
+    },
+
+    // The sidecar is attached at load time, so a model already in VRAM keeps the
+    // empty-string null until the next generation reloads it.
+    nullEmbedNeedsReload(item) {
+      return !!(item?.loaded && item.job?.state === 'done'
+                && item.job?.result?.method && item.job.result.method !== 'already-present');
+    },
+
+    // Sidecars that can be cloned for this model (merges / composed entries),
+    // excluding its own name.
+    nullEmbedCopies(modelKey) {
+      const own = this.nullEmbedFor(modelKey)?.probe?.stem;
+      return (this.nullEmbeds.sidecars || []).filter(s => s.stem !== own);
+    },
+
+    async fetchNullEmbed(item, { copyFrom = '', allowDownload = false } = {}) {
+      if (!item) return;
+      try {
+        const resp = await fetch('/api/v2/models/sana-null-embed', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            model_key: item.model_key,
+            ...(copyFrom ? { copy_from: copyFrom } : {}),
+            ...(allowDownload ? { allow_download: true } : {}),
+          }),
+        });
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok) {
+          const detail = data?.detail;
+          throw new Error(typeof detail === 'string' ? detail
+                          : (detail?.message || `HTTP ${resp.status}`));
+        }
+        item.job = data.job;          // optimistic: the row shows progress now
+        this._startNullEmbedPolling();
+      } catch (e) {
+        this._setError(`Could not fetch the CFG null: ${e.message}`);
+      }
+    },
+
+    _startNullEmbedPolling() {
+      if (this._nullEmbedTimer) return;
+      this._nullEmbedTimer = setInterval(async () => {
+        await this.loadNullEmbeds();
+        if (!this.nullEmbedRunning()) this._stopNullEmbedPolling();
+      }, 1500);
+    },
+
+    _stopNullEmbedPolling() {
+      clearInterval(this._nullEmbedTimer);
+      this._nullEmbedTimer = null;
     },
 
     async scanHfCache() {
@@ -1932,6 +2042,7 @@ function app() {
         case 'cfgRescale':    this.cfgRescale = meta.cfg_rescale_multiplier; break;
         case 'sampler':       this.sampler = meta.sampler; break;
         case 'predictionType': this.predictionType = meta.prediction_type || 'default'; break;
+        case 'nullConditioning': this.nullConditioning = meta.null_conditioning || 'trained'; break;
       }
     },
 
@@ -1993,6 +2104,13 @@ function app() {
     // Drives Generate-panel and Models-page control visibility per selected base.
     genCaps() {
       const m = this.models.find(mm => mm.key === this.modelKey);
+      return baseCapabilities(m?.base);
+    },
+
+    // Same, for the base of an *image's* model — the info overlay describes the
+    // image, not the current selection, so capability-gated rows use this.
+    imageCaps(imageMeta) {
+      const m = this.models.find(mm => mm.key === imageMeta?.model_key);
       return baseCapabilities(m?.base);
     },
 

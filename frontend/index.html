@@ -212,6 +212,17 @@
           <div class="field-group" x-show="cfg !== 0">
             <label class="field-label">Negative Prompt</label>
             <textarea x-model="negativePrompt" rows="2" placeholder="What to avoid…"></textarea>
+            <!-- Bases with a trained CFG null (SANA) can pick the uncond source per
+                 generation — capability-driven, see bases.js / BASE_SPECS. -->
+            <div class="field-group" x-show="genCaps().trainedNull">
+              <label class="field-label">CFG Null</label>
+              <select x-model="nullConditioning"
+                      title="What conditions the uncond branch when the negative prompt is blank">
+                <option value="trained">Trained null (y_embedding)</option>
+                <option value="empty">Empty string ("")</option>
+              </select>
+              <p class="field-hint">Used only when the negative is blank — a typed negative is always encoded as written.</p>
+            </div>
           </div>
 
           <div class="field-group">
@@ -542,6 +553,13 @@
             <div class="info-field">
               <span class="info-label">Prediction Type</span>
               <span class="info-value" x-text="selectedImageMeta?.prediction_type || 'default'"></span>
+            </div>
+          </div>
+          <div class="info-row" x-show="imageCaps(selectedImageMeta).trainedNull">
+            <button class="info-adopt-btn" @click="adoptField('nullConditioning')" title="Use CFG null choice">↩</button>
+            <div class="info-field">
+              <span class="info-label">CFG Null</span>
+              <span class="info-value" x-text="selectedImageMeta?.null_conditioning === 'empty' ? 'empty string' : 'trained (y_embedding)'"></span>
             </div>
           </div>
           <div class="info-row" x-show="selectedImageMeta?.lora_keys?.length">
@@ -1488,6 +1506,12 @@
               <span x-text="hfInstall.pending ? '· · ·' : '+ Add model'"></span>
             </button>
           </div>
+          <!-- SANA installs get a null-embed offer on their card below. -->
+          <p class="hint" style="margin:4px 0 0; text-align:left"
+             x-show="baseCapabilities(hfInstall.base).trainedNull">
+            After adding, the model card offers to fetch the trained CFG null
+            (y_embedding) — extracted by range-read, ~3 MB, not the whole checkpoint.
+          </p>
         </div>
 
         <!-- ── Discover bar ── -->
@@ -1626,6 +1650,65 @@
                 <span>Compel</span>
               </label>
               <span class="spinner" x-show="useCompelPendingKey === m.key" aria-label="Saving"></span>
+            </div>
+
+            <!-- Trained CFG null (y_embedding). Offered for bases whose capability
+                 row declares trainedNull (SANA) — diffusers-ui-0p6. -->
+            <div class="model-row-null" x-show="baseCapabilities(m.base).trainedNull && nullEmbedFor(m.key)">
+              <div class="null-line null-ok" x-show="nullEmbedFor(m.key)?.probe?.exists">
+                <span class="null-mark">✓</span>
+                <span>Trained CFG null</span>
+                <span class="null-meta" x-text="nullEmbedReadyLine(nullEmbedFor(m.key))"></span>
+                <span class="null-meta" x-show="nullEmbedNeedsReload(nullEmbedFor(m.key))"
+                      title="The buffer is attached when the pipeline loads — this model is already in memory">
+                  (applies on the next load)
+                </span>
+              </div>
+
+              <template x-if="!nullEmbedFor(m.key)?.probe?.exists">
+                <div class="null-body">
+                  <div class="null-line null-missing">
+                    <span class="null-mark">⚠</span>
+                    <span>No trained CFG null</span>
+                    <span class="null-meta">“trained” falls back to the empty string</span>
+                  </div>
+
+                  <div class="null-line" x-show="nullEmbedFor(m.key)?.job?.state === 'running'">
+                    <span class="spinner" aria-label="Working"></span>
+                    <span class="null-meta" x-text="`${nullEmbedFor(m.key)?.job?.step || 'working'}… (${nullEmbedFor(m.key)?.job?.elapsed_s || 0}s)`"></span>
+                  </div>
+
+                  <template x-if="nullEmbedFor(m.key)?.job?.state !== 'running'">
+                    <div class="null-actions">
+                      <button class="btn-secondary sm"
+                              @click="fetchNullEmbed(nullEmbedFor(m.key), { copyFrom: nullEmbedCopyFrom[m.key] || '' })"
+                              :title="`Get the y_embedding buffer ${nullEmbedHint(nullEmbedFor(m.key))}`">
+                        Fetch y_embedding
+                      </button>
+                      <select class="quant-select null-copy-select"
+                              x-show="nullEmbedCopies(m.key).length > 0"
+                              :value="nullEmbedCopyFrom[m.key] || ''"
+                              @change="nullEmbedCopyFrom[m.key] = $event.target.value"
+                              title="Clone an existing sidecar instead — correct for merges and composed models of that base">
+                        <option value="">extract from checkpoint</option>
+                        <template x-for="s in nullEmbedCopies(m.key)" :key="s.stem">
+                          <option :value="s.stem" x-text="`copy ${s.stem}`"></option>
+                        </template>
+                      </select>
+                    </div>
+                  </template>
+
+                  <div class="null-error" x-show="nullEmbedFor(m.key)?.job?.state === 'error'">
+                    <span x-text="nullEmbedFor(m.key)?.job?.error"></span>
+                    <button class="btn-secondary sm"
+                            x-show="!nullEmbedFor(m.key)?.probe?.cached_pth"
+                            @click="fetchNullEmbed(nullEmbedFor(m.key), { allowDownload: true })"
+                            title="Fetch the whole raw .pth (multi-GB), extract the buffer, then delete it">
+                      Full download
+                    </button>
+                  </div>
+                </div>
+              </template>
             </div>
           </div>
         </template>

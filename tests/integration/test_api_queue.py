@@ -424,3 +424,57 @@ async def test_img2img_crop_backward_compat(client):
     assert len(data["item_ids"]) == 1
     assert data["items"][0]["crop_width"] == 0.0
 
+
+# ---------------------------------------------------------------------------
+# Per-generation CFG null (SANA trained y_embedding vs "") — diffusers-ui-gs7
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_enqueue_defaults_to_trained_null(client):
+    """Absent field → "trained", i.e. exactly the pre-switch behaviour."""
+    data = await enqueue_one(client, batch=dict(
+        prompt="null default", model_key="test_model", board_id="test_board",
+    ))
+    assert data["items"][0]["null_conditioning"] == "trained"
+
+
+@pytest.mark.asyncio
+async def test_enqueue_empty_string_null_round_trips(client):
+    """The choice is echoed on enqueue and survives a queue re-read."""
+    data = await enqueue_one(client, batch=dict(
+        prompt="null empty", negative_prompt="", model_key="test_model",
+        board_id="test_board", null_conditioning="empty",
+    ))
+    assert data["items"][0]["null_conditioning"] == "empty"
+
+    listed = (await client.get("/api/v1/queue/default/")).json()["items"]
+    item = next(i for i in listed if i["item_id"] == data["item_ids"][0])
+    assert item["null_conditioning"] == "empty"
+
+
+@pytest.mark.asyncio
+async def test_enqueue_rejects_unknown_null_conditioning(client):
+    resp = await client.post(
+        "/api/v1/queue/default/enqueue_batch",
+        json=make_enqueue_body(batch=dict(
+            prompt="bogus", model_key="test_model", board_id="test_board",
+            null_conditioning="gibberish",
+        )),
+    )
+    assert resp.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_resubmit_keeps_null_conditioning(client):
+    data = await enqueue_one(client, batch=dict(
+        prompt="resubmit null", model_key="test_model", board_id="test_board",
+        null_conditioning="empty",
+    ))
+    resp = await client.post(
+        f"/api/v1/queue/default/i/{data['item_ids'][0]}/resubmit")
+    assert resp.status_code == 200
+    new_id = resp.json()["item_id"]
+    listed = (await client.get("/api/v1/queue/default/")).json()["items"]
+    item = next(i for i in listed if i["item_id"] == new_id)
+    assert item["null_conditioning"] == "empty"
+

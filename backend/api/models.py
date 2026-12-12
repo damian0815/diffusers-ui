@@ -5,6 +5,7 @@ from pydantic import BaseModel
 import asyncio
 
 from backend.domain import ModelEntry
+from backend.model_registry import null_embed
 from backend.model_registry.bases import all_base_specs, spec_to_public_dict
 from backend.model_registry.registry import (
     ModelNotFoundError,
@@ -62,6 +63,92 @@ async def list_bases():
     in Python requires zero HTML/JS edits).
     """
     return {"bases": [spec_to_public_dict(s) for s in all_base_specs()]}
+
+
+class NullEmbedBody(BaseModel):
+    """Request to provision a SANA trained-CFG-null sidecar (diffusers-ui-0p6).
+
+    ``model_key`` is preferred (it carries the source + HF token); ``source`` is
+    the fallback for unregistered repos. ``copy_from`` clones an existing sidecar
+    (merges / composed models); ``pth_path`` points at a local raw checkpoint.
+    """
+    model_key: str | None = None
+    source: str | None = None
+    pth_path: str | None = None
+    copy_from: str | None = None
+    allow_download: bool = False
+
+
+def _trained_null_entries(registry) -> list[ModelEntry]:
+    """Registered models whose base declares ``trained_null`` (the ONE table).
+
+    Capability-driven, so provisioning a new base that has a trained null needs
+    no change here.
+    """
+    from backend.model_registry.bases import BASE_SPECS
+    out = []
+    for entry in registry.all():
+        spec = BASE_SPECS.get(entry.base)
+        if spec is not None and spec.capabilities.trained_null and entry.kind != "lora":
+            out.append(entry)
+    return out
+
+
+@router.get("/sana-null-embed")
+async def sana_null_embed_status(request: Request):
+    """Trained-CFG-null situation for every SANA-base model, plus the sidecar dir.
+
+    Probe-only: never touches the network (a cached checkpoint or an existing
+    sidecar is all it looks at), so the Models page can call it on every load.
+    """
+    registry = request.app.state.registry
+    items = []
+    for entry in _trained_null_entries(registry):
+        probed = await asyncio.to_thread(null_embed.probe, entry.source)
+        job = null_embed.jobs.get(entry.source)
+        items.append({
+            "model_key": entry.key,
+            "name": entry.name,
+            "loaded": request.app.state.loader.loaded_key == entry.key,
+            "probe": probed.to_dict(),
+            "job": job.snapshot() if job else None,
+        })
+    sidecars = await asyncio.to_thread(null_embed.list_sidecars)
+    return {"items": items, "sidecars": sidecars,
+            "dir": str(null_embed.sidecar_root())}
+
+
+@router.post("/sana-null-embed")
+async def sana_null_embed_install(body: NullEmbedBody, request: Request):
+    """Start provisioning a sidecar; returns immediately with the job snapshot.
+
+    The Models page polls GET /sana-null-embed for progress. Extraction prefers a
+    checkpoint already on disk, then HTTP range reads (~3 MB), and only fetches
+    the multi-GB ``.pth`` when ``allow_download`` is set.
+    """
+    registry = request.app.state.registry
+    entry = None
+    if body.model_key:
+        entry = registry.get(body.model_key)
+        if entry is None:
+            raise HTTPException(status_code=404,
+                                detail=f"Model not found: {body.model_key!r}")
+    source = entry.source if entry else (body.source or "")
+    if not source:
+        raise HTTPException(status_code=400,
+                            detail="Provide model_key or source to provision a null embed")
+    try:
+        job = null_embed.jobs.start(
+            source,
+            pth_path=body.pth_path,
+            copy_from=body.copy_from,
+            allow_download=body.allow_download,
+            token=(entry.hf_api_key if entry else None),
+        )
+    except null_embed.JobBusy as exc:
+        raise HTTPException(status_code=409,
+                            detail=f"A null-embed job for this model is already running: {exc}")
+    return {"started": True, "job": job.snapshot()}
 
 
 @router.get("/get_by_attrs")

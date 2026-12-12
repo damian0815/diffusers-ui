@@ -55,6 +55,8 @@ class ImageRecord(Base):
     cfg_rescale_multiplier = Column(Float, default=0.0)
     sampler = Column(String, default="")
     prediction_type = Column(String, default="default")
+    # Per-generation CFG null ("trained" | "empty") — SANA only, diffusers-ui-gs7
+    null_conditioning = Column(String, default="trained")
     model_key = Column(String, default="")
     model_name = Column(String, default="")
 
