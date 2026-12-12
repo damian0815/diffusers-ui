@@ -97,7 +97,8 @@ class VariantDefault:
 # `v_prediction`" — i.e. minutes into a run, after the VRAM was spent.
 # ---------------------------------------------------------------------------
 EPSILON_SAMPLERS: tuple[str, ...] = (
-    "dpmpp", "dpmpp_sde", "dpmpp_sde_k", "dpmpp_2m", "dpmpp_2m_sde",
+    # index 0 is the default for every SD-family base (see ``samplers_for_base``)
+    "dpmpp_2m", "dpmpp", "dpmpp_sde", "dpmpp_sde_k", "dpmpp_2m_sde",
     "dpmpp_2m_sde_k", "dpmpp_3m", "euler", "euler_a", "ddim", "lms", "kdpm_2_a",
 )
 FLOW_MATCH_SAMPLERS: tuple[str, ...] = (
@@ -371,8 +372,8 @@ def sampler_conflict_error(base: str, sampler: str) -> str | None:
         )
     return (
         f"Sampler {sampler!r} cannot run base {base!r}: a {family}-prediction "
-        f"base needs {' or '.join(allowed)} (default "
-        f"{default_sampler_for_base(base)!r})."
+        f"base only runs {', '.join(allowed)}. Omit 'sampler' to get the "
+        f"default ({default_sampler_for_base(base)!r})."
     )
 
 

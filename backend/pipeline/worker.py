@@ -607,19 +607,28 @@ class PipelineWorker:
             await self._fail_batch(batch, error_msg)
             return False
 
-        # Capability gate: consult the per-base table BEFORE loading/inference and
-        # fail the batch with a clear message when the request uses a feature the
-        # base does not support (img2img on the flow-match bases; LoRAs only on
-        # bases whose row sets loras=False — all modern bases accept them now).
+        # Pre-flight gate: consult the per-base table BEFORE loading (loading is
+        # the expensive step) and fail the batch with a clear message when the
+        # request asks for something the base cannot do — img2img on the
+        # flow-match bases, LoRAs on bases whose row sets loras=False (none
+        # today), or a sampler from the wrong prediction family.
         caps = capabilities_for(entry.base)
         params = batch[0].params
-        unsupported_error = None
+        preflight_error = None
         if params.init_image and not caps.img2img:
-            unsupported_error = unsupported_feature_error(entry.base, "img2img")
+            preflight_error = unsupported_feature_error(entry.base, "img2img")
         elif params.lora_keys and not caps.loras:
-            unsupported_error = unsupported_feature_error(entry.base, "LoRAs")
-        if unsupported_error is not None:
-            await self._fail_batch(batch, unsupported_error)
+            preflight_error = unsupported_feature_error(entry.base, "LoRAs")
+        elif caps.scheduler_swap:
+            # A flow-prediction base given an epsilon sampler (SANA + the queue's
+            # historical euler_a — diffusers-ui-43e) builds a scheduler that only
+            # fails inside step(), minutes into the run; the reverse silently
+            # generates noise. enqueue_batch rejects the same pair up front, so
+            # this guard covers restored and resubmitted items. Swap-less bases
+            # keep their serialized scheduler and ignore the sampler entirely.
+            preflight_error = sampler_conflict_error(entry.base, params.sampler)
+        if preflight_error is not None:
+            await self._fail_batch(batch, preflight_error)
             return False
 
         try:
@@ -635,16 +644,8 @@ class PipelineWorker:
         preview_variant = caps.preview_variant
 
         if caps.scheduler_swap:
-            # The swap is decided by the base's sampler family (bases.py):
-            # handing a flow-prediction base an epsilon sampler builds a
-            # scheduler that only fails inside step(), minutes into the run,
-            # and vice versa silently generates noise. Fail the batch here
-            # instead. enqueue_batch rejects the same pair up front — this
-            # guard covers items restored from the DB and resubmits.
-            conflict = sampler_conflict_error(entry.base, params.sampler)
-            if conflict is not None:
-                await self._fail_batch(batch, conflict)
-                return False
+            # The family guard already ran in the pre-flight gate above; a raise
+            # here means the serialized config could not build this scheduler.
             try:
                 await asyncio.to_thread(
                     self._apply_scheduler,
@@ -1129,35 +1130,45 @@ class PipelineWorker:
         _ = await self._run_batch(first_half)
 
     def _apply_scheduler(self, pipeline, sampler: str, prediction_type: str = 'default') -> None:
-        """Swap the pipeline scheduler in-place based on the sampler name."""
+        """Swap the pipeline scheduler in-place based on the sampler name.
+
+        Raises on any failure. Swallowing it would leave the pipeline holding a
+        scheduler that disagrees with what the model predicts, and the real
+        cause would only surface much later inside ``scheduler.step()`` — or not
+        at all, as a silently wrong parameterisation. Callers report it as a
+        failed batch before a single denoising step runs.
+        """
         scheduler_class_name_and_kwargs = SAMPLER_MAP.get(sampler)
         if scheduler_class_name_and_kwargs is None:
             raise ValueError(f"Unknown sampler '{sampler}'")
+        config = dict(pipeline.scheduler.config)
+        scheduler_class_name, scheduler_kwargs = scheduler_class_name_and_kwargs
+        is_flow_match = scheduler_class_name == "SDPipelineInferenceFlowMatchEulerDiscreteScheduler"
+        if is_flow_match:
+            scheduler_cls = SDPipelineInferenceFlowMatchEulerDiscreteScheduler
+        else:
+            scheduler_cls = getattr(diffusers, scheduler_class_name, None)
+            if scheduler_cls is None:
+                raise ValueError(f"No scheduler in diffusers for class name '{scheduler_class_name}'")
+        if sampler in KARRAS_SAMPLERS:
+            config["use_karras_sigmas"] = True
+        # Apply prediction_type override when requested (skip for flow-match schedulers
+        # which use their own step logic and don't accept this parameter).
+        if prediction_type and prediction_type != 'default' and not is_flow_match:
+            config["prediction_type"] = prediction_type
+        config.update(**scheduler_kwargs)
         try:
-            config = dict(pipeline.scheduler.config)
-            scheduler_class_name, scheduler_kwargs = scheduler_class_name_and_kwargs
-            if scheduler_class_name == "SDPipelineInferenceFlowMatchEulerDiscreteScheduler":
-                scheduler_cls = SDPipelineInferenceFlowMatchEulerDiscreteScheduler
-            else:
-                scheduler_cls = getattr(diffusers, scheduler_class_name, None)
-                if scheduler_cls is None:
-                    raise ValueError(f"No scheduler in diffusers for class name '{scheduler_class_name}'")
-            use_karras = sampler in KARRAS_SAMPLERS
-            if use_karras:
-                config["use_karras_sigmas"] = True
-            # Apply prediction_type override when requested (skip for flow-match schedulers
-            # which use their own step logic and don't accept this parameter).
-            if (
-                prediction_type
-                and prediction_type != 'default'
-                and scheduler_class_name != "SDPipelineInferenceFlowMatchEulerDiscreteScheduler"
-            ):
-                config["prediction_type"] = prediction_type
-            config.update(**scheduler_kwargs)
             pipeline.scheduler = scheduler_cls.from_config(config, **scheduler_kwargs)
-            print("scheduler prediction type:", getattr(pipeline.scheduler.config, "prediction_type", None))
-        except Exception as e:
-            logger.warning(f"Could not swap scheduler for sampler {sampler}: {repr(e)}")
+        except Exception as exc:
+            raise ValueError(
+                f"Could not build scheduler {scheduler_class_name} for sampler "
+                f"'{sampler}': {exc}"
+            ) from exc
+        logger.debug(
+            "scheduler swap %s → %s (prediction_type=%r)", sampler,
+            scheduler_class_name,
+            getattr(pipeline.scheduler.config, "prediction_type", None),
+        )
 
     async def _record_in_gallery(
         self, item: QueueItem, image_name: str, model_name: str

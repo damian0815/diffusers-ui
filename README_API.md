@@ -366,6 +366,37 @@ Enqueue one or more generation jobs. Accepts both the native flat format and the
 }
 ```
 
+**`batch` fields**
+
+| Field | Type | Default | Notes |
+|-------|------|---------|-------|
+| `prompt` | str | — | **required**. InvokeAI-style `{a\|b\|c}` groups are expanded client-side only |
+| `model_key` | str | — | **required** — key of a registered model |
+| `board_id` | str | `null` | target gallery UUID. Omitted/`null` → the worker records the image into its **default board** (the "Default" gallery) |
+| `sampler` | str | `null` | one of `SAMPLER_MAP`'s names. Omitted → the model base's default, i.e. `allowed_samplers[0]` from [`GET /bases`](#get-bases) (`euler_flowmatch_dynshift` for SANA and the flow-match bases, `dpmpp_2m` for SD 1.x/2.x/SDXL) |
+| `prediction_type` | str | `"default"` | `default` = do not override the scheduler's own |
+| `negative_prompt` | str | `""` | |
+| `seed` | int | `-1` | `-1` = independent random seed per item |
+| `width` / `height` | int | `512` | snapped to the base's `resolutionStep` |
+| `steps` / `cfg` | int / float | `20` / `7.5` | |
+| `cfg_rescale_multiplier` | float | `0.0` | ignored on bases whose capability row says `cfgRescale: false` |
+| `null_conditioning` | str | `"trained"` | see below |
+| `count` | int | `1` | number of items to create |
+| `init_image`, `strength`, `source_width`, `source_height`, `crop_*` | | | img2img; rejected up front on bases with `img2img: false` |
+| `lora_keys`, `lora_strengths` | list | `[]` | parallel lists |
+| `priority` | int | `1` | ordering rank, see below |
+
+**Sampler policy.** A base denoises in one parameterisation only, and the
+worker replaces its scheduler for the SD-family bases and SANA
+(`schedulerSwap: true`): a sampler from the wrong family builds a scheduler that
+fails much later, inside the first denoising step (`prediction_type given as
+flow_prediction must be one of \`epsilon\`, or \`v_prediction\``). Such pairs are
+therefore refused at submission with **422** and a message naming the samplers
+the base does run. Bases that keep their serialized scheduler
+(`schedulerSwap: false` — `krea2`, `openmoss`, `zimage`) ignore the field
+entirely, so any name is accepted there. The worker repeats the same check before
+loading, which covers items restored from the database and resubmissions.
+
 When `count > 1` and `seed >= 0`, successive items auto-increment the seed.  
 When `seed == -1`, each item gets an independent random seed.
 
@@ -621,6 +652,7 @@ one-entry Python change — no frontend or HTML edits.
       "default_steps": 28,
       "default_cfg": 4.5,
       "variant_defaults": [{ "substring": "turbo", "steps": 8, "cfg": 0.0 }],
+      "allowed_samplers": ["euler_flowmatch_dynshift", "euler_flowmatch_shift1", "euler_flowmatch_shift8"],
       "capabilities": {
         "resolutionStep": 16, "preview": "taew21", "schedulerSwap": false,
         "stepCallback": true, "compel": false, "cfgRescale": false,
@@ -634,7 +666,10 @@ one-entry Python change — no frontend or HTML edits.
 Ordered newest / most-specific first. Loader internals (`loader_kind`,
 `dtype`, `custom_pipeline`, …) are deliberately not exposed. `trainedNull`
 (true only for `sana`) is what makes the Generate panel offer the per-generation
-`null_conditioning` switch.
+`null_conditioning` switch. `allowed_samplers` lists the samplers that base can
+run, preference-ordered — index 0 is the default the panel selects and that
+`enqueue_batch` fills in when `sampler` is omitted (see
+[`POST /enqueue_batch`](#post-enqueue_batch)).
 
 ### `GET /sana-null-embed`
 

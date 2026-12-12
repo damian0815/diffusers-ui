@@ -18,11 +18,11 @@ const SAMPLER_LABELS = {
   euler_flowmatch_shift1: 'Euler FM Shift1', euler_flowmatch_shift8: 'Euler FM Shift8',
   ddim: 'DDIM', lms: 'LMS', kdpm_2_a: 'KDPM2 A',
 };
-// The only samplers bases with scheduler_swap=false understand (backend
-// ignores the choice — it keeps the serialized scheduler — but offering
-// dpmpp/euler_a there would be a lie). Default mirrors SAMPLER_LABELS order.
-const FLOW_MATCH_SAMPLERS = ['euler_flowmatch_dynshift', 'euler_flowmatch_shift1', 'euler_flowmatch_shift8'];
-const FLOW_MATCH_DEFAULT_SAMPLER = 'euler_flowmatch_dynshift';
+// Which samplers a given base can run is NOT decided here: BaseSpec declares it
+// once in backend/model_registry/bases.py and bases.js exposes it as
+// samplersForBase()/defaultSamplerForBase() (hydrated from
+// GET /api/v2/models/bases). SAMPLER_LABELS stays the single source for
+// display names only.
 
 // Fresh Add-Composed section form (the scan dir is a separate persisted
 // scalar, composeScanDir).
@@ -435,6 +435,9 @@ function app() {
         this.activeLoras = this.activeLoras.filter(l => names.has(l.filename));
       }
       this._updateResolutionStep();
+      // A persisted sampler can predate the current base's policy (or be saved
+      // while a different model was selected) — align it with the restored model.
+      this._coerceSamplerToBase();
       this.snapResolution();
       this.selectedAspectRatio = this._detectAspectRatio(this.width, this.height);
       if (this.lockAspectRatio) this._aspectRatioValue = this.width / this.height;
@@ -518,6 +521,20 @@ function app() {
     // Generation
     // ----------------------------------------------------------------
 
+    // FastAPI error bodies carry the human message in `detail` (a plain string,
+    // or the pydantic validation list). Showing the raw JSON is unreadable.
+    async _responseError(resp) {
+      const text = await resp.text();
+      try {
+        const detail = JSON.parse(text)?.detail;
+        if (typeof detail === 'string') return detail;
+        if (Array.isArray(detail)) {
+          return detail.map(d => d?.msg || JSON.stringify(d)).join('; ');
+        }
+      } catch (e) { /* not JSON — show the body as-is */ }
+      return text;
+    },
+
     // Enqueue the current settings. `prepend` (the ⏫ button / shift+Enter)
     // enqueues at the bound prepend rank (min 2); plain Generate is rank 1.
     async generate(prepend = false) {
@@ -550,7 +567,7 @@ function app() {
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify(this._buildEnqueueBody(prepend, variant, negVariant)),
             });
-            if (!resp.ok) throw new Error(await resp.text());
+            if (!resp.ok) throw new Error(await this._responseError(resp));
             const data = await resp.json();
             allRealIds.push(...data.items.map(i => i.item_id));
           }
@@ -1071,7 +1088,7 @@ function app() {
       if (what === 'all' || what === 'size')    { this._conformResolution('incoming', { width: meta.width, height: meta.height }); }
       if (what === 'all' || what === 'model')   { this.modelKey = meta.model_key || this.modelKey; }
       if (what === 'all' || what === 'seed')    { this.seed = meta.seed; }
-      if (what === 'all' || what === 'steps')   { this.steps = meta.steps; this.cfg = meta.cfg; this.cfgRescale = meta.cfg_rescale_multiplier; this.sampler = meta.sampler; this.predictionType = meta.prediction_type || 'default'; }
+      if (what === 'all' || what === 'steps')   { this.steps = meta.steps; this.cfg = meta.cfg; this.cfgRescale = meta.cfg_rescale_multiplier; this.sampler = meta.sampler; this.predictionType = meta.prediction_type || 'default'; this._coerceSamplerToBase(); }
       if (what === 'all' && meta.source_image) {
         this.sourceImage = {
           name: meta.source_image,
@@ -2149,7 +2166,7 @@ function app() {
         case 'steps':         this.steps = meta.steps; break;
         case 'cfg':           this.cfg = meta.cfg; break;
         case 'cfgRescale':    this.cfgRescale = meta.cfg_rescale_multiplier; break;
-        case 'sampler':       this.sampler = meta.sampler; break;
+        case 'sampler':       this.sampler = meta.sampler; this._coerceSamplerToBase(); break;
         case 'predictionType': this.predictionType = meta.prediction_type || 'default'; break;
         case 'nullConditioning': this.nullConditioning = meta.null_conditioning || 'trained'; break;
       }
@@ -2178,23 +2195,35 @@ function app() {
     // Sampler display names (single source for the Generate-panel select).
     _samplerLabel(s) { return SAMPLER_LABELS[s] || s; },
 
-    // Bases that keep their serialized scheduler (flow-match customs) only
-    // understand the euler flow-match family — offering dpmpp/euler_a would
-    // be a lie since the backend ignores them.
+    // Base of the currently selected model (undefined until one is selected).
+    _selectedBase() {
+      return this.models.find(m => m.key === this.modelKey)?.base;
+    },
+
+    // Samplers the selected model's base can run. The list is declared once per
+    // BaseSpec (backend/model_registry/bases.py → /api/v2/models/bases →
+    // bases.js); offering the rest would be a lie — swap-less bases ignore the
+    // choice, and a flow-prediction base dies mid-denoise on an epsilon sampler.
+    // null = no restriction → every known sampler.
     samplerOptions() {
-      if (this.genCaps().schedulerSwap) return Object.keys(SAMPLER_LABELS);
-      return FLOW_MATCH_SAMPLERS.slice();
+      return samplersForBase(this._selectedBase()) ?? Object.keys(SAMPLER_LABELS);
+    },
+
+    // Replace the current sampler with the base's default when it cannot run on
+    // that base (index 0 of samplersForBase is the default). Called on every
+    // path that can pair a sampler with a model: model switch, state restore,
+    // adopting an image's settings.
+    _coerceSamplerToBase() {
+      const allowed = samplersForBase(this._selectedBase());
+      if (allowed && !allowed.includes(this.sampler)) this.sampler = allowed[0];
     },
 
     // Per-base defaults applied whenever the user switches models (mirrors
     // how sana resolution snapping already behaves on model change).
     _onModelKeyChange() {
       this._updateResolutionStep();
+      this._coerceSamplerToBase();
       const m = this.models.find(mm => mm.key === this.modelKey);
-      const caps = baseCapabilities(m?.base);
-      if (!caps.schedulerSwap && !FLOW_MATCH_SAMPLERS.includes(this.sampler)) {
-        this.sampler = FLOW_MATCH_DEFAULT_SAMPLER;
-      }
       if (!m) return;
       // Steps/CFG defaults come from the base's BaseSpec (variant_defaults
       // matched against the model name first), not hardcoded per-base branches.

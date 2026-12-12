@@ -9,6 +9,11 @@ from pydantic import BaseModel, ValidationError
 
 from backend.domain import ImageGenerationParams, ItemStatus, QueueItem
 from backend.config import settings
+from backend.model_registry.bases import (
+    default_sampler_for_base,
+    sampler_conflict_error,
+    spec_for,
+)
 from backend.pipeline.mem_stats import _current_bytes, _total_bytes
 logger = logging.getLogger(__name__)
 
@@ -25,10 +30,10 @@ class BatchParams(BaseModel):
     steps: int = 20
     cfg: float = 7.5
     cfg_rescale_multiplier: float = 0.0
-    sampler: str = "euler_a"
+    sampler: str | None = None  # None = the model base's default sampler (see BASE_SPECS)
     prediction_type: str = "default"  # 'default' = don't override; else e.g. 'epsilon', 'v_prediction', 'flow_prediction'
     model_key: str
-    board_id: str  # target gallery board; None = worker default
+    board_id: str | None = None  # target gallery board; None = worker default
     count: int = 1  # number of items to enqueue; seed is auto-incremented for each
     init_image: str | None = None
     strength: float = 0.75
@@ -187,8 +192,15 @@ def _parse_enqueue_request_annoying(body: dict) -> BatchParams:
     steps                 = int((denoise_node or {}).get("steps",  20))
     cfg                   = float((denoise_node or {}).get("cfg_scale",             7.5))
     cfg_rescale_multiplier = float((denoise_node or {}).get("cfg_rescale_multiplier", 0.0))
-    sampler               = str((denoise_node or {}).get("scheduler", "euler_a"))
-    board_id              = str(((canvas_node or {}).get("board") or {}).get("board_id"))
+    # An absent scheduler means "use the base's default" (resolved in the route,
+    # where the model's base is known) rather than the old hardcoded "euler_a",
+    # which is not runnable on a flow-prediction base.
+    raw_scheduler         = (denoise_node or {}).get("scheduler")
+    sampler               = str(raw_scheduler) if raw_scheduler else None
+    # A canvas node without a board means "the worker's default gallery" — do
+    # NOT str() a None here: that produces the literal string "None".
+    raw_board_id          = ((canvas_node or {}).get("board") or {}).get("board_id")
+    board_id              = str(raw_board_id) if raw_board_id else None
     model_key             = _extract_model_key((model_node or {}).get("model"))
     priority              = int(batch.get("priority", 1) or 1)
 
@@ -220,6 +232,41 @@ def _parse_enqueue_request_annoying(body: dict) -> BatchParams:
 # Route handlers
 # ---------------------------------------------------------------------------
 
+# Sampler kept when a request omits one AND the base is not resolvable (an
+# unregistered ``model_key``) — the app's historical default. The worker fails
+# such an item on the missing model anyway, so the value only has to be valid.
+_LEGACY_DEFAULT_SAMPLER = "euler_a"
+
+
+def _resolve_sampler(requested: str | None, base: str | None) -> str:
+    """Turn the request's ``sampler`` into one the model's base can run.
+
+    * ``requested is None`` → the base's default sampler, i.e. the first entry of
+      ``samplers_for_base(base)``. This is what makes an omitted ``sampler``
+      correct for a flow-prediction base: inheriting the SD-family ``euler_a``
+      produced a scheduler that dies mid-denoise (diffusers-ui-43e).
+    * an explicit sampler must belong to the base's family — but only for bases
+      the worker is allowed to swap the scheduler of (``scheduler_swap``). For
+      the others the serialized scheduler is kept and the name is inert, so
+      legacy clients may send anything.
+    * an unknown base (no model registered under that key) keeps ``euler_a``;
+      the worker reports the missing model itself.
+    """
+    try:
+        spec = None if base is None else spec_for(base)
+    except KeyError:
+        spec = None
+    if spec is None:
+        return requested or _LEGACY_DEFAULT_SAMPLER
+    if requested is None:
+        return default_sampler_for_base(spec.id)
+    if spec.capabilities.scheduler_swap:
+        conflict = sampler_conflict_error(spec.id, requested)
+        if conflict is not None:
+            raise HTTPException(status_code=422, detail=conflict)
+    return requested
+
+
 @router.post("/enqueue_batch")
 async def enqueue_batch(queue_id: str, request: Request, body: dict = Body(...)):
     """
@@ -237,6 +284,11 @@ async def enqueue_batch(queue_id: str, request: Request, body: dict = Body(...))
     1): higher ranks are processed earlier; ties keep submission order.  A
     rank of 2 or more puts the item ahead of all default-ranked work.
 
+    ``batch.board_id`` and ``batch.sampler`` are both optional.  A missing
+    board falls back to the worker's default gallery; a missing sampler uses
+    the model base's default (see ``_resolve_sampler``), and a sampler the base
+    cannot run is rejected with 422 rather than failing mid-generation.
+
     Returns {"queue_id": str, "items": [<image-record-dict>, ...]}.
     """
     fmt = _detect_request_format(body)
@@ -250,11 +302,12 @@ async def enqueue_batch(queue_id: str, request: Request, body: dict = Body(...))
     base_seed = batch.seed if batch.seed >= 0 else None  # None → random per item
     count = max(1, batch.count)
 
-    if batch.board_id is None:
-        raise ValueError("Missing board id")
-
     model_entry = registry.get(batch.model_key)
     model_name  = model_entry.name if model_entry else None
+    # An omitted board_id is legal: the worker records the image into its default
+    # board (the "Default" gallery, wired up in main.py's lifespan). An omitted
+    # sampler takes the base's default; a sampler the base cannot run is a 422.
+    sampler = _resolve_sampler(batch.sampler, model_entry.base if model_entry else None)
 
     item_dicts: list[dict] = []
     broadcaster = request.app.state.broadcaster
@@ -270,7 +323,7 @@ async def enqueue_batch(queue_id: str, request: Request, body: dict = Body(...))
             steps=batch.steps,
             cfg=batch.cfg,
             cfg_rescale_multiplier=batch.cfg_rescale_multiplier,
-            sampler=batch.sampler,  # type: ignore[arg-type]
+            sampler=sampler,  # type: ignore[arg-type]
             prediction_type=batch.prediction_type,
             model_key=batch.model_key,
             board_id=batch.board_id,

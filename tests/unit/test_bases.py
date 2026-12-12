@@ -9,8 +9,13 @@ import pytest
 
 from backend.model_registry.bases import (
     BASE_SPECS,
+    EPSILON_SAMPLERS,
+    FLOW_MATCH_SAMPLERS,
     BaseSpec,
     all_base_specs,
+    default_sampler_for_base,
+    samplers_for_base,
+    sampler_conflict_error,
     spec_for,
     spec_to_public_dict,
 )
@@ -129,6 +134,67 @@ def test_modern_bases_support_loras_via_declared_routes():
     # img2img remains unsupported on all modern bases
     for base in ("krea2", "openmoss", "zimage"):
         assert spec_for(base).capabilities.img2img is False, base
+
+
+# ── sampler policy (diffusers-ui-43e) ─────────────────────────────────────
+
+def test_families_are_disjoint_and_complete():
+    """The declared names must be exactly the ones SAMPLER_MAP can build. The
+    pairing lives in worker.py (which owns the name → class mapping and imports
+    torch, so it cannot be checked from bases.py); it also runs at worker import."""
+    from backend.pipeline.worker import SAMPLER_MAP
+    assert not (set(EPSILON_SAMPLERS) & set(FLOW_MATCH_SAMPLERS))
+    assert set(EPSILON_SAMPLERS) | set(FLOW_MATCH_SAMPLERS) == set(SAMPLER_MAP)
+
+
+def test_flow_bases_declare_the_flow_family():
+    """SANA denoises in flow space (its serialized scheduler config says
+    prediction_type="flow_prediction"), and so do the modern flow bases."""
+    for base in ("sana", "krea2", "openmoss", "zimage"):
+        assert spec_for(base).sampler_family == "flow", base
+    for base in ("sd-1", "sd-2", "sdxl"):
+        assert spec_for(base).sampler_family == "epsilon", base
+
+
+def test_samplers_for_base_is_preference_ordered_with_default_first():
+    assert samplers_for_base("sana") == FLOW_MATCH_SAMPLERS
+    assert default_sampler_for_base("sana") == "euler_flowmatch_dynshift"
+    assert default_sampler_for_base("sd-1") == EPSILON_SAMPLERS[0]
+
+
+def test_samplers_for_unknown_base_raises():
+    with pytest.raises(KeyError):
+        samplers_for_base("bogus-base")
+
+
+def test_conflict_error_names_the_mismatching_sampler():
+    """The exact request that used to die mid-denoise: SANA with euler_a."""
+    msg = sampler_conflict_error("sana", "euler_a")
+    assert msg is not None
+    assert "euler_a" in msg and "sana" in msg and "euler_flowmatch_dynshift" in msg
+    assert sampler_conflict_error("sana", "euler_flowmatch_shift8") is None
+    assert sampler_conflict_error("sdxl", "euler_a") is None
+
+
+def test_conflict_error_for_sd_base_given_a_flow_sampler():
+    msg = sampler_conflict_error("sd-1", "euler_flowmatch_dynshift")
+    assert msg is not None and "euler_flowmatch_dynshift" in msg
+
+
+def test_conflict_error_distinguishes_unknown_names():
+    msg = sampler_conflict_error("sana", "not_a_sampler")
+    assert msg is not None and "Unknown sampler" in msg
+
+
+def test_public_dict_exposes_allowed_samplers():
+    """frontend/bases.js drives the sampler select from this key; index 0 is the
+    default the panel selects."""
+    assert spec_to_public_dict(spec_for("sana"))["allowed_samplers"] == list(
+        FLOW_MATCH_SAMPLERS
+    )
+    for base in BASE_SPECS:
+        allowed = spec_to_public_dict(spec_for(base))["allowed_samplers"]
+        assert allowed[0] == default_sampler_for_base(base)
 
 
 # ── registry rejects unknown bases (HTTP 400 at the API) ──────────────────

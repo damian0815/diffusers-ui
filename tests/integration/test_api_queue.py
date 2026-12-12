@@ -478,3 +478,151 @@ async def test_resubmit_keeps_null_conditioning(client):
     item = next(i for i in listed if i["item_id"] == new_id)
     assert item["null_conditioning"] == "empty"
 
+
+
+# ---------------------------------------------------------------------------
+# Optional board_id — diffusers-ui-t94
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_enqueue_without_board_id_is_accepted(client):
+    """README_API.md documents board_id as optional. Omitting it must enqueue the
+    item with a null board; the worker then records the image into its default
+    board (PipelineWorker._record_in_gallery — covered in tests/unit/test_worker.py)."""
+    resp = await client.post("/api/v1/queue/default/enqueue_batch", json={
+        "batch": {"prompt": "no board", "model_key": "test_model"},
+    })
+    assert resp.status_code == 200
+    assert resp.json()["items"][0]["board_id"] is None
+
+
+@pytest.mark.asyncio
+async def test_enqueue_with_null_board_id_is_accepted(client):
+    resp = await client.post("/api/v1/queue/default/enqueue_batch", json={
+        "batch": {"prompt": "null board", "model_key": "test_model", "board_id": None},
+    })
+    assert resp.status_code == 200
+    assert resp.json()["items"][0]["board_id"] is None
+
+
+@pytest.mark.asyncio
+async def test_graph_format_without_canvas_board_stays_null(client):
+    """The legacy parser used str() a missing board into the literal "None"."""
+    key = await _install(client, "sd-1", "SD graph")
+    body = {
+        "batch": {
+            "data": [[{"field_name": "seed", "items": [7]},
+                      {"field_name": "positive_prompt", "items": ["graph cat"]}]],
+            "graph": {"nodes": {
+                "sd1_model_loader": {"model": key},
+                "noise": {"width": 512, "height": 512},
+                "denoise_latents": {"steps": 20, "cfg_scale": 7.5},
+                "canvas_output": {},
+            }},
+        },
+    }
+    resp = await client.post("/api/v1/queue/default/enqueue_batch", json=body)
+    assert resp.status_code == 200
+    item = resp.json()["items"][0]
+    assert item["board_id"] is None
+    # an absent scheduler means "base default", resolved in the route
+    assert item["sampler"] == "dpmpp_2m"
+
+
+# ---------------------------------------------------------------------------
+# Sampler policy per base — diffusers-ui-43e
+# ---------------------------------------------------------------------------
+
+async def _install(client, base: str, name: str) -> str:
+    resp = await client.post(
+        f"/api/v2/models/install?source=org/{name}",
+        json={"name": name, "base": base, "source_type": "hf_repo_id"},
+    )
+    assert resp.status_code == 200
+    return resp.json()["key"]
+
+
+async def _enqueue(client, key: str, **batch) -> tuple[int, dict]:
+    body = make_enqueue_body(batch=dict(
+        prompt=batch.pop("prompt", "sampler policy"), model_key=key,
+        board_id="test_board", **batch,
+    ))
+    resp = await client.post("/api/v1/queue/default/enqueue_batch", json=body)
+    return resp.status_code, resp.json()
+
+
+@pytest.mark.asyncio
+async def test_omitted_sampler_uses_the_base_default(client):
+    """SANA is a flow-prediction base: an omitted sampler must NOT inherit the
+    SD-family euler_a (that request died mid-denoise)."""
+    key = await _install(client, "sana", "SANA 1.5")
+    status, data = await _enqueue(client, key)
+    assert status == 200
+    assert data["items"][0]["sampler"] == "euler_flowmatch_dynshift"
+
+
+@pytest.mark.asyncio
+async def test_omitted_sampler_on_sd_base(client):
+    key = await _install(client, "sd-1", "SD 1.5")
+    status, data = await _enqueue(client, key)
+    assert status == 200
+    assert data["items"][0]["sampler"] == "dpmpp_2m"
+
+
+@pytest.mark.asyncio
+async def test_flow_sampler_rejected_for_sd_base(client):
+    """The mismatch is a request error, reported at submission rather than after
+    the model load and a minute of denoising."""
+    key = await _install(client, "sdxl", "SDXL")
+    status, data = await _enqueue(client, key, sampler="euler_flowmatch_dynshift")
+    assert status == 422
+    assert "euler_flowmatch_dynshift" in data["detail"] and "sdxl" in data["detail"]
+
+
+@pytest.mark.asyncio
+async def test_epsilon_sampler_rejected_for_sana(client):
+    key = await _install(client, "sana", "SANA eps")
+    status, data = await _enqueue(client, key, sampler="euler_a")
+    assert status == 422
+    assert "euler_flowmatch_dynshift" in data["detail"]
+    assert not data.get("items")
+
+
+@pytest.mark.asyncio
+async def test_flow_bases_accept_any_sampler_name_because_they_ignore_it(client):
+    """scheduler_swap=False bases keep their serialized scheduler, so the field is
+    inert — legacy clients may send anything (contract in test_openmoss_api.py)."""
+    key = await _install(client, "openmoss", "MOSS")
+    status, data = await _enqueue(client, key, sampler="euler_a")
+    assert status == 200
+    assert data["items"][0]["sampler"] == "euler_a"
+
+
+@pytest.mark.asyncio
+async def test_sampler_of_an_unregistered_model_is_not_validated(client):
+    """No registry entry → no base → nothing to check against; the worker reports
+    the missing model instead."""
+    status, data = await _enqueue(client, "no-such-key", sampler="euler_a")
+    assert status == 200
+    assert data["items"][0]["sampler"] == "euler_a"
+
+
+@pytest.mark.asyncio
+async def test_bases_endpoint_serves_allowed_samplers(client):
+    """frontend/bases.js builds the sampler select from this key."""
+    rows = {b["id"]: b for b in (await client.get("/api/v2/models/bases")).json()["bases"]}
+    assert rows["sana"]["allowed_samplers"][0] == "euler_flowmatch_dynshift"
+    assert "euler_a" in rows["sd-1"]["allowed_samplers"]
+    assert "euler_a" not in rows["sana"]["allowed_samplers"]
+
+
+@pytest.mark.asyncio
+async def test_resubmit_of_a_sana_item_keeps_its_flow_sampler(client):
+    key = await _install(client, "sana", "SANA resubmit")
+    _status, data = await _enqueue(client, key)
+    item_id = data["items"][0]["item_id"]
+    resp = await client.post(f"/api/v1/queue/default/i/{item_id}/resubmit")
+    assert resp.status_code == 200
+    listed = (await client.get("/api/v1/queue/default/")).json()["items"]
+    item = next(i for i in listed if i["item_id"] == resp.json()["item_id"])
+    assert item["sampler"] == "euler_flowmatch_dynshift"

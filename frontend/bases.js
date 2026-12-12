@@ -20,6 +20,11 @@ const DEFAULT_SD_CAPS = {
 // ordered specificity-first like the backend registry.
 const FALLBACK_BASE_SPECS = [
   { id: 'sana', label: 'SANA', badge_label: 'sana', name_patterns: ['sana'],
+    // SANA is a flow-prediction base (diffusers-ui-43e): an epsilon sampler
+    // builds a scheduler that dies mid-denoise. The backend declares this list;
+    // it is repeated here only for the pre-hydration window.
+    allowed_samplers: ['euler_flowmatch_dynshift', 'euler_flowmatch_shift1',
+                       'euler_flowmatch_shift8'],
     capabilities: { resolutionStep: 32, preview: 'sana', schedulerSwap: true,
                     stepCallback: true, compel: true, cfgRescale: false,
                     img2img: true, loras: true, merges: true, quantization: true,
@@ -90,6 +95,31 @@ function samplingDefaultsForModel(model) {
   return null;
 }
 
+// Samplers a base can actually run, preference-ordered — index 0 is the default
+// the Generate panel selects (and that enqueue_batch fills in server-side when
+// the field is omitted). The list is DECLARED per base in backend/model_registry/
+// bases.py and served as `allowed_samplers`; null means "no restriction known"
+// (unknown base, or an SD-family base that runs every epsilon sampler), so the
+// caller falls back to its own full list. The schedulerSwap fallback mirrors the
+// rule that existed before the backend declared this: a base that keeps its
+// serialized scheduler only understands the euler flow-match family.
+const FALLBACK_FLOW_MATCH_SAMPLERS = ['euler_flowmatch_dynshift', 'euler_flowmatch_shift1', 'euler_flowmatch_shift8'];
+
+function samplersForBase(base) {
+  const spec = baseSpec(base);
+  if (!spec) return null;
+  if (Array.isArray(spec.allowed_samplers) && spec.allowed_samplers.length) {
+    return spec.allowed_samplers.slice();
+  }
+  return spec.capabilities?.schedulerSwap
+    ? null
+    : FALLBACK_FLOW_MATCH_SAMPLERS.slice();
+}
+
+function defaultSamplerForBase(base) {
+  return samplersForBase(base)?.[0] ?? null;
+}
+
 setBaseSpecs(null);
 
 // Mirror app.js's `window.app = app` pattern: as a classic <script> these are
@@ -102,3 +132,6 @@ window.baseSpec = baseSpec;
 window.baseCapabilities = baseCapabilities;
 window.guessBaseFromId = guessBaseFromId;
 window.samplingDefaultsForModel = samplingDefaultsForModel;
+window.samplersForBase = samplersForBase;
+window.defaultSamplerForBase = defaultSamplerForBase;
+window.FALLBACK_FLOW_MATCH_SAMPLERS = FALLBACK_FLOW_MATCH_SAMPLERS;

@@ -17,6 +17,14 @@ beforeEach(() => {
 // Simulated GET /api/v2/models/bases payload (spec_to_public_dict shape).
 // Production hydrates bases.js with this; nothing else in the frontend knows
 // these bases exist.
+//
+// allowed_samplers mirrors what backend/model_registry/bases.py declares per
+// base (preference-ordered; index 0 is the default). krea2/openmoss omit it on
+// purpose: they still exercise the schedulerSwap fallback in bases.js.
+const FLOW_SAMPLERS = ['euler_flowmatch_dynshift', 'euler_flowmatch_shift1', 'euler_flowmatch_shift8'];
+const SD_SAMPLERS = ['dpmpp_2m', 'dpmpp', 'dpmpp_sde', 'dpmpp_sde_k', 'dpmpp_2m_sde',
+  'dpmpp_2m_sde_k', 'dpmpp_3m', 'euler', 'euler_a', 'ddim', 'lms', 'kdpm_2_a'];
+
 const API_BASE_SPECS = [
   {
     id: 'krea2', label: 'Krea 2', badge_label: 'Krea 2',
@@ -40,6 +48,9 @@ const API_BASE_SPECS = [
     id: 'sana', label: 'SANA', badge_label: 'sana',
     install_hint: null, name_patterns: ['sana'],
     default_steps: null, default_cfg: null, variant_defaults: [],
+    // SANA swaps schedulers but is flow-prediction: an epsilon sampler (the old
+    // queue-wide euler_a default) dies mid-denoise (diffusers-ui-43e).
+    allowed_samplers: FLOW_SAMPLERS,
     capabilities: { resolutionStep: 32, preview: 'sana', schedulerSwap: true,
       stepCallback: true, compel: true, cfgRescale: false, img2img: true,
       loras: true, merges: true, quantization: true, trainedNull: true },
@@ -48,6 +59,7 @@ const API_BASE_SPECS = [
     id: 'sdxl', label: 'SDXL', badge_label: 'sdxl',
     install_hint: null, name_patterns: ['xl', 'sdxl'],
     default_steps: null, default_cfg: null, variant_defaults: [],
+    allowed_samplers: SD_SAMPLERS,
     capabilities: { resolutionStep: 8, preview: 'sdxl', schedulerSwap: true,
       stepCallback: true, compel: true, cfgRescale: true, img2img: true,
       loras: true, merges: false, quantization: false, trainedNull: false },
@@ -56,6 +68,7 @@ const API_BASE_SPECS = [
     id: 'sd-2', label: 'SD 2.x', badge_label: 'sd-2',
     install_hint: null, name_patterns: ['2.0', '2-', 'sd2'],
     default_steps: null, default_cfg: null, variant_defaults: [],
+    allowed_samplers: SD_SAMPLERS,
     capabilities: { resolutionStep: 8, preview: 'sd1', schedulerSwap: true,
       stepCallback: true, compel: true, cfgRescale: true, img2img: true,
       loras: true, merges: false, quantization: false, trainedNull: false },
@@ -64,6 +77,7 @@ const API_BASE_SPECS = [
     id: 'sd-1', label: 'SD 1.x', badge_label: 'sd-1',
     install_hint: null, name_patterns: [],
     default_steps: null, default_cfg: null, variant_defaults: [],
+    allowed_samplers: SD_SAMPLERS,
     capabilities: { resolutionStep: 8, preview: 'sd1', schedulerSwap: true,
       stepCallback: true, compel: true, cfgRescale: true, img2img: true,
       loras: true, merges: false, quantization: false, trainedNull: false },
@@ -289,6 +303,78 @@ describe('app _validateRestoredUiState', () => {
     c.modelKey = 'm1'; c.sampler = 'euler_flowmatch_shift8';
     c._onModelKeyChange();
     expect(c.sampler).toBe('euler_flowmatch_shift8');
+  });
+
+  // SANA swaps schedulers (schedulerSwap=true) but is a flow-prediction base, so
+  // the capability alone does not decide the list — the base's allowed_samplers
+  // does (diffusers-ui-43e: the inherited euler_a died mid-denoise).
+  it('sana is restricted to the flow family despite schedulerSwap=true', () => {
+    window.setBaseSpecs(API_BASE_SPECS);
+    const c = window.app();
+    c.models = [{ key: 's1', base: 'sana', name: 'SANA 1.5' }];
+    c.modelKey = 's1';
+    expect(c.genCaps().schedulerSwap).toBe(true);
+    expect(c.samplerOptions()).toEqual(FLOW_SAMPLERS);
+  });
+
+  it('model switch coerces an epsilon sampler away from sana, and back', () => {
+    window.setBaseSpecs(API_BASE_SPECS);
+    const c = window.app();
+    c.models = [{ key: 'x', base: 'sd-1', name: 'SD' },
+                { key: 's1', base: 'sana', name: 'SANA' }];
+    c.modelKey = 'x'; c.sampler = 'euler_a';
+    c._onModelKeyChange();
+    expect(c.sampler).toBe('euler_a');          // legal on the SD base
+    c.modelKey = 's1';
+    c._onModelKeyChange();
+    expect(c.sampler).toBe('euler_flowmatch_dynshift');
+    c.modelKey = 'x';
+    c._onModelKeyChange();
+    expect(c.sampler).toBe('dpmpp_2m');         // sana's flow sampler is illegal here
+  });
+
+  it('restoring persisted state coerces a sampler the restored model cannot run', () => {
+    window.setBaseSpecs(API_BASE_SPECS);
+    localStorage.setItem(APP_STATE_KEY, JSON.stringify({ modelKey: 's1', sampler: 'euler_a' }));
+    const c = window.app();
+    c.models = [{ key: 's1', base: 'sana', name: 'SANA' }];
+    c._restoreUiState();
+    c._validateRestoredUiState();
+    expect(c.sampler).toBe('euler_flowmatch_dynshift');
+  });
+
+  it("adopting an image's sampler respects the current base's policy", () => {
+    window.setBaseSpecs(API_BASE_SPECS);
+    const c = window.app();
+    c.models = [{ key: 's1', base: 'sana', name: 'SANA' }];
+    c.modelKey = 's1'; c.sampler = 'euler_flowmatch_shift1';
+    c.selectedImageMeta = { sampler: 'dpmpp_2m' };
+    c.adoptField('sampler');
+    expect(c.sampler).toBe('euler_flowmatch_dynshift');
+  });
+});
+
+describe('sampler policy comes from the BaseSpec (bases.js)', () => {
+  it('the built-in sana fallback row is already flow-only', () => {
+    window.setBaseSpecs(null);
+    expect(window.samplersForBase('sana')).toEqual(window.FALLBACK_FLOW_MATCH_SAMPLERS);
+    expect(window.defaultSamplerForBase('sana')).toBe('euler_flowmatch_dynshift');
+  });
+
+  it('null means no restriction — unknown and SD-family bases keep every sampler', () => {
+    window.setBaseSpecs(null);
+    expect(window.samplersForBase('no-such-base')).toBeNull();
+    expect(window.samplersForBase('sd-1')).toBeNull();
+  });
+
+  it('a declared allowed_samplers list wins over the schedulerSwap fallback', () => {
+    window.setBaseSpecs([{
+      id: 'weird', label: 'Weird', badge_label: 'WEIRD', name_patterns: [],
+      allowed_samplers: ['ddim'],
+      capabilities: { ...window.DEFAULT_SD_CAPS, schedulerSwap: false },
+    }]);
+    expect(window.samplersForBase('weird')).toEqual(['ddim']);
+    expect(window.defaultSamplerForBase('weird')).toBe('ddim');
   });
 });
 
