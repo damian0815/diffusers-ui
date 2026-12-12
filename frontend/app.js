@@ -136,7 +136,9 @@ function app() {
     vaeTilingPendingKey: null,
     useCompelPendingKey: null,
     autoSelectLatest: true,
-    mergeModal: { open: false, name: '', components: [], pending: false },
+    hfOpen: false,        // ── Add from HuggingFace expandable panel
+    mergeOpen: false,     // ── Add Merge expandable panel (inline since diffusers-ui-dox)
+    mergeForm: { name: '', error: '', pending: false, components: [] },
     // components: [{ key, name, selected: false, weight: 1.0, warning: null }, ...]
 
     // ---- Img2img state ----
@@ -1905,56 +1907,61 @@ function app() {
       finally { this.useCompelPendingKey = null; }
     },
 
-    openMergeModal() {
-      const sanaModels = this.models.filter(m => m.base === 'sana' && !m.merge);
-      this.mergeModal = {
-        open: true,
+    toggleMerge() {
+      if (this.mergeOpen) { this.mergeOpen = false; return; }
+      // Rebuild fresh on every open (same behaviour as the old modal): the SANA
+      // list may have changed; selections/weights are cheap to redo.
+      this.mergeForm = {
         name: '',
+        error: '',
         pending: false,
-        components: sanaModels.map(m => ({ key: m.key, name: m.name, selected: false, weight: 1.0, warning: null })),
+        components: this.sanaBaseModels().map(m => ({ key: m.key, name: m.name, selected: false, weight: 1.0, warning: null })),
       };
+      this.mergeOpen = true;
     },
 
     clearMergeWarnings() {
-      for (const c of this.mergeModal.components) c.warning = null;
+      for (const c of this.mergeForm.components) c.warning = null;
+      this.mergeForm.error = '';
     },
 
     async addMerge() {
-      const sel = this.mergeModal.components.filter(c => c.selected);
-      if (!this.mergeModal.name.trim() || sel.length < 2) {
-        this._setError('Merge needs a name and at least 2 SANA models.');
+      const form = this.mergeForm;
+      const sel = form.components.filter(c => c.selected);
+      if (!form.name.trim() || sel.length < 2) {
+        form.error = 'Merge needs a name and at least 2 SANA models.';
         return;
       }
       // Clear stale warnings before re-checking
       this.clearMergeWarnings();
-      this.mergeModal.pending = true;           // disables OK and Cancel
+      form.pending = true;
       try {
         const resp = await fetch('/api/v2/models/merge', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            name: this.mergeModal.name.trim(),
+            name: form.name.trim(),
             components: sel.map(c => ({ key: c.key, weight: Number(c.weight) || 1.0 })),
           }),
         });
         if (!resp.ok) {
           const err = await resp.json().catch(() => null);
           const detail = err && err.detail;
-          // Architecture mismatch → show red warning on offending rows, keep modal open
+          // Architecture mismatch → red warning on offending rows, panel stays open
           if (detail && typeof detail === 'object' && detail.components) {
-            for (const c of this.mergeModal.components) {
+            for (const c of form.components) {
               c.warning = detail.components[c.key] || null;
             }
-            return;   // finally still resets pending; user can correct or cancel
+            return;   // finally still resets pending; user can correct or collapse
           }
           throw new Error(typeof detail === 'string' ? detail : 'Could not create merge');
         }
-        this.mergeModal.open = false;
+        this.mergeOpen = false;
         await this.loadModels();
       } catch (e) {
         this._setError(`Merge failed: ${e.message}`);
       } finally {
-        this.mergeModal.pending = false;
+        form.pending = false;
       }
     },
 
@@ -1964,7 +1971,8 @@ function app() {
     // ----------------------------------------------------------------
 
     sanaBaseModels() {
-      // Same candidate rule as the merge modal's base list: plain SANA entries.
+      // Plain SANA entries — the candidate list for both the Add-Composed base
+      // radios and the Add-Merge component rows (a merge can't merge itself).
       return this.models.filter(m => m.base === 'sana' && !m.merge);
     },
 

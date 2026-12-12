@@ -13,7 +13,7 @@
   <script src="/persist.js" defer></script>
   <script src="/boardDropdown.js" defer></script>
   <script src="/vendor/alpine.min.js" defer></script>
-  <link rel="stylesheet" href="/style.css?v=2">
+  <link rel="stylesheet" href="/style.css?v=4">
 </head>
 <body x-data="app()" x-on:select-image.window="selectImageFromEvent($event)">
 
@@ -1439,9 +1439,14 @@
     <div class="fs-body">
       <div class="models-list">
 
-        <!-- ── Add from HuggingFace ── -->
-        <div class="hf-install-card">
-          <div class="hf-install-title">🤗 Add from HuggingFace</div>
+        <!-- ── Add from HuggingFace — expandable section ── -->
+        <div class="expand-section">
+          <button type="button" class="expand-header" @click="hfOpen = !hfOpen">
+            <span class="expand-title">🤗 Add from HuggingFace</span>
+            <span class="expand-sub">install a diffusers pipeline — owner/repo or huggingface.co URL</span>
+            <span class="expand-chevron" :class="{'is-open': hfOpen}">▾</span>
+          </button>
+          <div class="expand-body" x-show="hfOpen" x-collapse style="display: none;">
           <div class="hf-install-row">
             <input class="hf-repo-input" type="text"
                    x-model="hfInstall.repoId"
@@ -1506,7 +1511,8 @@
             After adding, the model card offers to fetch the trained CFG null
             (y_embedding) — extracted by range-read, ~3 MB, not the whole checkpoint.
           </p>
-        </div>
+          </div><!-- /expand-body -->
+        </div><!-- /expand-section -->
 
         <!-- ── Add Composed — expandable section (diffusers-ui-dox) ── -->
         <div class="expand-section">
@@ -1589,12 +1595,54 @@
           </div>
         </div>
 
-        <!-- ── Merge action row (modal unchanged) ── -->
-        <div class="models-add-actions">
-          <button class="btn-secondary" @click="openMergeModal()"
-                  :disabled="models.filter(m => m.base === 'sana' && !m.merge).length < 2">
-            ⛓ Add Merge
+        <!-- ── Add Merge — expandable section (was a modal) ── -->
+        <div class="expand-section">
+          <button type="button" class="expand-header" @click="toggleMerge()">
+            <span class="expand-title">⛓ Add Merge</span>
+            <span class="expand-sub">weighted blend of 2+ registered SANA models, combined at load</span>
+            <span class="expand-chevron" :class="{'is-open': mergeOpen}">▾</span>
           </button>
+          <div class="expand-body" x-show="mergeOpen" x-collapse style="display: none;">
+
+            <div class="field">
+              <label class="field-label">Merge name</label>
+              <input type="text" x-model="mergeForm.name" @input="mergeForm.error = ''"
+                     placeholder="e.g. My SANA Blend">
+            </div>
+
+            <div class="compose-base-list">
+              <template x-for="c in mergeForm.components" :key="c.key">
+                <div>
+                  <div class="merge-component-row">
+                    <label class="checkbox-label" style="flex:1">
+                      <input type="checkbox" x-model="c.selected" @change="clearMergeWarnings()">
+                      <span x-text="c.name"></span>
+                    </label>
+                    <input type="number" min="0.05" step="0.05" style="width:80px"
+                           :disabled="!c.selected" x-model="c.weight" title="Merge weight">
+                  </div>
+                  <!-- Inline red warning for incompatible architectures -->
+                  <p class="merge-row-warning" x-show="c.warning" x-text="c.warning"></p>
+                </div>
+              </template>
+            </div>
+
+            <p class="hint" x-show="mergeForm.components.length === 0" style="margin:0">
+              No SANA models registered. Install or scan at least two first.
+            </p>
+
+            <p class="merge-row-warning" x-show="mergeForm.error" x-text="mergeForm.error"></p>
+
+            <div class="compose-footer">
+              <button class="btn-primary"
+                      :disabled="mergeForm.pending
+                                 || mergeForm.components.filter(c => c.selected).length < 2
+                                 || !mergeForm.name.trim()"
+                      @click="addMerge()">
+                <span x-text="mergeForm.pending ? 'Checking…' : 'Create Merge'"></span>
+              </button>
+            </div>
+          </div>
         </div>
 
         <!-- ── Discover models — expandable section ── -->
@@ -1695,6 +1743,13 @@
             </div>
             <div class="model-row-meta">
               <span class="model-base-badge" x-text="baseLabel(m.base)"></span>
+              <!-- Trained CFG null: quiet token once installed (details in the
+                   tooltip). Actionable states (missing/running/error) render the
+                   block below. Offered for trainedNull bases — diffusers-ui-0p6. -->
+              <span class="null-chip"
+                    x-show="baseCapabilities(m.base).trainedNull && nullEmbedFor(m.key)?.probe?.exists"
+                    :title="`Trained CFG null (y_embedding) — ${nullEmbedReadyLine(nullEmbedFor(m.key))}${nullEmbedNeedsReload(nullEmbedFor(m.key)) ? ' · applies on the next load' : ''}`"
+                    x-text="`∅ null${nullEmbedNeedsReload(nullEmbedFor(m.key)) ? ' ↻' : ''}`"></span>
               <span class="model-base-badge merge-badge" x-show="m.merge">merge</span>
               <span class="model-base-badge merge-badge" x-show="m.transformer_override">custom transformer</span>
               <span class="model-row-source" x-show="!m.merge" x-text="m.source"></span>
@@ -1774,63 +1829,53 @@
               <span class="spinner" x-show="useCompelPendingKey === m.key" aria-label="Saving"></span>
             </div>
 
-            <!-- Trained CFG null (y_embedding). Offered for bases whose capability
-                 row declares trainedNull (SANA) — diffusers-ui-0p6. -->
-            <div class="model-row-null" x-show="baseCapabilities(m.base).trainedNull && nullEmbedFor(m.key)">
-              <div class="null-line null-ok" x-show="nullEmbedFor(m.key)?.probe?.exists">
-                <span class="null-mark">✓</span>
-                <span>Trained CFG null</span>
-                <span class="null-meta" x-text="nullEmbedReadyLine(nullEmbedFor(m.key))"></span>
-                <span class="null-meta" x-show="nullEmbedNeedsReload(nullEmbedFor(m.key))"
-                      title="The buffer is attached when the pipeline loads — this model is already in memory">
-                  (applies on the next load)
-                </span>
-              </div>
-
-              <template x-if="!nullEmbedFor(m.key)?.probe?.exists">
-                <div class="null-body">
-                  <div class="null-line null-missing">
-                    <span class="null-mark">⚠</span>
-                    <span>No trained CFG null</span>
-                    <span class="null-meta">“trained” falls back to the empty string</span>
-                  </div>
-
-                  <div class="null-line" x-show="nullEmbedFor(m.key)?.job?.state === 'running'">
-                    <span class="spinner" aria-label="Working"></span>
-                    <span class="null-meta" x-text="`${nullEmbedFor(m.key)?.job?.step || 'working'}… (${nullEmbedFor(m.key)?.job?.elapsed_s || 0}s)`"></span>
-                  </div>
-
-                  <template x-if="nullEmbedFor(m.key)?.job?.state !== 'running'">
-                    <div class="null-actions">
-                      <button class="btn-secondary sm"
-                              @click="fetchNullEmbed(nullEmbedFor(m.key), { copyFrom: nullEmbedCopyFrom[m.key] || '' })"
-                              :title="`Get the y_embedding buffer ${nullEmbedHint(nullEmbedFor(m.key))}`">
-                        Fetch y_embedding
-                      </button>
-                      <select class="quant-select null-copy-select"
-                              x-show="nullEmbedCopies(m.key).length > 0"
-                              :value="nullEmbedCopyFrom[m.key] || ''"
-                              @change="nullEmbedCopyFrom[m.key] = $event.target.value"
-                              title="Clone an existing sidecar instead — correct for merges and composed models of that base">
-                        <option value="">extract from checkpoint</option>
-                        <template x-for="s in nullEmbedCopies(m.key)" :key="s.stem">
-                          <option :value="s.stem" x-text="`copy ${s.stem}`"></option>
-                        </template>
-                      </select>
-                    </div>
-                  </template>
-
-                  <div class="null-error" x-show="nullEmbedFor(m.key)?.job?.state === 'error'">
-                    <span x-text="nullEmbedFor(m.key)?.job?.error"></span>
-                    <button class="btn-secondary sm"
-                            x-show="!nullEmbedFor(m.key)?.probe?.cached_pth"
-                            @click="fetchNullEmbed(nullEmbedFor(m.key), { allowDownload: true })"
-                            title="Fetch the whole raw .pth (multi-GB), extract the buffer, then delete it">
-                      Full download
-                    </button>
-                  </div>
+            <!-- Trained CFG null — provisioning surface: only for trainedNull
+                 bases whose sidecar is missing/running/errored (an installed
+                 sidecar is the quiet chip in the meta row above). -->
+            <div class="model-row-null"
+                 x-show="baseCapabilities(m.base).trainedNull && nullEmbedFor(m.key) && !nullEmbedFor(m.key)?.probe?.exists">
+              <div class="null-body">
+                <div class="null-line null-missing">
+                  <span class="null-mark">⚠</span>
+                  <span>No trained CFG null</span>
+                  <span class="null-meta">“trained” falls back to the empty string</span>
                 </div>
-              </template>
+
+                <div class="null-line" x-show="nullEmbedFor(m.key)?.job?.state === 'running'">
+                  <span class="spinner" aria-label="Working"></span>
+                  <span class="null-meta" x-text="`${nullEmbedFor(m.key)?.job?.step || 'working'}… (${nullEmbedFor(m.key)?.job?.elapsed_s || 0}s)`"></span>
+                </div>
+
+                <template x-if="nullEmbedFor(m.key)?.job?.state !== 'running'">
+                  <div class="null-actions">
+                    <button class="btn-secondary sm"
+                            @click="fetchNullEmbed(nullEmbedFor(m.key), { copyFrom: nullEmbedCopyFrom[m.key] || '' })"
+                            :title="`Get the y_embedding buffer ${nullEmbedHint(nullEmbedFor(m.key))}`">
+                      Fetch y_embedding
+                    </button>
+                    <select class="quant-select null-copy-select"
+                            x-show="nullEmbedCopies(m.key).length > 0"
+                            :value="nullEmbedCopyFrom[m.key] || ''"
+                            @change="nullEmbedCopyFrom[m.key] = $event.target.value"
+                            title="Clone an existing sidecar instead — correct for merges and composed models of that base">
+                      <option value="">extract from checkpoint</option>
+                      <template x-for="s in nullEmbedCopies(m.key)" :key="s.stem">
+                        <option :value="s.stem" x-text="`copy ${s.stem}`"></option>
+                      </template>
+                    </select>
+                  </div>
+                </template>
+
+                <div class="null-error" x-show="nullEmbedFor(m.key)?.job?.state === 'error'">
+                  <span x-text="nullEmbedFor(m.key)?.job?.error"></span>
+                  <button class="btn-secondary sm"
+                          x-show="!nullEmbedFor(m.key)?.probe?.cached_pth"
+                          @click="fetchNullEmbed(nullEmbedFor(m.key), { allowDownload: true })"
+                          title="Fetch the whole raw .pth (multi-GB), extract the buffer, then delete it">
+                    Full download
+                  </button>
+                </div>
+              </div>
             </div>
           </div>
         </template>
@@ -1838,66 +1883,6 @@
       </div>
     </div><!-- /fs-body -->
 
-    <!-- ── Merge modal ── -->
-    <div class="modal-backdrop"
-         style="display: none;"
-         x-show="mergeModal.open"
-         x-transition.opacity
-         @click.self="mergeModal.open = false">
-      <div class="modal-box"
-           x-show="mergeModal.open"
-           x-transition
-           style="max-width: 560px;">
-
-        <div class="modal-header">
-          <span class="modal-title">Create Merge (SANA)</span>
-          <button class="info-close-btn" @click="mergeModal.open = false">&times;</button>
-        </div>
-
-        <div class="modal-body">
-          <label class="field-label">Merge name</label>
-          <input type="text" x-model="mergeModal.name"
-                 placeholder="e.g. My SANA Blend"
-                 @keydown.enter="addMerge()">
-
-          <div style="margin-top:12px; display:flex; flex-direction:column; gap:8px;
-                      max-height:320px; overflow-y:auto;">
-            <template x-for="c in mergeModal.components" :key="c.key">
-              <div>
-                <div class="merge-component-row">
-                  <label class="checkbox-label" style="flex:1">
-                    <input type="checkbox" x-model="c.selected" @change="clearMergeWarnings()">
-                    <span x-text="c.name"></span>
-                  </label>
-                  <input type="number" min="0.05" step="0.05" style="width:80px"
-                         :disabled="!c.selected" x-model="c.weight" title="Merge weight">
-                </div>
-                <!-- Inline red warning for incompatible architectures -->
-                <p class="merge-row-warning" x-show="c.warning" x-text="c.warning"></p>
-              </div>
-            </template>
-          </div>
-
-          <p class="hint" x-show="mergeModal.components.length === 0" style="margin-top:8px">
-            No SANA models registered. Install at least two SANA models first.
-          </p>
-        </div>
-
-        <div class="modal-footer">
-          <button class="btn-secondary"
-                  :disabled="mergeModal.pending"
-                  @click="mergeModal.open = false">Cancel</button>
-          <button class="btn-primary"
-                  :disabled="mergeModal.pending
-                             || mergeModal.components.filter(c => c.selected).length < 2
-                             || !mergeModal.name.trim()"
-                  @click="addMerge()">
-            <span x-text="mergeModal.pending ? 'Checking…' : 'Create Merge'"></span>
-          </button>
-        </div>
-
-      </div>
-    </div>
   </div><!-- /#models-view -->
 
 </body>

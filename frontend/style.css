@@ -1549,15 +1549,8 @@ select option { background: var(--surface); }
 }
 .models-discover-bar input { flex: 1; }
 
-/* Merge action row, directly under the Add-Composed section — diffusers-ui-dox */
-.models-add-actions {
-  display: flex;
-  gap: 8px;
-  justify-content: flex-start;
-  margin: -2px 0 10px;
-}
-
-/* ── Expandable sections (Models tab: Add Composed / Discover) ──
+/* ── Expandable sections (Models tab: HF install / Add Composed / Add Merge /
+   Discover) ──
    Header row toggles a collapsible body (Alpine x-collapse). */
 .expand-section {
   background: var(--surface);
@@ -1657,25 +1650,8 @@ select option { background: var(--surface); }
 .compose-footer { display: flex; justify-content: flex-end; }
 
 /* ── HuggingFace direct-install card ─────────────────────── */
-.hf-install-card {
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: var(--r);
-  padding: 14px 16px;
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  margin-bottom: 10px;
-}
-
-.hf-install-title {
-  font-size: 12px;
-  font-weight: 700;
-  text-transform: uppercase;
-  letter-spacing: 0.06em;
-  color: var(--text-2);
-}
-
+/* HuggingFace install rows live inside the shared .expand-section card now;
+   only the inner row primitives remain here. */
 .hf-install-row {
   display: flex;
   gap: 8px;
@@ -1870,6 +1846,21 @@ select option { background: var(--surface); }
 /* ── Trained CFG null (y_embedding) provisioning — diffusers-ui-0p6 ────── */
 /* A quiet inset block under a SANA model card: status, then the affordance to
    obtain the sidecar (extraction is cheap, the full download is opt-in). */
+/* Quiet trained-CFG-null indicator (installed state). Details live in the
+   tooltip; the provisioning block below only renders when it's missing. */
+.null-chip {
+  font-size: 10px;
+  line-height: 1;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  color: var(--text-3);
+  background: transparent;
+  white-space: nowrap;
+  user-select: none;
+  cursor: help;
+}
+
 .model-row-null {
   margin-top: 4px;
   padding: 8px 10px;
@@ -1891,7 +1882,6 @@ select option { background: var(--surface); }
 }
 
 .null-mark { font-size: 13px; line-height: 1; flex-shrink: 0; }
-.null-ok .null-mark { color: #22c55e; }
 .null-missing .null-mark { color: #f59e0b; }
 .null-body { display: flex; flex-direction: column; gap: 6px; }
 .null-meta { font-size: 11px; color: var(--text-3); font-family: monospace; }
