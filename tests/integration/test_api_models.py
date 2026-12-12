@@ -243,6 +243,151 @@ async def test_patch_quantization_on_merge_rejected(client, tmp_path):
 
 
 # ---------------------------------------------------------------------------
+# Composed models (transformer override) — diffusers-ui-dox
+# ---------------------------------------------------------------------------
+
+def _make_override_sd(path, keys, prefix=""):
+    import torch
+    from safetensors.torch import save_file
+    save_file({f"{prefix}{k}": torch.randn(2, 4) for k in keys}, str(path))
+    return path
+
+
+async def _create_override(client, base_key, transformer_path, name="Composed X"):
+    return await client.post("/api/v2/models/override", json={
+        "name": name, "base_key": base_key, "transformer_path": str(transformer_path),
+    })
+
+
+@pytest.mark.asyncio
+async def test_create_override_happy(client, tmp_path):
+    d1 = make_fake_sana_dir(tmp_path, "base", ["a", "b"])
+    k1 = await _install_sana(client, d1, "Sana Base")
+    sd = _make_override_sd(tmp_path / "trained.safetensors", ["a", "b"])
+
+    resp = await _create_override(client, k1, sd)
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["name"] == "Composed X"
+    assert data["base"] == "sana"
+    assert data["source"] == str(d1)          # copied from the base entry
+    assert data["merge"] is None
+    assert data["transformer_override"] == str(sd)
+    assert data["override_missing"] is False
+    assert data["quantization"] is None
+
+    listing = await client.get("/api/v2/models/")
+    row = next(m for m in listing.json()["models"] if m["key"] == data["key"])
+    assert row["transformer_override"] == str(sd)
+    # The base row itself is untouched by the composition.
+    base_row = next(m for m in listing.json()["models"] if m["key"] == k1)
+    assert base_row["transformer_override"] is None
+    assert base_row["override_missing"] is False
+
+
+@pytest.mark.asyncio
+async def test_create_override_accepts_pipeline_prefixed_file(client, tmp_path):
+    d1 = make_fake_sana_dir(tmp_path, "base", ["a", "b"])
+    k1 = await _install_sana(client, d1, "Sana Base")
+    sd = _make_override_sd(tmp_path / "full.safetensors", ["a", "b"], prefix="transformer.")
+    assert (await _create_override(client, k1, sd)).status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_override_rejects_unknown_base_key(client, tmp_path):
+    sd = _make_override_sd(tmp_path / "trained.safetensors", ["a"])
+    resp = await _create_override(client, "no-such-key", sd)
+    assert resp.status_code == 400
+    assert "No model with key" in resp.json()["detail"]
+
+
+@pytest.mark.asyncio
+async def test_override_rejects_non_sana_base(client, tmp_path):
+    resp = await client.post(
+        "/api/v2/models/install?source=org/sd",
+        json={"name": "SD", "base": "sd-1", "source_type": "hf_repo_id"},
+    )
+    k = resp.json()["key"]
+    sd = _make_override_sd(tmp_path / "trained.safetensors", ["a"])
+    resp = await _create_override(client, k, sd)
+    assert resp.status_code == 400
+    assert "only SANA" in resp.json()["detail"]
+
+
+@pytest.mark.asyncio
+async def test_override_rejects_merge_base(client, tmp_path):
+    d1 = make_fake_sana_dir(tmp_path, "a", ["a", "b"])
+    d2 = make_fake_sana_dir(tmp_path, "b", ["a", "b"])
+    k1 = await _install_sana(client, d1, "Sana A")
+    k2 = await _install_sana(client, d2, "Sana B")
+    merge = await client.post(
+        "/api/v2/models/merge",
+        json={"name": "Blend", "components": [{"key": k1}, {"key": k2}]},
+    )
+    sd = _make_override_sd(tmp_path / "trained.safetensors", ["a", "b"])
+    resp = await _create_override(client, merge.json()["key"], sd)
+    assert resp.status_code == 400
+    assert "itself a merge" in resp.json()["detail"]
+
+
+@pytest.mark.asyncio
+async def test_override_rejects_missing_file(client, tmp_path):
+    d1 = make_fake_sana_dir(tmp_path, "base", ["a"])
+    k1 = await _install_sana(client, d1, "Sana Base")
+    resp = await _create_override(client, k1, tmp_path / "ghost.safetensors")
+    assert resp.status_code == 400
+    assert "not found" in resp.json()["detail"]
+
+
+@pytest.mark.asyncio
+async def test_override_rejects_wrong_extension(client, tmp_path):
+    d1 = make_fake_sana_dir(tmp_path, "base", ["a"])
+    k1 = await _install_sana(client, d1, "Sana Base")
+    ckpt = tmp_path / "trained.pt"
+    ckpt.write_bytes(b"nope")
+    resp = await _create_override(client, k1, ckpt)
+    assert resp.status_code == 400
+    assert ".safetensors" in resp.json()["detail"]
+
+
+@pytest.mark.asyncio
+async def test_override_rejects_key_mismatch(client, tmp_path):
+    d1 = make_fake_sana_dir(tmp_path, "base", ["a", "b"])
+    k1 = await _install_sana(client, d1, "Sana Base")
+    sd = _make_override_sd(tmp_path / "wrong.safetensors", ["a", "b", "c"])
+    resp = await _create_override(client, k1, sd)
+    assert resp.status_code == 400
+    assert "does not match" in resp.json()["detail"]
+
+
+@pytest.mark.asyncio
+async def test_patch_quantization_on_override_rejected(client, tmp_path):
+    d1 = make_fake_sana_dir(tmp_path, "base", ["a", "b"])
+    k1 = await _install_sana(client, d1, "Sana Base")
+    sd = _make_override_sd(tmp_path / "trained.safetensors", ["a", "b"])
+    created = await _create_override(client, k1, sd)
+    key = created.json()["key"]
+
+    resp = await client.patch(f"/api/v2/models/{key}", json={"quantization": "int8"})
+    assert resp.status_code == 400
+    assert "quantization" in resp.json()["detail"]
+
+
+@pytest.mark.asyncio
+async def test_override_missing_surfaces_in_list(client, tmp_path):
+    d1 = make_fake_sana_dir(tmp_path, "base", ["a", "b"])
+    k1 = await _install_sana(client, d1, "Sana Base")
+    sd = _make_override_sd(tmp_path / "trained.safetensors", ["a", "b"])
+    key = (await _create_override(client, k1, sd)).json()["key"]
+
+    sd.unlink()   # user moved/deleted the trained file after registration
+    row = next(m for m in (await client.get("/api/v2/models/")).json()["models"]
+               if m["key"] == key)
+    assert row["override_missing"] is True
+    assert row["transformer_override"] == str(sd)
+
+
+# ---------------------------------------------------------------------------
 # VAE tiling (per-model)
 # ---------------------------------------------------------------------------
 

@@ -13,7 +13,8 @@ class ModelNotFoundError(Exception):
 
 
 class ModelMergeError(ValueError):
-    """Raised when a merge specification is invalid.
+    """Raised when a merge or composed-model (transformer override)
+    specification is invalid.
 
     For structural errors (missing key, non-sana, nested merge, bad weight,
     too few components) `incompatible` is None and str(exc) is the message.
@@ -198,6 +199,50 @@ class ModelRegistry:
             quantization=None,
             use_compel=True,
             merge=[MergeComponent(key=comp.key, weight=weight) for comp, weight in zip(resolved, (w for _, w in components))],
+        )
+        return self.add(entry)
+
+    # ------------------------------------------------------------------
+    # Composed models (base pipeline + trained transformer file)
+    # ------------------------------------------------------------------
+
+    def validate_override_base(self, base: ModelEntry) -> None:
+        """Structural check that `base` can back a composed model (diffusers-ui-dox).
+
+        Same policy as merges: SANA only, and a merge entry cannot carry an
+        override (merge and transformer_override are mutually exclusive).
+        Raises ModelMergeError; no file access.
+        """
+        if base.base != "sana":
+            raise ModelMergeError(
+                f"{base.name!r} is a {base.base} model; only SANA models can be composed."
+            )
+        if base.merge is not None:
+            raise ModelMergeError(
+                f"{base.name!r} is itself a merge — a merge cannot carry a transformer override."
+            )
+
+    def register_override(self, name: str, base: ModelEntry, transformer_path: str) -> ModelEntry:
+        """Create and register a composed model: base pipeline + trained transformer.
+
+        The base entry's settings are COPIED onto the new entry (same pattern as
+        add_merge taking the first component's source), so deleting the base from
+        the registry afterwards does not orphan the composed model. Quantization
+        is never copied: a plain fp state dict cannot load into a
+        bitsandbytes-quantized module, so composed entries load unquantized.
+        """
+        self.validate_override_base(base)
+        entry = ModelEntry(
+            key=str(uuid.uuid4()),
+            name=name,
+            base=base.base,
+            source=base.source,
+            source_type=base.source_type,
+            hf_api_key=base.hf_api_key,
+            quantization=None,
+            vae_tiling=base.vae_tiling,
+            use_compel=base.use_compel,
+            transformer_override=transformer_path,
         )
         return self.add(entry)
 

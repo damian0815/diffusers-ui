@@ -1435,6 +1435,11 @@
               x-text="models.length ? `${models.length} registered` : 'No models registered'"></span>
       </div>
       <div class="fs-header-actions">
+        <button class="btn-secondary" @click="openOverrideModal()"
+                :disabled="sanaBaseModels().length < 1"
+                title="Compose a registered SANA base with a trained transformer .safetensors — combined in memory, nothing copied on disk">
+          ⧉ Add Composed
+        </button>
         <button class="btn-secondary" @click="openMergeModal()"
                 :disabled="models.filter(m => m.base === 'sana' && !m.merge).length < 2">
           ⛓ Add Merge
@@ -1570,9 +1575,11 @@
 
         <!-- Installed model rows -->
         <template x-for="m in models" :key="m.key">
-          <div class="model-row" :class="{'has-warning': m.files_missing}">
+          <div class="model-row" :class="{'has-warning': m.files_missing || m.override_missing}">
             <div class="model-row-header">
               <span x-show="m.files_missing" class="model-warning" title="Files not found at the registered path">⚠</span>
+              <span x-show="m.override_missing" class="model-warning"
+                    title="Trained transformer file not found — loading this model will fail">⚠</span>
               <span x-show="modelEditingKey !== m.key"
                     class="model-row-name" x-text="m.name"></span>
               <input x-show="modelEditingKey === m.key"
@@ -1599,11 +1606,14 @@
             <div class="model-row-meta">
               <span class="model-base-badge" x-text="baseLabel(m.base)"></span>
               <span class="model-base-badge merge-badge" x-show="m.merge">merge</span>
+              <span class="model-base-badge merge-badge" x-show="m.transformer_override">custom transformer</span>
               <span class="model-row-source" x-show="!m.merge" x-text="m.source"></span>
               <span class="model-row-source" x-show="m.merge"
                     x-text="(m.merge || []).map(c => `${c.name} (${c.weight})`).join('  +  ')"></span>
+              <span class="model-row-source" x-show="m.transformer_override"
+                    x-text="`trained transformer: ${(m.transformer_override || '').split('/').pop()}`"></span>
             </div>
-            <div class="model-row-quant" x-show="!m.merge">
+            <div class="model-row-quant" x-show="!m.merge && !m.transformer_override">
               <label class="field-label" style="margin:0;font-size:11px"
                      x-show="baseCapabilities(m.base).quantization">Quantization</label>
               <select class="quant-select"
@@ -1642,6 +1652,28 @@
                 Merged model — quantization not applicable
               </span>
               <span class="model-row-quant-sep"></span>
+              <label class="checkbox-label" title="Encode prompts with Compel (weighted syntax)"
+                     x-show="baseCapabilities(m.base).compel">
+                <input type="checkbox" :checked="!!m.use_compel"
+                       :disabled="useCompelPendingKey === m.key"
+                       @change="setModelUseCompel(m.key, $event.target.checked)">
+                <span>Compel</span>
+              </label>
+              <span class="spinner" x-show="useCompelPendingKey === m.key" aria-label="Saving"></span>
+            </div>
+            <div class="model-row-quant" x-show="m.transformer_override">
+              <span class="hint" style="margin:0;font-size:11px">
+                Composed model — quantization not applicable
+              </span>
+              <span class="model-row-quant-sep"></span>
+              <label class="checkbox-label" title="Decode latents in tiles to reduce VRAM (applied on next load)">
+                <input type="checkbox"
+                       :checked="!!m.vae_tiling"
+                       :disabled="vaeTilingPendingKey === m.key"
+                       @change="setModelVaeTiling(m.key, $event.target.checked)">
+                <span>VAE Tiling</span>
+              </label>
+              <span class="spinner" x-show="vaeTilingPendingKey === m.key" aria-label="Saving"></span>
               <label class="checkbox-label" title="Encode prompts with Compel (weighted syntax)"
                      x-show="baseCapabilities(m.base).compel">
                 <input type="checkbox" :checked="!!m.use_compel"
@@ -1771,6 +1803,72 @@
                              || !mergeModal.name.trim()"
                   @click="addMerge()">
             <span x-text="mergeModal.pending ? 'Checking…' : 'Create Merge'"></span>
+          </button>
+        </div>
+
+      </div>
+    </div>
+
+    <!-- ── Composed model modal (base SANA + trained transformer, diffusers-ui-dox) ── -->
+    <div class="modal-backdrop"
+         style="display: none;"
+         x-show="overrideModal.open"
+         x-transition.opacity
+         @click.self="overrideModal.open = false">
+      <div class="modal-box"
+           x-show="overrideModal.open"
+           x-transition
+           style="max-width: 560px;">
+
+        <div class="modal-header">
+          <span class="modal-title">Add Composed Model (SANA)</span>
+          <button class="info-close-btn" @click="overrideModal.open = false">&times;</button>
+        </div>
+
+        <div class="modal-body">
+          <label class="field-label">Model name</label>
+          <input type="text" x-model="overrideModal.name"
+                 placeholder="e.g. My SANA Fine-tune">
+
+          <label class="field-label" style="margin-top:12px">Base pipeline</label>
+          <div style="display:flex; flex-direction:column; gap:6px; max-height:200px; overflow-y:auto;">
+            <template x-for="m in sanaBaseModels()" :key="m.key">
+              <label class="checkbox-label">
+                <input type="radio" name="override-base-radio" :value="m.key"
+                       x-model="overrideModal.baseKey">
+                <span x-text="m.name"></span>
+              </label>
+            </template>
+          </div>
+          <p class="hint" x-show="sanaBaseModels().length === 0" style="margin-top:8px">
+            No SANA models registered. Install a SANA model first.
+          </p>
+
+          <label class="field-label" style="margin-top:12px">Trained transformer file</label>
+          <input type="text" x-model="overrideModal.transformerPath"
+                 @input="overrideModal.error = ''"
+                 placeholder="/absolute/path/to/diffusion_pytorch_model.safetensors">
+          <p class="hint" style="margin-top:4px">
+            A full SanaTransformer2DModel state dict (.safetensors, optionally
+            with “transformer.”-prefixed keys). Combined with the base pipeline
+            in memory at load — no files are copied or linked.
+          </p>
+
+          <!-- Inline red error for backend validation failures (400) -->
+          <p class="merge-row-warning" x-show="overrideModal.error" x-text="overrideModal.error"></p>
+        </div>
+
+        <div class="modal-footer">
+          <button class="btn-secondary"
+                  :disabled="overrideModal.pending"
+                  @click="overrideModal.open = false">Cancel</button>
+          <button class="btn-primary"
+                  :disabled="overrideModal.pending
+                             || !overrideModal.name.trim()
+                             || !overrideModal.baseKey
+                             || !overrideModal.transformerPath.trim()"
+                  @click="addOverride()">
+            <span x-text="overrideModal.pending ? 'Checking…' : 'Create Composed Model'"></span>
           </button>
         </div>
 

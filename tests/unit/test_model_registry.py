@@ -244,3 +244,77 @@ def test_merge_rejects_non_positive_weight(registry, bad_weight):
     with pytest.raises(ModelMergeError, match="positive"):
         registry.add_merge("Blend", [("k1", 1.0), ("k2", bad_weight)])
 
+
+# ---------------------------------------------------------------------------
+# Composed model tests (transformer_override) — diffusers-ui-dox
+# ---------------------------------------------------------------------------
+
+def test_transformer_override_defaults_to_none(registry):
+    entry = registry.add(make_sana_entry("k1", "A"))
+    assert entry.transformer_override is None
+
+
+def test_legacy_models_json_without_override_field_loads(tmp_path):
+    """An old models.json (no transformer_override key) must round-trip."""
+    import json
+    path = tmp_path / "models.json"
+    path.write_text(json.dumps({"k1": {
+        "key": "k1", "name": "Legacy", "base": "sana",
+        "source": "org/sana", "source_type": "hf_repo_id",
+    }}))
+    r = ModelRegistry(path)
+    assert r.get("k1").transformer_override is None
+    r.add(make_sana_entry("k2", "New"))          # write-back keeps the old entry
+    assert ModelRegistry(path).get("k1").transformer_override is None
+
+
+def test_register_override_copies_base_entry(registry):
+    base = registry.add(ModelEntry(key="k1", name="Sana Base", base="sana",
+                                   source="/models/sana", source_type="local_path",
+                                   hf_api_key="tok", vae_tiling=True, use_compel=False))
+    composed = registry.register_override("My Fine-tune", base, "/w/trained.safetensors")
+    assert composed.key != base.key
+    assert composed.name == "My Fine-tune"
+    assert composed.base == "sana"
+    assert composed.source == "/models/sana"
+    assert composed.source_type == "local_path"
+    assert composed.hf_api_key == "tok"
+    assert composed.vae_tiling is True
+    assert composed.use_compel is False
+    assert composed.quantization is None          # never copied (incompatible)
+    assert composed.merge is None
+    assert composed.transformer_override == "/w/trained.safetensors"
+    assert registry.get(composed.key) is composed
+
+
+def test_register_override_survives_base_deletion(registry):
+    base = registry.add(make_sana_entry("k1", "A"))
+    composed = registry.register_override("C", base, "/x.safetensors")
+    registry.delete("k1")
+    assert registry.get(composed.key).transformer_override == "/x.safetensors"
+
+
+def test_register_override_rejects_non_sana(registry):
+    other = registry.add(make_entry("k2", "SD", base="sd-1"))
+    with pytest.raises(ModelMergeError, match="only SANA"):
+        registry.register_override("C", other, "/x.safetensors")
+
+
+def test_register_override_rejects_merge_base(registry):
+    k1 = registry.add(make_sana_entry("k1", "A"))
+    k2 = registry.add(make_sana_entry("k2", "B"))
+    merged = registry.add_merge("Blend", [(k1.key, 1.0), (k2.key, 1.0)])
+    with pytest.raises(ModelMergeError, match="itself a merge"):
+        registry.register_override("C", merged, "/x.safetensors")
+
+
+def test_override_persists_across_instances(tmp_path):
+    path = tmp_path / "models.json"
+    r1 = ModelRegistry(path)
+    base = r1.add(make_sana_entry("k1", "A"))
+    composed = r1.register_override("C", base, "/x.safetensors")
+    r2 = ModelRegistry(path)
+    restored = r2.get(composed.key)
+    assert restored.transformer_override == "/x.safetensors"
+    assert restored.merge is None
+

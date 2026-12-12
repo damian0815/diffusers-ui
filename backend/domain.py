@@ -186,6 +186,10 @@ class ModelEntry:
     vae_tiling: bool = False             # enable VAE tiling on load (lower VRAM)
     use_compel: bool = True    # encode prompts via Compel (weighted syntax, long prompts)
     merge: list[MergeComponent] | None = None   # present only on merge entries
+    # Composed models (diffusers-ui-dox): absolute path to a .safetensors holding
+    # a SanaTransformer2DModel state dict that PipelineLoader swaps into the base
+    # pipeline's transformer at load time. Mutually exclusive with `merge`.
+    transformer_override: str | None = None
     kind: str = "model"                  # 'model' or 'lora' (scan candidates only)
 
     def __post_init__(self) -> None:

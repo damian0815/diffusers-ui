@@ -12,7 +12,7 @@ from backend.model_registry.registry import (
     ModelMergeError,
     QuantizationNotSupportedError,
 )
-from backend.model_registry.loader import validate_merge_components
+from backend.model_registry.loader import validate_merge_components, validate_transformer_override
 from backend.model_registry.scanner import scan_hf_cache, scan_local_dir
 
 router = APIRouter(prefix="/api/v2/models", tags=["models"])
@@ -44,6 +44,13 @@ class MergeComponentBody(BaseModel):
 class MergeBody(BaseModel):
     name: str
     components: list[MergeComponentBody]
+
+
+class OverrideBody(BaseModel):
+    """Create a composed model: registered SANA base + trained transformer file."""
+    name: str
+    base_key: str
+    transformer_path: str
 
 
 @router.get("/")
@@ -191,6 +198,30 @@ async def create_merge(body: MergeBody, request: Request):
     return _entry_to_dict(entry, registry)
 
 
+@router.post("/override")
+async def create_override(body: OverrideBody, request: Request):
+    """Register a composed model: base SANA pipeline + trained transformer file.
+
+    Nothing is copied or linked on disk — PipelineLoader.load() swaps the
+    override weights into the base pipeline's transformer at load time.
+    Validates the override's key set against the base transformer at
+    definition time (the file check may touch HF snapshots, so it runs in a
+    thread — same pattern as /merge). On failure returns 400 with a plain
+    string detail.
+    """
+    registry = request.app.state.registry
+    base = registry.get(body.base_key)
+    if base is None:
+        raise HTTPException(status_code=400, detail=f"No model with key {body.base_key!r}.")
+    try:
+        registry.validate_override_base(base)
+        await asyncio.to_thread(validate_transformer_override, base, body.transformer_path)
+    except ModelMergeError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    entry = registry.register_override(body.name, base, body.transformer_path)
+    return _entry_to_dict(entry, registry)
+
+
 @router.post("/install")
 async def install_model(source: str, body: InstallBody, request: Request):
     """Register a new model in the registry."""
@@ -223,6 +254,13 @@ async def update_model(key: str, body: UpdateBody, request: Request):
             raise ModelNotFoundError(f"No model with key {key!r}")
         if body.quantization is not None and entry.merge is not None:
             raise HTTPException(status_code=400, detail="Merge models do not support quantization.")
+        if body.quantization is not None and entry.transformer_override:
+            # Composed model (diffusers-ui-dox): a plain fp state dict cannot be
+            # loaded into a bitsandbytes-quantized transformer module.
+            raise HTTPException(
+                status_code=400,
+                detail="Composed models (custom transformer) do not support quantization.",
+            )
         if body.name is not None:
             entry = registry.rename(key, body.name)
         if body.quantization is not None or (
@@ -302,10 +340,13 @@ async def unload_model_cache(request: Request):
 
 
 def _entry_to_dict(entry: ModelEntry, registry) -> dict:
+    from pathlib import Path
     files_missing = False
     if entry.merge is None and entry.source_type == "local_path":
-        from pathlib import Path
         files_missing = not Path(entry.source).exists()
+    # Composed models keep their own missing-file flag (diffusers-ui-dox) —
+    # deliberately separate from files_missing, which describes the base dir.
+    override_missing = bool(entry.transformer_override) and not Path(entry.transformer_override).exists()
     return {
         "key": entry.key,
         "name": entry.name,
@@ -319,6 +360,8 @@ def _entry_to_dict(entry: ModelEntry, registry) -> dict:
         "vae_tiling": entry.vae_tiling,
         "use_compel": entry.use_compel,
         "files_missing": files_missing,
+        "transformer_override": entry.transformer_override,
+        "override_missing": override_missing,
         "merge": (
             [
                 {

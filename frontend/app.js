@@ -123,6 +123,7 @@ function app() {
     autoSelectLatest: true,
     mergeModal: { open: false, name: '', components: [], pending: false },
     // components: [{ key, name, selected: false, weight: 1.0, warning: null }, ...]
+    overrideModal: { open: false, name: '', baseKey: '', transformerPath: '', error: '', pending: false },
 
     // ---- Img2img state ----
     sourceImage: null,          // null | {name, url, width, height}
@@ -1921,6 +1922,57 @@ function app() {
         this._setError(`Merge failed: ${e.message}`);
       } finally {
         this.mergeModal.pending = false;
+      }
+    },
+
+    // ----------------------------------------------------------------
+    // Composed models (base SANA + trained transformer override)
+    // ----------------------------------------------------------------
+
+    sanaBaseModels() {
+      // Same candidate rule as the merge modal's base list: plain SANA entries.
+      return this.models.filter(m => m.base === 'sana' && !m.merge);
+    },
+
+    openOverrideModal() {
+      this.overrideModal = {
+        open: true, name: '', baseKey: '', transformerPath: '',
+        error: '', pending: false,
+      };
+    },
+
+    async addOverride() {
+      const modal = this.overrideModal;
+      if (!modal.name.trim() || !modal.baseKey || !modal.transformerPath.trim()) {
+        modal.error = 'A composed model needs a name, a base model and a trained transformer file.';
+        return;
+      }
+      modal.error = '';
+      modal.pending = true;                       // disables OK and Cancel
+      try {
+        const resp = await fetch('/api/v2/models/override', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            name: modal.name.trim(),
+            base_key: modal.baseKey,
+            transformer_path: modal.transformerPath.trim(),
+          }),
+        });
+        if (!resp.ok) {
+          // Show the backend's validation reason in the modal, keep it open.
+          const err = await resp.json().catch(() => null);
+          const detail = err && err.detail;
+          modal.error = typeof detail === 'string' ? detail
+                        : (detail?.message || `Could not create composed model (HTTP ${resp.status})`);
+          return;   // finally still resets pending; user can correct or cancel
+        }
+        modal.open = false;
+        await this.loadModels();
+      } catch (e) {
+        this._setError(`Compose failed: ${e.message}`);
+      } finally {
+        modal.pending = false;
       }
     },
 

@@ -796,6 +796,39 @@ Merge models:
 - cannot be used as components of another merge
 - are listed in `GET /` with a populated `merge` field
 
+### `POST /override`
+
+Register a **composed model**: a registered SANA base model plus a trained
+transformer `.safetensors` file. Nothing is copied or linked on disk —
+`PipelineLoader.load()` loads the base pipeline normally, then swaps the
+trained state dict into `pipeline.transformer` in memory (the degenerate
+single-file case of a merge). The base entry's settings (`source`,
+`source_type`, `hf_api_key`, `vae_tiling`, `use_compel`) are copied onto the
+new entry, so deleting the base afterwards does not break the composed model.
+
+**Body**
+```json
+{
+  "name": "My SANA Fine-tune",
+  "base_key": "registered-sana-model-key",
+  "transformer_path": "/absolute/path/to/diffusion_pytorch_model.safetensors"
+}
+```
+
+`transformer_path` may hold bare transformer keys or full pipeline-style
+keys (all prefixed with `transformer.` — the prefix is stripped at load).
+
+**Validation (definition time)** → **400** with a plain-string `detail` when:
+- `base_key` is unknown, the base is not SANA, or the base is itself a merge
+- the file does not exist or is not a `.safetensors`
+- the file's (prefix-normalized) key set differs from the base pipeline's
+  transformer key set (union across shards)
+
+Composed entries:
+- have `quantization` forced to `null` (PATCH to set one → **400**)
+- are listed in `GET /` / returned with `transformer_override` (path or null)
+  and `override_missing` (`true` when the file has since been moved/deleted)
+
 ### `GET /loaded`
 
 Return the key of the currently loaded model pipeline.

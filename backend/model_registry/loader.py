@@ -69,6 +69,10 @@ class PipelineLoader:
                 self._pipeline = _load_merge_pipeline(entry, self._registry)
             elif spec.loader_kind == "sana":
                 self._pipeline = _load_sana_pipeline(entry)
+                if entry.transformer_override:
+                    # Composed model (diffusers-ui-dox): swap the trained
+                    # transformer weights in memory; nothing is written to disk.
+                    _apply_transformer_override(self._pipeline, entry)
             elif spec.loader_kind == "modern":
                 self._pipeline = _load_modern_pipeline(entry, spec)
             else:
@@ -770,6 +774,25 @@ def _close_safetensors_handles(handles) -> None:
             close()
 
 
+def _transformer_key_set(entry: ModelEntry) -> set:
+    """Union of a model's transformer weight keys across safetensors shards.
+
+    Shared by the merge architecture check and the composed-model override
+    validation (diffusers-ui-dox) so the safetensors key-set pattern lives in
+    exactly one place. May touch HF snapshots — call from a thread.
+    """
+    from safetensors import safe_open
+
+    handles = [
+        safe_open(str(p), framework="pt", device="cpu")
+        for p in _resolve_transformer_sd_paths(entry)
+    ]
+    try:
+        return set().union(*(set(h.keys()) for h in handles))
+    finally:
+        _close_safetensors_handles(handles)
+
+
 def validate_merge_components(components: list[ModelEntry]) -> None:
     """Architecture pre-check: all components must expose the SAME key set.
 
@@ -779,23 +802,12 @@ def validate_merge_components(components: list[ModelEntry]) -> None:
     weights on first use).
     """
     from backend.model_registry.registry import ModelMergeError
-    from safetensors import safe_open
-
-    def _key_set(entry: ModelEntry) -> set:
-        handles = [
-            safe_open(str(p), framework="pt", device="cpu")
-            for p in _resolve_transformer_sd_paths(entry)
-        ]
-        try:
-            return set().union(*(set(h.keys()) for h in handles))
-        finally:
-            _close_safetensors_handles(handles)
 
     base = components[0]
-    base_keys = _key_set(base)
+    base_keys = _transformer_key_set(base)
     incompatible: dict[str, str] = {}
     for comp in components[1:]:
-        keys = _key_set(comp)
+        keys = _transformer_key_set(comp)
         if keys != base_keys:
             incompatible[comp.key] = (
                 f"'{comp.name}' has a different architecture to the base model "
@@ -897,5 +909,117 @@ def _load_merge_pipeline(entry: ModelEntry, registry) -> object:
         del merged_sd                                 # free the CPU RAM merge buffer
 
     return pipeline
+
+
+# ---------------------------------------------------------------------------
+# Composed models: base SANA pipeline + trained transformer override
+# (diffusers-ui-dox)
+# ---------------------------------------------------------------------------
+
+# Pipeline-style checkpoints save the transformer tensors under this prefix;
+# bare checkpoints (transformer/diffusion_pytorch_model.safetensors content)
+# have no prefix. One constant for both validate and apply.
+_PIPELINE_KEY_PREFIX = "transformer."
+
+
+def _strip_pipeline_prefix(keys: set) -> set:
+    """Normalize a state-dict key set: drop ``transformer.`` if ALL keys carry it."""
+    if keys and all(k.startswith(_PIPELINE_KEY_PREFIX) for k in keys):
+        return {k[len(_PIPELINE_KEY_PREFIX):] for k in keys}
+    return keys
+
+
+def validate_transformer_override(base_entry: ModelEntry, transformer_path: str) -> None:
+    """Creation-time architecture check for a composed model (diffusers-ui-dox).
+
+    The override file must be an existing .safetensors whose (prefix-normalized)
+    key set equals the base pipeline's transformer key set (union across shards)
+    — the same comparison validate_merge_components runs between components, so
+    an incompatible fine-tune fails at registration, not at generation time.
+    May read HF snapshots; call it from a thread. Raises ModelMergeError (a
+    ValueError) with a human-readable message; the API maps it to HTTP 400.
+    """
+    from safetensors import safe_open
+    from backend.model_registry.registry import ModelMergeError
+
+    path = Path(transformer_path)
+    if not path.is_file():
+        raise ModelMergeError(f"Trained transformer file not found: {transformer_path!r}")
+    if path.suffix.lower() != ".safetensors":
+        raise ModelMergeError(
+            f"Trained transformer file must be a .safetensors state dict "
+            f"(got {path.suffix or 'no extension'!r}): {transformer_path!r}"
+        )
+
+    with safe_open(str(path), framework="pt", device="cpu") as handle:
+        override_keys = _strip_pipeline_prefix(set(handle.keys()))
+    base_keys = _transformer_key_set(base_entry)
+    if override_keys != base_keys:
+        raise ModelMergeError(
+            f"'{path.name}' does not match the transformer architecture of "
+            f"{base_entry.name!r} ({len(override_keys)} weight keys vs "
+            f"{len(base_keys)} in the base). The file must hold the full "
+            f"SanaTransformer2DModel state dict — LoRA and partial "
+            f"checkpoints are not supported here."
+        )
+
+
+def _apply_transformer_override(pipeline, entry: ModelEntry) -> None:
+    """Swap a loaded SANA pipeline's transformer weights for the override file.
+
+    The trained file supplies the WEIGHTS; the base pipeline directory supplies
+    the architecture (transformer/config.json), text encoder, VAE and scheduler
+    — the in-memory equivalent of the manual cp -al + hardlink workflow.
+    ``load_state_dict`` copies via ``param.copy_``, which casts (an fp32
+    checkpoint lands in the bf16 module) into already-device-placed params, so
+    no dtype/device handling is needed here.
+    """
+    from safetensors.torch import load_file
+
+    path = Path(entry.transformer_override)
+    state_dict = load_file(str(path))
+    if all(k.startswith(_PIPELINE_KEY_PREFIX) for k in state_dict):
+        state_dict = {k[len(_PIPELINE_KEY_PREFIX):]: v for k, v in state_dict.items()}
+    try:
+        pipeline.transformer.load_state_dict(state_dict, strict=True)
+    except RuntimeError as exc:
+        raise PipelineLoadError(
+            _override_mismatch_message(entry, path, pipeline.transformer, state_dict, exc)
+        ) from exc
+    logging.info("Composed model %r: transformer weights replaced from %s",
+                 entry.name, path)
+
+
+def _override_mismatch_message(entry: ModelEntry, path: Path, transformer,
+                               state_dict: dict, exc: RuntimeError) -> str:
+    """Actionable PipelineLoadError text for a failed override swap.
+
+    Names the model and file and quantifies the key-set delta, previewing only
+    the first few keys each way (a real transformer has thousands of keys).
+    """
+    model_keys = set(transformer.state_dict().keys())
+    sd_keys = set(state_dict.keys())
+    missing = sorted(model_keys - sd_keys)        # expected, absent from file
+    unexpected = sorted(sd_keys - model_keys)     # in file, not in the module
+
+    def preview(keys: list[str]) -> str:
+        head = ", ".join(keys[:10])
+        return head + (", …" if len(keys) > 10 else "")
+
+    parts = []
+    if missing:
+        parts.append(f"{len(missing)} missing key(s) [{preview(missing)}]")
+    if unexpected:
+        parts.append(f"{len(unexpected)} unexpected key(s) [{preview(unexpected)}]")
+    if not parts:
+        # Same key set but e.g. a shape mismatch — surface the loader's own words.
+        return (
+            f"Transformer override of model {entry.name!r} failed to load from "
+            f"{path}: {str(exc)[:500]}"
+        )
+    return (
+        f"Transformer override of model {entry.name!r} does not match the base "
+        f"architecture ({', '.join(parts)}). File: {path}"
+    )
 
 
