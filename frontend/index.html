@@ -13,7 +13,7 @@
   <script src="/persist.js" defer></script>
   <script src="/boardDropdown.js" defer></script>
   <script src="/vendor/alpine.min.js" defer></script>
-  <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/style.css?v=2">
 </head>
 <body x-data="app()" x-on:select-image.window="selectImageFromEvent($event)">
 
@@ -933,7 +933,7 @@
             <button class="info-close-btn" @click="closeRegenerateModal()">&times;</button>
           </div>
 
-          <div class="modal-body" style="padding: 16px 20px;">
+          <div class="modal-body">
             <!-- Progress bar (shown during enqueuing) -->
             <div x-show="regenModal._progress" style="margin-bottom: 12px;">
               <div style="background: var(--border); border-radius: 4px; height: 6px; overflow: hidden;">
@@ -964,7 +964,7 @@
             </div>
           </div>
 
-          <div class="modal-footer" style="padding: 12px 20px; border-top: 1px solid #e5e7eb;">
+          <div class="modal-footer">
             <button class="btn-secondary" @click="closeRegenerateModal()">Cancel</button>
             <button class="btn-primary"
                     :disabled="!regenModal.selectedModelKey || regenModal._enqueuing"

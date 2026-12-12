@@ -1576,6 +1576,9 @@ select option { background: var(--surface); }
   cursor: pointer;
   text-align: left;
   color: var(--text);
+  appearance: none;
+  -webkit-appearance: none;
+  font-family: inherit;
 }
 .expand-header:hover { background: var(--surface-2); }
 .expand-title {
@@ -2013,24 +2016,28 @@ select option { background: var(--surface); }
 /* Modal Overlay Background */
 .modal-backdrop {
   position: fixed;
-  top: 0;
-  left: 0;
+  inset: 0;
   width: 100vw;
   height: 100vh;
-  background-color: rgba(0, 0, 0, 0.5); /* Semi-transparent black dimming */
+  background-color: rgba(0, 0, 0, 0.6);   /* dim the dark page behind */
   display: flex;
   align-items: center;
   justify-content: center;
+  padding: 24px;                          /* breathing room at small viewports */
   z-index: 9999;
 }
 
-/* Modal Container */
+/* Modal Container — dark design system (was a light-theme straggler:
+   hardcoded white box, no body/footer padding) */
 .modal-box {
-  background: #ffffff;
-  border-radius: 8px;
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--border-2);
+  border-radius: var(--r-lg);
   width: 100%;
   max-width: 420px;
-  box-shadow: 0 10px 25px rgba(0, 0, 0, 0.2);
+  max-height: calc(100vh - 48px);
+  box-shadow: 0 20px 60px rgba(0, 0, 0, 0.55);
   display: flex;
   flex-direction: column;
   overflow: hidden;
@@ -2042,14 +2049,38 @@ select option { background: var(--surface); }
   display: flex;
   justify-content: space-between;
   align-items: center;
-  padding: 16px 20px;
-  border-bottom: 1px solid #e5e7eb;
+  gap: 12px;
+  padding: 14px 18px;
+  border-bottom: 1px solid var(--border);
+  flex: 0 0 auto;
 }
 
 .modal-title {
-  font-size: 1.125rem;
-  font-weight: 600;
-  color: #111827;
+  font-size: 13px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--text);
+}
+
+/* Body / footer — the markup always used these, but no rules existed,
+   so content sat flush against the edges */
+.modal-body {
+  padding: 16px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  overflow-y: auto;
+}
+
+.modal-footer {
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 8px;
+  padding: 12px 18px;
+  border-top: 1px solid var(--border);
+  flex: 0 0 auto;
 }
 
 /* ── Crop modal ─────────────────────────────────────────── */
