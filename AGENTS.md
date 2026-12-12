@@ -4,7 +4,7 @@
 
 Do not download large model files here. Instead use the remote GPU at
 
-`ssh -S /tmp/ed_gpu_ssh/ssh.sock -o BatchMode=yes root@121.123.61.16`
+`ssh -S /tmp/ed_gpu_ssh/ssh.sock -o BatchMode=yes 83.195.111.70`
 
 Check for contention (nvidia-smi or a torch lib call) before launching memory heavy processes.
 
