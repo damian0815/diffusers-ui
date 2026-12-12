@@ -1549,6 +1549,15 @@ select option { background: var(--surface); }
 }
 .models-discover-bar input { flex: 1; }
 
+/* SANA composition action row (Add Composed / Add Merge), directly under the
+   HuggingFace install card — diffusers-ui-dox */
+.models-add-actions {
+  display: flex;
+  gap: 8px;
+  justify-content: flex-start;
+  margin: -2px 0 10px;
+}
+
 /* ── HuggingFace direct-install card ─────────────────────── */
 .hf-install-card {
   background: var(--surface);

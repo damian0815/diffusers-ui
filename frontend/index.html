@@ -1434,17 +1434,6 @@
         <span class="fs-subtitle"
               x-text="models.length ? `${models.length} registered` : 'No models registered'"></span>
       </div>
-      <div class="fs-header-actions">
-        <button class="btn-secondary" @click="openOverrideModal()"
-                :disabled="sanaBaseModels().length < 1"
-                title="Compose a registered SANA base with a trained transformer .safetensors — combined in memory, nothing copied on disk">
-          ⧉ Add Composed
-        </button>
-        <button class="btn-secondary" @click="openMergeModal()"
-                :disabled="models.filter(m => m.base === 'sana' && !m.merge).length < 2">
-          ⛓ Add Merge
-        </button>
-      </div>
     </div>
 
     <div class="fs-body">
@@ -1517,6 +1506,19 @@
             After adding, the model card offers to fetch the trained CFG null
             (y_embedding) — extracted by range-read, ~3 MB, not the whole checkpoint.
           </p>
+        </div>
+
+        <!-- ── SANA composition actions (diffusers-ui-dox + merges) ── -->
+        <div class="models-add-actions">
+          <button class="btn-secondary" @click="openOverrideModal()"
+                  :disabled="sanaBaseModels().length < 1"
+                  title="Compose a registered SANA base with a trained transformer .safetensors — combined in memory, nothing copied on disk">
+            ⧉ Add Composed
+          </button>
+          <button class="btn-secondary" @click="openMergeModal()"
+                  :disabled="models.filter(m => m.base === 'sana' && !m.merge).length < 2">
+            ⛓ Add Merge
+          </button>
         </div>
 
         <!-- ── Discover bar ── -->
