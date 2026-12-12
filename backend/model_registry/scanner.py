@@ -9,6 +9,53 @@ from backend.model_registry.bases import BASE_SPECS
 
 LORA_WEIGHTS_FILENAME = "pytorch_lora_weights.safetensors"
 
+# Directories never worth descending into when hunting for training
+# checkpoints (Add Composed file picker, diffusers-ui-dox).
+_FILE_SCAN_SKIP_DIRS = {"__pycache__", "node_modules"}
+
+# Cap for find_safetensors_files() results (newest files are kept).
+MAX_SAFETENSORS_RESULTS = 400
+
+
+def find_safetensors_files(root: Path) -> tuple[list[dict], bool]:
+    """Recursive ``.safetensors`` file listing for the Add Composed picker.
+
+    Returns ``(files, truncated)``. Each file dict has: name, path, dir,
+    size_bytes, mtime (ISO 8601 UTC), and kind — a cheap *name* heuristic
+    ('lora' for the diffusers marker file, else 'checkpoint'); the real
+    architecture check stays at /override time. Hidden directories and noise
+    (``_FILE_SCAN_SKIP_DIRS``) are pruned; results are newest-first and capped
+    at ``MAX_SAFETENSORS_RESULTS``. Registry de-duplication (files already used
+    as a composed model's override) is the API layer's job. Pure filesystem —
+    call from a thread on big trees.
+    """
+    from datetime import datetime, timezone
+
+    results: list[dict] = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames
+                             if not d.startswith(".") and d not in _FILE_SCAN_SKIP_DIRS)
+        for fname in filenames:
+            if not fname.lower().endswith(".safetensors"):
+                continue
+            fp = Path(dirpath) / fname
+            try:
+                st = fp.stat()
+            except OSError:
+                continue  # vanished between walk and stat, or unreadable
+            results.append({
+                "name": fname,
+                "path": str(fp),
+                "dir": str(fp.parent),
+                "size_bytes": st.st_size,
+                "mtime": datetime.fromtimestamp(st.st_mtime, timezone.utc).isoformat(),
+                "kind": "lora" if fname == LORA_WEIGHTS_FILENAME else "checkpoint",
+            })
+
+    results.sort(key=lambda f: f["mtime"], reverse=True)
+    truncated = len(results) > MAX_SAFETENSORS_RESULTS
+    return results[:MAX_SAFETENSORS_RESULTS], truncated
+
 
 def scan_hf_cache() -> list[ModelEntry]:
     """

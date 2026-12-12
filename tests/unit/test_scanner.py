@@ -3,6 +3,8 @@ import json
 from pathlib import Path
 from backend.model_registry.scanner import (
     scan_local_dir,
+    find_safetensors_files,
+    MAX_SAFETENSORS_RESULTS,
     _looks_like_pipeline,
     _detect_base,
     _guess_base_from_name,
@@ -265,3 +267,70 @@ def test_scan_local_dir_openmoss_candidate(tmp_path):
     assert cand.base == "openmoss"
     assert cand.kind == "model"
     assert cand.source_type == "local_path"
+
+
+# ---------------------------------------------------------------------------
+# find_safetensors_files (Add Composed picker) — diffusers-ui-dox
+# ---------------------------------------------------------------------------
+
+def _touch_safetensors(path: Path, age_s: float = 0.0):
+    """Minimal valid safetensors file, optionally back-dated."""
+    import os
+    import time
+    from safetensors.torch import save_file
+    import torch
+    path.parent.mkdir(parents=True, exist_ok=True)
+    save_file({"w": torch.randn(2, 4)}, str(path))
+    if age_s:
+        t = time.time() - age_s
+        os.utime(path, (t, t))
+
+
+def test_find_safetensors_files_recursive(tmp_path):
+    _touch_safetensors(tmp_path / "run1" / "diffusion_pytorch_model.safetensors")
+    _touch_safetensors(tmp_path / "run1" / "ckpts" / "ep100.safetensors")
+    (tmp_path / "run1" / "notes.txt").write_text("x")          # not safetensors
+    files, truncated = find_safetensors_files(tmp_path)
+    assert not truncated
+    names = {f["name"] for f in files}
+    assert names == {"diffusion_pytorch_model.safetensors", "ep100.safetensors"}
+    row = next(f for f in files if f["name"] == "ep100.safetensors")
+    assert row["path"].endswith("run1/ckpts/ep100.safetensors")
+    assert row["dir"].endswith("run1/ckpts")
+    assert row["size_bytes"] > 0 and row["mtime"]
+
+
+def test_find_safetensors_files_skips_hidden_and_noise(tmp_path):
+    _touch_safetensors(tmp_path / "keep.safetensors")
+    _touch_safetensors(tmp_path / ".hidden" / "skip.safetensors")
+    _touch_safetensors(tmp_path / "__pycache__" / "skip.safetensors")
+    _touch_safetensors(tmp_path / "node_modules" / "pkg" / "skip.safetensors")
+    files, _ = find_safetensors_files(tmp_path)
+    assert [f["name"] for f in files] == ["keep.safetensors"]
+
+
+def test_find_safetensors_files_flags_lora_by_name(tmp_path):
+    _touch_safetensors(tmp_path / "gs1000" / LORA_WEIGHTS_FILENAME)
+    _touch_safetensors(tmp_path / "gs1000" / "transformer.safetensors")
+    files, _ = find_safetensors_files(tmp_path)
+    kinds = {f["name"]: f["kind"] for f in files}
+    assert kinds == {LORA_WEIGHTS_FILENAME: "lora", "transformer.safetensors": "checkpoint"}
+
+
+def test_find_safetensors_files_newest_first_and_truncated(tmp_path, monkeypatch):
+    _touch_safetensors(tmp_path / "old.safetensors", age_s=3600)
+    _touch_safetensors(tmp_path / "new.safetensors")
+    files, truncated = find_safetensors_files(tmp_path)
+    assert [f["name"] for f in files] == ["new.safetensors", "old.safetensors"]
+    assert truncated is False
+
+    monkeypatch.setattr("backend.model_registry.scanner.MAX_SAFETENSORS_RESULTS", 1)
+    files, truncated = find_safetensors_files(tmp_path)
+    assert truncated is True
+    assert [f["name"] for f in files] == ["new.safetensors"]
+
+
+def test_find_safetensors_files_empty_dir(tmp_path):
+    (tmp_path / "nothing").mkdir()
+    files, truncated = find_safetensors_files(tmp_path / "nothing")
+    assert files == [] and truncated is False

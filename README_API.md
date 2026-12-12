@@ -829,6 +829,34 @@ Composed entries:
 - are listed in `GET /` / returned with `transformer_override` (path or null)
   and `override_missing` (`true` when the file has since been moved/deleted)
 
+### `GET /safetensors`
+
+List loose `.safetensors` files under a directory (recursive, newest-first,
+hidden/`__pycache__`/`node_modules` dirs pruned, capped at 400 results with a
+`truncated` flag) — feeds the Models-page "Add Composed" file picker. Files
+already registered as some composed model's `transformer_override` are omitted.
+
+**Query**: `path` — absolute directory. Non-directories → **400**.
+
+**Response**
+```json
+{
+  "path": "/searched/dir",
+  "files": [
+    { "name": "diffusion_pytorch_model.safetensors",
+      "path": "/searched/dir/run/ckpt.safetensors",
+      "dir": "/searched/dir/run",
+      "size_bytes": 3417284548,
+      "mtime": "2026-12-12T13:47:00+00:00",
+      "kind": "checkpoint" }
+  ],
+  "truncated": false
+}
+```
+`kind` is a cheap *filename* heuristic (`pytorch_lora_weights.safetensors` →
+`"lora"`, else `"checkpoint"`) for row labeling only — the real architecture
+check happens in `POST /override`.
+
 ### `GET /loaded`
 
 Return the key of the currently loaded model pipeline.

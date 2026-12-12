@@ -7,6 +7,7 @@ const UI_STATE_SCALARS = [
   'nullConditioning', 'autoSelectLatest',
   'showPreview', 'showInfoOverlay', 'lockAspectRatio', 'selectedAspectRatio',
   'sourceStrength', 'activeTab', 'localScanPath', 'modelKey', 'targetBoardId',
+  'composeScanDir',
 ];
 
 // Sampler display names for the Generate-panel select (single source).
@@ -22,6 +23,15 @@ const SAMPLER_LABELS = {
 // dpmpp/euler_a there would be a lie). Default mirrors SAMPLER_LABELS order.
 const FLOW_MATCH_SAMPLERS = ['euler_flowmatch_dynshift', 'euler_flowmatch_shift1', 'euler_flowmatch_shift8'];
 const FLOW_MATCH_DEFAULT_SAMPLER = 'euler_flowmatch_dynshift';
+
+// Fresh Add-Composed section form (the scan dir is a separate persisted
+// scalar, composeScanDir).
+function blankComposeForm() {
+  return {
+    name: '', baseKey: '', transformerPath: '', error: '', pending: false,
+    scanFiles: [], scanDone: false, scanPending: false,
+  };
+}
 
 function app() {
   return {
@@ -105,6 +115,11 @@ function app() {
     localScanPath: '',
     candidates: [],
     scanDone: false,
+    discoverOpen: false,          // ── Discover models expandable section
+    // ---- Add Composed expandable section (diffusers-ui-dox) ----
+    composeOpen: false,
+    composeScanDir: '',           // persisted search dir for trained transformers
+    composeForm: blankComposeForm(),
     // ---- HF direct-install form ----
     hfInstall: {
       repoId: '',    // raw input — may be a full URL or bare repo id
@@ -123,7 +138,6 @@ function app() {
     autoSelectLatest: true,
     mergeModal: { open: false, name: '', components: [], pending: false },
     // components: [{ key, name, selected: false, weight: 1.0, warning: null }, ...]
-    overrideModal: { open: false, name: '', baseKey: '', transformerPath: '', error: '', pending: false },
 
     // ---- Img2img state ----
     sourceImage: null,          // null | {name, url, width, height}
@@ -1680,6 +1694,7 @@ function app() {
     },
 
     async scanHfCache() {
+      this.discoverOpen = true;   // results render inside the section
       try {
         const data = await (await fetch('/api/v2/models/scan_hf_cache')).json();
         this.candidates = data.candidates || [];
@@ -1689,6 +1704,7 @@ function app() {
 
     async scanLocalDir() {
       if (!this.localScanPath) return;
+      this.discoverOpen = true;   // results render inside the section
       try {
         const data = await (await fetch(`/api/v2/models/scan_local_dir?path=${encodeURIComponent(this.localScanPath)}`)).json();
         this.candidates = data.candidates || [];
@@ -1927,6 +1943,7 @@ function app() {
 
     // ----------------------------------------------------------------
     // Composed models (base SANA + trained transformer override)
+    // expandable section in the Models tab
     // ----------------------------------------------------------------
 
     sanaBaseModels() {
@@ -1934,45 +1951,85 @@ function app() {
       return this.models.filter(m => m.base === 'sana' && !m.merge);
     },
 
-    openOverrideModal() {
-      this.overrideModal = {
-        open: true, name: '', baseKey: '', transformerPath: '',
-        error: '', pending: false,
-      };
+    toggleCompose() {
+      this.composeOpen = !this.composeOpen;
+      const bases = this.sanaBaseModels();
+      if (this.composeOpen && !this.composeForm.baseKey && bases.length === 1) {
+        this.composeForm.baseKey = bases[0].key;   // sole candidate → preselect
+      }
+    },
+
+    async scanTransformers() {
+      const form = this.composeForm;
+      const dir = this.composeScanDir.trim();
+      if (!dir) { form.error = 'Enter a directory to search first.'; return; }
+      form.error = '';
+      form.scanPending = true;
+      try {
+        const resp = await fetch(`/api/v2/models/safetensors?${new URLSearchParams({ path: dir })}`);
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok) {
+          throw new Error(typeof data?.detail === 'string' ? data.detail : `HTTP ${resp.status}`);
+        }
+        form.scanFiles = data.files || [];
+        form.scanDone = true;
+        if (data.truncated) {
+          form.error = `More than ${form.scanFiles.length} files below ${dir} — showing the newest ones only.`;
+        }
+      } catch (e) {
+        form.error = `Scan failed: ${e.message}`;
+        form.scanFiles = [];
+        form.scanDone = true;
+      } finally {
+        form.scanPending = false;
+      }
+    },
+
+    pickTransformer(f) {
+      this.composeForm.transformerPath = f.path;
+      this.composeForm.error = '';
+    },
+
+    _fmtBytes(bytes) {
+      if (!Number.isFinite(bytes)) return '';
+      const gb = bytes / 2 ** 30;
+      if (gb >= 1) return `${gb.toFixed(1)} GB`;
+      return `${Math.max(1, Math.round(bytes / 2 ** 20))} MB`;
     },
 
     async addOverride() {
-      const modal = this.overrideModal;
-      if (!modal.name.trim() || !modal.baseKey || !modal.transformerPath.trim()) {
-        modal.error = 'A composed model needs a name, a base model and a trained transformer file.';
+      const form = this.composeForm;
+      if (!form.name.trim() || !form.baseKey || !form.transformerPath.trim()) {
+        form.error = 'A composed model needs a name, a base model and a trained transformer file.';
         return;
       }
-      modal.error = '';
-      modal.pending = true;                       // disables OK and Cancel
+      form.error = '';
+      form.pending = true;
       try {
         const resp = await fetch('/api/v2/models/override', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            name: modal.name.trim(),
-            base_key: modal.baseKey,
-            transformer_path: modal.transformerPath.trim(),
+            name: form.name.trim(),
+            base_key: form.baseKey,
+            transformer_path: form.transformerPath.trim(),
           }),
         });
         if (!resp.ok) {
-          // Show the backend's validation reason in the modal, keep it open.
+          // Surface the validation reason inline; the section stays open.
           const err = await resp.json().catch(() => null);
           const detail = err && err.detail;
-          modal.error = typeof detail === 'string' ? detail
-                        : (detail?.message || `Could not create composed model (HTTP ${resp.status})`);
-          return;   // finally still resets pending; user can correct or cancel
+          form.error = typeof detail === 'string' ? detail
+                       : (detail?.message || `Could not create composed model (HTTP ${resp.status})`);
+          return;   // finally still resets pending; user can correct or collapse
         }
-        modal.open = false;
+        this.composeOpen = false;
+        this.composeForm = blankComposeForm();
         await this.loadModels();
       } catch (e) {
         this._setError(`Compose failed: ${e.message}`);
       } finally {
-        modal.pending = false;
+        form.pending = false;
       }
     },
 

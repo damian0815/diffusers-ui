@@ -3,6 +3,7 @@ import pytest
 
 from tests.conftest import make_fake_sana_dir
 from backend.model_registry.bases import BASE_SPECS
+from backend.model_registry.scanner import LORA_WEIGHTS_FILENAME
 
 
 async def _install_sana(client, path, name):
@@ -248,7 +249,9 @@ async def test_patch_quantization_on_merge_rejected(client, tmp_path):
 
 def _make_override_sd(path, keys, prefix=""):
     import torch
+    from pathlib import Path
     from safetensors.torch import save_file
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
     save_file({f"{prefix}{k}": torch.randn(2, 4) for k in keys}, str(path))
     return path
 
@@ -385,6 +388,49 @@ async def test_override_missing_surfaces_in_list(client, tmp_path):
                if m["key"] == key)
     assert row["override_missing"] is True
     assert row["transformer_override"] == str(sd)
+
+
+# ---------------------------------------------------------------------------
+# GET /safetensors — the Add Composed file picker (diffusers-ui-dox)
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_list_safetensors_finds_and_labels_files(client, tmp_path):
+    _make_override_sd(tmp_path / "run" / "full.safetensors", ["a"])
+    _make_override_sd(tmp_path / "run" / "ck" / LORA_WEIGHTS_FILENAME, ["l"])
+    (tmp_path / "run" / "readme.md").write_text("x")
+    (tmp_path / ".cache_dir").mkdir()
+    _make_override_sd(tmp_path / ".cache_dir" / "hidden.safetensors", ["h"])
+
+    resp = await client.get(f"/api/v2/models/safetensors?path={tmp_path}")
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["path"] == str(tmp_path)
+    by_name = {f["name"]: f for f in data["files"]}
+    assert set(by_name) == {"full.safetensors", LORA_WEIGHTS_FILENAME}
+    assert by_name["full.safetensors"]["kind"] == "checkpoint"
+    assert by_name[LORA_WEIGHTS_FILENAME]["kind"] == "lora"
+
+
+@pytest.mark.asyncio
+async def test_list_safetensors_excludes_registered_overrides(client, tmp_path):
+    d1 = make_fake_sana_dir(tmp_path, "base", ["a", "b"])
+    k1 = await _install_sana(client, d1, "Sana Base")
+    used = _make_override_sd(tmp_path / "run" / "used.safetensors", ["a", "b"])
+    other = _make_override_sd(tmp_path / "run" / "other.safetensors", ["z"])
+    await _create_override(client, k1, used)
+
+    files = (await client.get(f"/api/v2/models/safetensors?path={tmp_path}")).json()["files"]
+    paths = {f["path"] for f in files}
+    assert str(used) not in paths        # now part of a composed model
+    assert str(other) in paths           # still available
+
+
+@pytest.mark.asyncio
+async def test_list_safetensors_rejects_non_directory(client, tmp_path):
+    resp = await client.get(f"/api/v2/models/safetensors?path={tmp_path / 'nope'}")
+    assert resp.status_code == 400
+    assert "Not a directory" in resp.json()["detail"]
 
 
 # ---------------------------------------------------------------------------

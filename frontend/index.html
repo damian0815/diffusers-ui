@@ -1508,61 +1508,149 @@
           </p>
         </div>
 
-        <!-- ── SANA composition actions (diffusers-ui-dox + merges) ── -->
-        <div class="models-add-actions">
-          <button class="btn-secondary" @click="openOverrideModal()"
-                  :disabled="sanaBaseModels().length < 1"
-                  title="Compose a registered SANA base with a trained transformer .safetensors — combined in memory, nothing copied on disk">
-            ⧉ Add Composed
+        <!-- ── Add Composed — expandable section (diffusers-ui-dox) ── -->
+        <div class="expand-section">
+          <button type="button" class="expand-header" @click="toggleCompose()">
+            <span class="expand-title">⧉ Add Composed Model</span>
+            <span class="expand-sub">SANA base + trained transformer — combined in memory, no disk copies</span>
+            <span class="expand-chevron" :class="{'is-open': composeOpen}">▾</span>
           </button>
+          <div class="expand-body" x-show="composeOpen" x-collapse style="display: none;">
+
+            <div class="field">
+              <label class="field-label">Model name</label>
+              <input type="text" x-model="composeForm.name" placeholder="e.g. My SANA Fine-tune">
+            </div>
+
+            <div class="field" x-show="sanaBaseModels().length > 0">
+              <label class="field-label">Base pipeline</label>
+              <div class="compose-base-list">
+                <template x-for="m in sanaBaseModels()" :key="m.key">
+                  <label class="checkbox-label">
+                    <input type="radio" name="compose-base-radio" :value="m.key"
+                           x-model="composeForm.baseKey">
+                    <span x-text="m.name"></span>
+                  </label>
+                </template>
+              </div>
+            </div>
+
+            <div class="field">
+              <label class="field-label">Trained transformer file</label>
+              <input type="text" x-model="composeForm.transformerPath"
+                     @input="composeForm.error = ''"
+                     placeholder="/absolute/path/to/diffusion_pytorch_model.safetensors">
+            </div>
+
+            <div class="field">
+              <label class="field-label">Find in a directory</label>
+              <div class="models-discover-bar">
+                <input type="text" x-model="composeScanDir" @keydown.enter="scanTransformers()"
+                       placeholder="/path/to/training/output">
+                <button class="btn-secondary" @click="scanTransformers()"
+                        :disabled="!composeScanDir.trim() || composeForm.scanPending">
+                  <span x-text="composeForm.scanPending ? 'Scanning…' : '📁 Scan Dir'"></span>
+                </button>
+              </div>
+              <template x-if="composeForm.scanDone && !composeForm.scanPending">
+                <div class="compose-files">
+                  <template x-for="f in composeForm.scanFiles" :key="f.path">
+                    <div class="compose-file-row"
+                         :class="{'is-selected': composeForm.transformerPath === f.path}"
+                         @click="pickTransformer(f)"
+                         :title="f.path">
+                      <span class="compose-file-name" x-text="f.name"></span>
+                      <span class="compose-file-dir" x-text="f.dir"></span>
+                      <span class="compose-file-meta" x-text="_fmtBytes(f.size_bytes)"></span>
+                      <span class="compose-file-meta" x-text="timeAgo(f.mtime)"></span>
+                    </div>
+                  </template>
+                  <p class="hint" x-show="composeForm.scanFiles.length === 0" style="margin:2px 0">
+                    No unused .safetensors files under that directory. Files already
+                    used by a composed model are not listed.
+                  </p>
+                </div>
+              </template>
+            </div>
+
+            <p class="hint" x-show="sanaBaseModels().length === 0" style="margin:0">
+              No SANA models registered. Install or scan one first.
+            </p>
+
+            <p class="merge-row-warning" x-show="composeForm.error" x-text="composeForm.error"></p>
+
+            <div class="compose-footer">
+              <button class="btn-primary" @click="addOverride()"
+                      :disabled="composeForm.pending || !composeForm.name.trim() || !composeForm.baseKey
+                                 || !composeForm.transformerPath.trim()">
+                <span x-text="composeForm.pending ? 'Validating…' : 'Create Composed Model'"></span>
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <!-- ── Merge action row (modal unchanged) ── -->
+        <div class="models-add-actions">
           <button class="btn-secondary" @click="openMergeModal()"
                   :disabled="models.filter(m => m.base === 'sana' && !m.merge).length < 2">
             ⛓ Add Merge
           </button>
         </div>
 
-        <!-- ── Discover bar ── -->
-        <div class="models-discover-bar">
-          <input type="text" x-model="localScanPath" placeholder="/path/to/local/models">
-          <button class="btn-secondary" @click="scanLocalDir()">📁 Scan Dir</button>
-          <button class="btn-secondary" @click="scanHfCache()">🔍 Scan HF Cache</button>
-        </div>
+        <!-- ── Discover models — expandable section ── -->
+        <div class="expand-section">
+          <button type="button" class="expand-header" @click="discoverOpen = !discoverOpen">
+            <span class="expand-title">🔍 Discover Models</span>
+            <span class="expand-sub" x-show="candidates.length > 0"
+                  x-text="`${candidates.length} found`"></span>
+            <span class="expand-chevron" :class="{'is-open': discoverOpen}">▾</span>
+          </button>
+          <div class="expand-body" x-show="discoverOpen" x-collapse style="display: none;">
 
-        <!-- Empty discover state -->
-        <p x-show="candidates.length === 0 && !scanDone" class="hint" style="margin:4px 0 8px">
-          Scan HF Cache or a local directory to discover models.
-        </p>
-        <p x-show="candidates.length === 0 && scanDone" class="hint" style="margin:4px 0 8px">
-          No new models found.
-        </p>
+            <!-- ── Discover bar ── -->
+            <div class="models-discover-bar">
+              <input type="text" x-model="localScanPath" placeholder="/path/to/local/models">
+              <button class="btn-secondary" @click="scanLocalDir()">📁 Scan Dir</button>
+              <button class="btn-secondary" @click="scanHfCache()">🔍 Scan HF Cache</button>
+            </div>
 
-        <!-- Candidate rows -->
-        <template x-for="(c, idx) in candidates" :key="idx">
-          <div class="model-discover-row" :class="{'is-installed': isInstalled(c)}">
-            <div class="model-discover-body">
-              <div class="model-discover-name" x-text="c.name"></div>
-              <div class="model-discover-meta">
-                <span class="model-base-badge" x-text="baseLabel(c.base)"></span>
-                <span x-show="c.kind === 'lora'" class="model-base-badge lora-badge">LoRA</span>
-                <span class="model-discover-source" x-text="c.source"></span>
+            <!-- Empty discover state -->
+            <p x-show="candidates.length === 0 && !scanDone" class="hint" style="margin:4px 0 8px">
+              Scan HF Cache or a local directory to discover models.
+            </p>
+            <p x-show="candidates.length === 0 && scanDone" class="hint" style="margin:4px 0 8px">
+              No new models found.
+            </p>
+
+            <!-- Candidate rows -->
+            <template x-for="(c, idx) in candidates" :key="idx">
+              <div class="model-discover-row" :class="{'is-installed': isInstalled(c)}">
+                <div class="model-discover-body">
+                  <div class="model-discover-name" x-text="c.name"></div>
+                  <div class="model-discover-meta">
+                    <span class="model-base-badge" x-text="baseLabel(c.base)"></span>
+                    <span x-show="c.kind === 'lora'" class="model-base-badge lora-badge">LoRA</span>
+                    <span class="model-discover-source" x-text="c.source"></span>
+                  </div>
+                </div>
+                <div class="model-discover-actions">
+                  <select class="quant-select"
+                          x-show="!isInstalled(c) && c.kind !== 'lora' && baseCapabilities(c.base).quantization"
+                          @change="c.quantization = $event.target.value"
+                          title="Quantization — INT8: TorchAO weight-only (SANA: bitsandbytes). INT4: bitsandbytes NF4. CUDA only.">
+                    <option value="">No quantization</option>
+                    <option value="int8">INT8 (8-bit)</option>
+                    <option value="int4">INT4 (4-bit)</option>
+                  </select>
+                  <button class="btn-secondary"
+                          :disabled="isInstalled(c)"
+                          @click="c.kind === 'lora' ? installLoraCandidate(c) : registerCandidate(c)"
+                          x-text="isInstalled(c) ? '✓ Installed' : '+ Add'"></button>
+                </div>
               </div>
-            </div>
-            <div class="model-discover-actions">
-              <select class="quant-select"
-                      x-show="!isInstalled(c) && c.kind !== 'lora' && baseCapabilities(c.base).quantization"
-                      @change="c.quantization = $event.target.value"
-                      title="Quantization — INT8: TorchAO weight-only (SANA: bitsandbytes). INT4: bitsandbytes NF4. CUDA only.">
-                <option value="">No quantization</option>
-                <option value="int8">INT8 (8-bit)</option>
-                <option value="int4">INT4 (4-bit)</option>
-              </select>
-              <button class="btn-secondary"
-                      :disabled="isInstalled(c)"
-                      @click="c.kind === 'lora' ? installLoraCandidate(c) : registerCandidate(c)"
-                      x-text="isInstalled(c) ? '✓ Installed' : '+ Add'"></button>
-            </div>
+            </template>
           </div>
-        </template>
+        </div>
 
         <!-- ── Divider ── -->
         <div class="models-divider">
@@ -1805,72 +1893,6 @@
                              || !mergeModal.name.trim()"
                   @click="addMerge()">
             <span x-text="mergeModal.pending ? 'Checking…' : 'Create Merge'"></span>
-          </button>
-        </div>
-
-      </div>
-    </div>
-
-    <!-- ── Composed model modal (base SANA + trained transformer, diffusers-ui-dox) ── -->
-    <div class="modal-backdrop"
-         style="display: none;"
-         x-show="overrideModal.open"
-         x-transition.opacity
-         @click.self="overrideModal.open = false">
-      <div class="modal-box"
-           x-show="overrideModal.open"
-           x-transition
-           style="max-width: 560px;">
-
-        <div class="modal-header">
-          <span class="modal-title">Add Composed Model (SANA)</span>
-          <button class="info-close-btn" @click="overrideModal.open = false">&times;</button>
-        </div>
-
-        <div class="modal-body">
-          <label class="field-label">Model name</label>
-          <input type="text" x-model="overrideModal.name"
-                 placeholder="e.g. My SANA Fine-tune">
-
-          <label class="field-label" style="margin-top:12px">Base pipeline</label>
-          <div style="display:flex; flex-direction:column; gap:6px; max-height:200px; overflow-y:auto;">
-            <template x-for="m in sanaBaseModels()" :key="m.key">
-              <label class="checkbox-label">
-                <input type="radio" name="override-base-radio" :value="m.key"
-                       x-model="overrideModal.baseKey">
-                <span x-text="m.name"></span>
-              </label>
-            </template>
-          </div>
-          <p class="hint" x-show="sanaBaseModels().length === 0" style="margin-top:8px">
-            No SANA models registered. Install a SANA model first.
-          </p>
-
-          <label class="field-label" style="margin-top:12px">Trained transformer file</label>
-          <input type="text" x-model="overrideModal.transformerPath"
-                 @input="overrideModal.error = ''"
-                 placeholder="/absolute/path/to/diffusion_pytorch_model.safetensors">
-          <p class="hint" style="margin-top:4px">
-            A full SanaTransformer2DModel state dict (.safetensors, optionally
-            with “transformer.”-prefixed keys). Combined with the base pipeline
-            in memory at load — no files are copied or linked.
-          </p>
-
-          <!-- Inline red error for backend validation failures (400) -->
-          <p class="merge-row-warning" x-show="overrideModal.error" x-text="overrideModal.error"></p>
-        </div>
-
-        <div class="modal-footer">
-          <button class="btn-secondary"
-                  :disabled="overrideModal.pending"
-                  @click="overrideModal.open = false">Cancel</button>
-          <button class="btn-primary"
-                  :disabled="overrideModal.pending
-                             || !overrideModal.name.trim()
-                             || !overrideModal.baseKey
-                             || !overrideModal.transformerPath.trim()"
-                  @click="addOverride()">
-            <span x-text="overrideModal.pending ? 'Checking…' : 'Create Composed Model'"></span>
           </button>
         </div>
 

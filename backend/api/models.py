@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import os
+from pathlib import Path
+
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel
 import asyncio
@@ -13,7 +16,11 @@ from backend.model_registry.registry import (
     QuantizationNotSupportedError,
 )
 from backend.model_registry.loader import validate_merge_components, validate_transformer_override
-from backend.model_registry.scanner import scan_hf_cache, scan_local_dir
+from backend.model_registry.scanner import (
+    find_safetensors_files,
+    scan_hf_cache,
+    scan_local_dir,
+)
 
 router = APIRouter(prefix="/api/v2/models", tags=["models"])
 
@@ -222,6 +229,26 @@ async def create_override(body: OverrideBody, request: Request):
     return _entry_to_dict(entry, registry)
 
 
+@router.get("/safetensors")
+async def list_safetensors(path: str, request: Request):
+    """Loose .safetensors files under a directory — the Add Composed file picker.
+
+    Files already registered as some composed model's transformer_override are
+    omitted (the point of the picker is finding *new* trained weights).
+    The walk may stat thousands of files, so it runs in a thread.
+    """
+    registry = request.app.state.registry
+    root = Path(path).expanduser()
+    if not root.is_dir():
+        raise HTTPException(status_code=400, detail=f"Not a directory: {path!r}")
+    files, truncated = await asyncio.to_thread(find_safetensors_files, root)
+
+    used = {os.path.realpath(e.transformer_override)
+            for e in registry.all() if e.transformer_override}
+    out = [f for f in files if os.path.realpath(f["path"]) not in used]
+    return {"path": str(root), "files": out, "truncated": truncated}
+
+
 @router.post("/install")
 async def install_model(source: str, body: InstallBody, request: Request):
     """Register a new model in the registry."""
@@ -303,7 +330,6 @@ async def scan_hf_cache_endpoint(request: Request):
 async def scan_local_dir_endpoint(path: str, request: Request):
     print("scanning", path)
     """Return local directory candidates. Does not modify the registry."""
-    from pathlib import Path
     registry = request.app.state.registry
     candidates = scan_local_dir(Path(path))
     print("candidates", candidates)
@@ -340,7 +366,6 @@ async def unload_model_cache(request: Request):
 
 
 def _entry_to_dict(entry: ModelEntry, registry) -> dict:
-    from pathlib import Path
     files_missing = False
     if entry.merge is None and entry.source_type == "local_path":
         files_missing = not Path(entry.source).exists()
