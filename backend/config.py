@@ -47,6 +47,12 @@ class Settings:
             os.environ.get("DIFFUSERS_UI_SANA_NULL_EMBEDS_DIR", "sana_null_embeds")
         )
     )
+    # BSF (Block-Sparse Featurizer) explorer runs (diffusers-ui-fmq): each run
+    # lives in ``<bsf_dir>/<run_name>/`` with bsf_weights.safetensors,
+    # config.json, stats.json and an index/ of top-patch thumbnails.
+    bsf_dir: Path = field(
+        default_factory=lambda: Path(os.environ.get("DIFFUSERS_UI_BSF_DIR", "bsf"))
+    )
     preview_every_n_steps: int = 1
     # Preview method: "taesd" (higher quality, uses tiny neural decoder) or
     # "approx" (linear RGB projection — fast, no extra weights required).
