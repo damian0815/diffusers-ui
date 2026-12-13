@@ -270,3 +270,96 @@ async def test_load_loras_transformer_route_when_lora_target_is_transformer(work
     await worker._load_loras(pipeline, [QueueItem(params=make_params())], "openmoss")
     transformer.unload_lora.assert_called_once()
     assert worker._loaded_loras == set()
+
+
+class StrictAdapterPipeline:
+    """Mimics diffusers' LoraLoaderMixin adapter-presence check in set_adapters."""
+
+    def __init__(self):
+        self.adapters: set[str] = set()
+        self.load_calls: list[tuple[str, str]] = []
+        self.unload_calls: int = 0
+        self.last_set_adapters: tuple[list[str], list[float]] | None = None
+
+    def load_lora_weights(self, loras_dir, weight_name, adapter_name):
+        self.adapters.add(adapter_name)
+        self.load_calls.append((weight_name, adapter_name))
+
+    def enable_lora(self):
+        pass
+
+    def set_adapters(self, names, adapter_weights=None):
+        missing = set(names) - self.adapters
+        if missing:
+            raise ValueError(
+                f"Adapter name(s) {missing} not in the list of present adapters: {self.adapters}."
+            )
+        self.last_set_adapters = (list(names), list(adapter_weights or []))
+
+    def unload_lora_weights(self):
+        self.adapters.clear()
+        self.unload_calls += 1
+
+
+@pytest.mark.asyncio
+async def test_load_loras_reloads_same_lora_after_pipeline_swap(worker_ctx):
+    """Switching models produces a fresh pipeline with no adapters loaded;
+    re-using the same LoRA must load it onto the new pipeline instead of
+    calling set_adapters on a missing adapter name."""
+    _, _, _, worker = worker_ctx
+    pipe_a = StrictAdapterPipeline()
+    pipe_b = StrictAdapterPipeline()
+    filename = "style.safetensors"
+
+    await worker._load_loras(pipe_a, [_item_with_lora(filename, 0.7)], "sdxl")
+    await worker._load_loras(pipe_b, [_item_with_lora(filename, 0.8)], "sdxl")
+
+    assert pipe_a.load_calls == [(filename, "lora_adapter_0")]
+    assert pipe_b.load_calls == [(filename, "lora_adapter_0")]
+    assert pipe_b.unload_calls == 0
+    assert pipe_b.last_set_adapters == (["lora_adapter_0"], [0.8])
+    assert worker._loaded_loras == {filename}
+
+
+@pytest.mark.asyncio
+async def test_load_loras_does_not_unload_fresh_pipeline_after_swap(worker_ctx):
+    """Switching from a LoRA batch on model A to a non-LoRA batch on model B
+    must clear the stale cache without calling unload on model B."""
+    _, _, _, worker = worker_ctx
+    pipe_a = StrictAdapterPipeline()
+    pipe_b = StrictAdapterPipeline()
+
+    await worker._load_loras(pipe_a, [_item_with_lora("style.safetensors", 0.7)], "sdxl")
+    await worker._load_loras(pipe_b, [QueueItem(params=make_params())], "sdxl")
+
+    assert pipe_b.unload_calls == 0
+    assert worker._loaded_loras == set()
+
+
+@pytest.mark.asyncio
+async def test_load_loras_partial_failure_keeps_recorded_adapter_name(worker_ctx):
+    """If batch 1 requests {bad, good} and bad fails, good is loaded as
+    lora_adapter_1. A subsequent batch requesting only {good} must address
+    lora_adapter_1 rather than recomputing lora_adapter_0."""
+    _, _, _, worker = worker_ctx
+    pipe = StrictAdapterPipeline()
+    orig_load = pipe.load_lora_weights
+
+    def fail_bad(loras_dir, weight_name, adapter_name):
+        if weight_name == "bad.safetensors":
+            raise RuntimeError("corrupt")
+        orig_load(loras_dir, weight_name, adapter_name)
+
+    pipe.load_lora_weights = fail_bad
+
+    batch1 = [QueueItem(params=make_params(
+        lora_keys=["good.safetensors", "bad.safetensors"],
+        lora_strengths=[0.6, 1.0],
+    ))]
+    await worker._load_loras(pipe, batch1, "sdxl")
+    assert pipe.last_set_adapters == (["lora_adapter_1"], [0.6])
+
+    await worker._load_loras(pipe, [_item_with_lora("good.safetensors", 0.9)], "sdxl")
+    assert pipe.last_set_adapters == (["lora_adapter_1"], [0.9])
+    assert len(pipe.load_calls) == 1
+

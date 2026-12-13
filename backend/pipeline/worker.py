@@ -217,8 +217,12 @@ class PipelineWorker:
         # prefer same-model work when choosing the next batch, minimising
         # model swaps. None until the first batch loads a model.
         self._loaded_model_key: str | None = None
-        # Track currently loaded LoRAs to avoid redundant load/unload cycles.
+        # Track currently loaded LoRAs on the active pipeline instance to avoid
+        # redundant load/unload cycles. A sentinel token stamped onto the
+        # pipeline detects swaps/reloads without holding a strong reference.
         self._loaded_loras: set[str] = set()
+        self._loaded_adapter_names: dict[str, str] = {}
+        self._loaded_loras_token: object | None = None
 
     async def run(self) -> None:
         """
@@ -393,6 +397,24 @@ class PipelineWorker:
         logger.warning("Force-enabling VAE slicing as an OOM fallback.")
         self.set_vae_slicing(True)
 
+    def _reset_lora_cache_if_pipeline_changed(self, pipeline) -> None:
+        """Clear tracked LoRA state when *pipeline* is a fresh instance.
+
+        Stamps a sentinel token onto the pipeline rather than holding a strong
+        reference to it, so ``PipelineLoader._unload()`` can still GC the old
+        pipeline and reclaim VRAM immediately.
+        """
+        if (
+            self._loaded_loras_token is not None
+            and getattr(pipeline, "_loaded_loras_token", None) is self._loaded_loras_token
+        ):
+            return
+        self._loaded_loras.clear()
+        self._loaded_adapter_names.clear()
+        token = object()
+        self._loaded_loras_token = token
+        pipeline._loaded_loras_token = token
+
     async def _load_loras(self, pipeline, batch: list[QueueItem], base: str) -> None:
         """Load and activate LoRAs for the current batch.
 
@@ -407,6 +429,8 @@ class PipelineWorker:
         pipelines without a pipeline-level LoRA API (openmoss) get PEFT
         adapters injected directly on their ``ModelMixin`` transformer.
         """
+        self._reset_lora_cache_if_pipeline_changed(pipeline)
+
         # Collect unique LoRA filenames from the batch
         batch_loras: dict[str, float] = {}
         for item in batch:
@@ -457,10 +481,13 @@ class PipelineWorker:
 
         # Skip if LoRAs haven't changed
         if batch_lora_set == self._loaded_loras:
-            # Same set — just update weights (they may differ per batch)
+            # Same set — just update weights (they may differ per batch).
+            # Reuse the adapter names recorded at load time so an earlier
+            # partial failure doesn't drift the lora_adapter_N index.
             if batch_lora_set:
-                adapter_names = [adapter_name_for[f] for f in batch_lora_set]
-                weights = [batch_loras[f] for f in batch_lora_set]
+                ordered = sorted(batch_lora_set)
+                adapter_names = [self._loaded_adapter_names[f] for f in ordered]
+                weights = [batch_loras[f] for f in ordered]
                 await asyncio.to_thread(enable)
                 await asyncio.to_thread(set_weights, adapter_names, weights)
             return
@@ -469,26 +496,31 @@ class PipelineWorker:
         if self._loaded_loras:
             await asyncio.to_thread(unload)
             self._loaded_loras.clear()
+            self._loaded_adapter_names.clear()
 
         # Load new LoRAs
         if batch_lora_set:
             loaded = set()
-            for filename in batch_lora_set:
+            loaded_adapters: dict[str, str] = {}
+            for filename in sorted(batch_lora_set):
                 try:
                     await asyncio.to_thread(load_one, filename, adapter_name_for[filename])
                     loaded.add(filename)
+                    loaded_adapters[filename] = adapter_name_for[filename]
                 except Exception as exc:
                     logger.error("Failed to load LoRA %s: %s", filename, exc)
                     # Skip this LoRA but continue with others
                     continue
 
             # Activate successfully loaded LoRAs with their weights
-            adapter_names = [adapter_name_for[f] for f in loaded]
-            weights = [batch_loras[f] for f in loaded]
+            ordered_loaded = sorted(loaded)
+            adapter_names = [loaded_adapters[f] for f in ordered_loaded]
+            weights = [batch_loras[f] for f in ordered_loaded]
             if adapter_names:
                 await asyncio.to_thread(enable)
                 await asyncio.to_thread(set_weights, adapter_names, weights)
             self._loaded_loras = loaded
+            self._loaded_adapter_names = loaded_adapters
 
     @staticmethod
     def _adapter_key_prefix(weights_file) -> str | None:
@@ -634,6 +666,7 @@ class PipelineWorker:
         try:
             pipeline = await asyncio.to_thread(self._loader.load, entry, self.vae_slicing)
         except Exception as exc:
+            self._loaded_model_key = None
             await self._fail_batch(batch, f"Pipeline load failed: {exc}")
             return False
 
@@ -672,7 +705,11 @@ class PipelineWorker:
                 )
 
         # Load and activate LoRAs for this batch
-        await self._load_loras(pipeline, batch, entry.base)
+        try:
+            await self._load_loras(pipeline, batch, entry.base)
+        except Exception as exc:
+            await self._fail_batch(batch, f"Failed to load LoRAs: {exc}")
+            return False
 
         # Scan prompts for <name> TI tokens, load & rewrite
         raw_prompts = [item.params.prompt for item in batch]

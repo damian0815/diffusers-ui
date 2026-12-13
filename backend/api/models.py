@@ -16,6 +16,7 @@ from backend.model_registry.registry import (
     QuantizationNotSupportedError,
 )
 from backend.model_registry.loader import validate_merge_components, validate_transformer_override
+from backend.model_registry.precision import detect_precision
 from backend.model_registry.scanner import (
     find_safetensors_files,
     scan_hf_cache,
@@ -288,6 +289,25 @@ async def update_model(key: str, body: UpdateBody, request: Request):
                 status_code=400,
                 detail="Composed models (custom transformer) do not support quantization.",
             )
+        if body.quantization:
+            # Already-quantized weights (diffusers-ui-qt8): diffusers drops the
+            # request without warning, so accepting it here would leave the entry
+            # claiming something the weights are not. The UI shows a read-only chip
+            # for this model, so nothing legitimate sets it. Clearing ("") stays
+            # allowed — that is the fix for entries created before detection, and
+            # the loader deliberately only refuses *contradictions* so those
+            # entries keep rendering until they are reset.
+            # Install is not guarded: a repo id is normally not on disk yet at
+            # that point, and the loader catches any contradiction later.
+            precision = detect_precision(entry.source, entry.source_type, entry.hf_api_key)
+            if precision is not None and precision.quantized:
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        f"This model's weights are already {precision.label}; "
+                        "quantization cannot be changed. Select none to load them as-is."
+                    ),
+                )
         if body.name is not None:
             entry = registry.rename(key, body.name)
         if body.quantization is not None or (
@@ -372,7 +392,7 @@ def _entry_to_dict(entry: ModelEntry, registry) -> dict:
     # Composed models keep their own missing-file flag (diffusers-ui-dox) —
     # deliberately separate from files_missing, which describes the base dir.
     override_missing = bool(entry.transformer_override) and not Path(entry.transformer_override).exists()
-    return {
+    out = {
         "key": entry.key,
         "name": entry.name,
         "type": entry.base,   # legacy field kept for compat
@@ -400,4 +420,13 @@ def _entry_to_dict(entry: ModelEntry, registry) -> dict:
             else None
         ),
     }
+    # On-disk precision (diffusers-ui-qt8): derived, never stored — a repo can be
+    # re-downloaded between requests and models.json must not go stale. Absent
+    # (None) means undeterminable (not cached yet), and the frontend then keeps
+    # the editable Quantization select.
+    if entry.merge is None and entry.kind != "lora":
+        precision = detect_precision(entry.source, entry.source_type, entry.hf_api_key)
+        if precision is not None:
+            out.update(precision.to_dict())
+    return out
 

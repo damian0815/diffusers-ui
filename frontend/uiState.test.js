@@ -30,7 +30,7 @@ const API_BASE_SPECS = [
     id: 'krea2', label: 'Krea 2', badge_label: 'Krea 2',
     install_hint: 'Krea 2 repos are gated by the Krea Community License.',
     name_patterns: ['krea'], default_steps: 28, default_cfg: 4.5,
-    variant_defaults: [{ substring: 'turbo', steps: 8, cfg: 0.0 }],
+    variant_defaults: [{ substring: 'turbo', steps: 8, cfg: 0.0, cfg_locked: true }],
     capabilities: { resolutionStep: 16, preview: null, schedulerSwap: false,
       stepCallback: true, compel: false, cfgRescale: false, img2img: false,
       loras: false, merges: false, quantization: true, trainedNull: false },
@@ -375,6 +375,49 @@ describe('sampler policy comes from the BaseSpec (bases.js)', () => {
     }]);
     expect(window.samplersForBase('weird')).toEqual(['ddim']);
     expect(window.defaultSamplerForBase('weird')).toBe('ddim');
+  });
+});
+
+describe('CFG lock comes from the BaseSpec (diffusers-ui-zqz)', () => {
+  const LOCKED_SPECS = [{
+    id: 'zimg', label: 'Z-Image', badge_label: 'ZI', name_patterns: ['z-image'],
+    default_steps: 28, default_cfg: 4.0,
+    variant_defaults: [{ substring: 'turbo', steps: 9, cfg: 0.0, cfg_locked: true }],
+    capabilities: { ...window.DEFAULT_SD_CAPS, schedulerSwap: false },
+  }];
+
+  it('a cfg_locked variant row returns its value for matching names only', () => {
+    window.setBaseSpecs(LOCKED_SPECS);
+    expect(window.cfgLockForModel({ base: 'zimg', name: 'Z-Image-Turbo' })).toBe(0);
+    // case-insensitive substring, like samplingDefaultsForModel
+    expect(window.cfgLockForModel({ base: 'zimg', name: 'z-image-turbo-8bit' })).toBe(0);
+    expect(window.cfgLockForModel({ base: 'zimg', name: 'Z-Image-Base' })).toBeNull();
+  });
+
+  it('rows without the flag impose no lock (pre-change API payloads)', () => {
+    window.setBaseSpecs([{
+      id: 'zimg', label: 'Z-Image', badge_label: 'ZI', name_patterns: [],
+      variant_defaults: [{ substring: 'turbo', steps: 9, cfg: 0.0 }], // old shape
+      capabilities: { ...window.DEFAULT_SD_CAPS, schedulerSwap: false },
+    }]);
+    expect(window.cfgLockForModel({ base: 'zimg', name: 'Z-Image-Turbo' })).toBeNull();
+    expect(window.cfgLockForModel({ base: 'nope', name: 'anything' })).toBeNull();
+    expect(window.cfgLockForModel(undefined)).toBeNull();
+  });
+
+  it('_coerceCfgToModel snaps CFG to the lock; unlocked models keep user values', () => {
+    window.setBaseSpecs(LOCKED_SPECS);
+    const c = window.app();
+    c.models = [{ key: 't1', base: 'zimg', name: 'Z-Image-Turbo' }];
+    c.modelKey = 't1'; c.cfg = 4.0;
+    expect(c.cfgLock()).toBe(0);
+    c._coerceCfgToModel();
+    expect(c.cfg).toBe(0);
+    c.models = [{ key: 't2', base: 'zimg', name: 'Z-Image-Base' }];
+    c.modelKey = 't2'; c.cfg = 4.0;
+    c._coerceCfgToModel();
+    expect(c.cfg).toBe(4.0);
+    expect(c.cfgLock()).toBeNull();
   });
 });
 

@@ -336,6 +336,38 @@ select option { background: var(--surface); }
   font-size: 12px;
 }
 
+/* ── LoRA controls (Generate panel) ─────────────────────── */
+/* The picker is an editable text input with a native <datalist> of installed
+   files, so it keeps the select's affordance (a caret) without a custom menu
+   that .panel-scroll{overflow} would clip. Selectors carry the element name to
+   out-rank the shared `input[type=…]` rules in the Form fields section. */
+input.lora-pick {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='10' viewBox='0 0 10 10'%3E%3Cpath fill='%2371717a' d='M5 7L0 2h10z/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 9px center;
+  padding-right: 26px;
+}
+.lora-section { display: flex; flex-direction: column; gap: 6px; }
+.lora-item { display: flex; flex-direction: column; gap: 4px; }
+/* Muted (strength 0) reads at a glance without leaving the row. */
+.lora-item.is-off { opacity: 0.55; }
+.lora-item.is-off:hover { opacity: 0.85; }
+.lora-item-head { display: flex; align-items: center; gap: var(--gap); }
+.lora-item-name {
+  flex: 1; min-width: 0; font-size: 12px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.lora-item-row { display: flex; align-items: center; gap: 4px; }
+.lora-item-row input[type="range"] {
+  flex: 1; min-width: 0; height: 4px;
+  accent-color: var(--accent); cursor: pointer;
+}
+input.lora-strength-value {
+  width: 54px; flex: none;
+  padding: 3px 6px; font-size: 12px; text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
 /* ── Buttons ────────────────────────────────────────────── */
 .btn-primary {
   flex: 1;
@@ -1955,6 +1987,23 @@ select option { background: var(--surface); }
   font-size: 11px;
   color: var(--text-3);
   font-style: italic;
+}
+
+/* Read-only precision chip (diffusers-ui-qt8): replaces the Quantization select
+   when the weights on disk already carry a quantizer. Same shape as
+   .model-base-badge but in the neutral input palette, so it reads as a value
+   rather than an action. */
+.quant-chip {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: var(--text-2);
+  background: var(--input-bg);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 2px 8px;
+  cursor: default;
+  flex-shrink: 0;
 }
 
 /* Keep section-heading for other potential uses */

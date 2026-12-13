@@ -148,7 +148,7 @@ function app() {
     // ---- LoRA state ----
     loraEntries: [],            // all available LoRAs from GET /api/v1/loras/
     activeLoras: [],            // [{filename: "x.safetensors", strength: 1.0}, ...]
-    _selectedLoraFile: '',      // dropdown binding for LoRA picker
+    _loraQuery: '',             // editable picker text (typed, or picked from suggestions)
 
     // ---- Textual Inversion state ----
     embeddings: [],
@@ -440,6 +440,9 @@ function app() {
       // A persisted sampler can predate the current base's policy (or be saved
       // while a different model was selected) — align it with the restored model.
       this._coerceSamplerToBase();
+      // Same for a persisted CFG typed before the model switched to a
+      // cfg_locked distilled variant (diffusers-ui-zqz).
+      this._coerceCfgToModel();
       this.snapResolution();
       this.selectedAspectRatio = this._detectAspectRatio(this.width, this.height);
       if (this.lockAspectRatio) this._aspectRatioValue = this.width / this.height;
@@ -777,10 +780,39 @@ function app() {
       } catch (e) {}
     },
 
-    addLora(filename) {
-      if (!filename || this.activeLoras.find(l => l.filename === filename)) return;
+    // The picker is an editable combobox, so whatever the user typed has to be
+    // mapped back onto a real file before it can be enqueued — the worker loads
+    // `settings.loras_dir / filename` verbatim. A full filename, the bare name
+    // (no extension), either in any case, or a substring that matches exactly
+    // one installed LoRA all resolve; anything else returns null.
+    resolveLoraFile(query) {
+      const q = (query || '').trim().toLowerCase();
+      if (!q) return null;
+      const stripExt = (f) => f.replace(/\.(safetensors|pt)$/i, '');
+      const files = this.loraEntries.map(l => (l.filename || '').toLowerCase());
+      const names = this.loraEntries.map(l => (l.name || '').toLowerCase());
+      let i = files.indexOf(q);
+      if (i === -1) i = names.indexOf(q);
+      if (i === -1) i = files.findIndex(f => stripExt(f) === q);
+      if (i !== -1) return this.loraEntries[i].filename;
+      const hits = this.loraEntries.filter((_, n) =>
+        files[n].includes(q) || names[n].includes(q));
+      return hits.length === 1 ? hits[0].filename : null;
+    },
+
+    addLora(query) {
+      const filename = this.resolveLoraFile(query);
+      if (!filename) {
+        const typed = (query || '').trim();
+        if (typed) {
+          this._setError(`LoRA "${typed}" is not installed ` +
+            `(${this.loraEntries.length} LoRA(s) in the LoRA directory)`);
+        }
+        return;
+      }
+      this._loraQuery = '';
+      if (this.activeLoras.some(l => l.filename === filename)) return;  // already listed
       this.activeLoras.push({ filename, strength: 1.0 });
-      this._selectedLoraFile = '';
       this._persistUiState();
     },
 
@@ -789,9 +821,19 @@ function app() {
       this._persistUiState();
     },
 
+    // Takes the slider value, a typed number, or a preset (0 / 1). Clamped to
+    // the range input's bounds so slider and text field can never disagree.
     updateLoraStrength(index, value) {
-      this.activeLoras[index].strength = parseFloat(value);
+      const strength = parseFloat(value);
+      if (!Number.isFinite(strength)) return;
+      this.activeLoras[index].strength = Math.min(2, Math.max(-1, strength));
       this._persistUiState();
+    },
+
+    // True when the strength sits exactly on a preset — highlights the 0/1
+    // button so "off" and "as trained" are readable at a glance.
+    loraStrengthIs(lora, value) {
+      return Math.abs((lora?.strength ?? 0) - value) < 1e-6;
     },
 
     // ----------------------------------------------------------------
@@ -1740,7 +1782,10 @@ function app() {
 
     async registerCandidate(candidate) {
       try {
-        const quant = candidate.quantization || null;
+        // A candidate whose weights are already quantized on disk
+        // (diffusers-ui-qt8) has no quantization to request — sending one would
+        // be refused by the API anyway.
+        const quant = candidate.precision_locked ? null : (candidate.quantization || null);
         const body = {
           name: candidate.name,
           base: candidate.base,
@@ -2172,7 +2217,7 @@ function app() {
         case 'seed':          this.seed = meta.seed; break;
         case 'size':          this._conformResolution('incoming', { width: meta.width, height: meta.height }); break;
         case 'steps':         this.steps = meta.steps; break;
-        case 'cfg':           this.cfg = meta.cfg; break;
+        case 'cfg':           this.cfg = meta.cfg; this._coerceCfgToModel(); break;
         case 'cfgRescale':    this.cfgRescale = meta.cfg_rescale_multiplier; break;
         case 'sampler':       this.sampler = meta.sampler; this._coerceSamplerToBase(); break;
         case 'predictionType': this.predictionType = meta.prediction_type || 'default'; break;
@@ -2226,6 +2271,22 @@ function app() {
       if (allowed && !allowed.includes(this.sampler)) this.sampler = allowed[0];
     },
 
+    // CFG value the selected model must run at (distilled cfg_locked variants,
+    // diffusers-ui-zqz) — null = user's choice. Drives the input's :disabled and
+    // the title in index.html.
+    cfgLock() {
+      return cfgLockForModel(this.models.find(m => m.key === this.modelKey));
+    },
+
+    // Counterpart of _coerceSamplerToBase for the CFG lock: the input is
+    // disabled while a lock is active, but persisted state, model switches and
+    // adopt-from-image can still pair the field with a locked model — snap it
+    // to the baked-in value on every path (the API 422s anything else).
+    _coerceCfgToModel() {
+      const lock = this.cfgLock();
+      if (lock !== null && this.cfg !== lock) this.cfg = lock;
+    },
+
     // Per-base defaults applied whenever the user switches models (mirrors
     // how sana resolution snapping already behaves on model change).
     _onModelKeyChange() {
@@ -2240,6 +2301,9 @@ function app() {
         if (defaults.steps !== null) this.steps = defaults.steps;
         if (defaults.cfg !== null) this.cfg = defaults.cfg;
       }
+      // Variant defaults are the INITIAL value, not a constraint — re-apply the
+      // lock so a spec with a null cfg (or a raced edit) still lands legal.
+      this._coerceCfgToModel();
     },
 
     baseLabel(base) {

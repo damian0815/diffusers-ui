@@ -13,6 +13,8 @@ from backend.model_registry.bases import (
     FLOW_MATCH_SAMPLERS,
     BaseSpec,
     all_base_specs,
+    cfg_conflict_error,
+    cfg_constraint_for,
     default_sampler_for_base,
     samplers_for_base,
     sampler_conflict_error,
@@ -101,7 +103,8 @@ def test_public_dict_trained_null_flag():
 
 def test_public_dict_variant_defaults_shape():
     d = spec_to_public_dict(spec_for("krea2"))
-    assert d["variant_defaults"] == [{"substring": "turbo", "steps": 8, "cfg": 0.0}]
+    assert d["variant_defaults"] == [
+        {"substring": "turbo", "steps": 8, "cfg": 0.0, "cfg_locked": True}]
 
 
 def test_modern_rows_declare_tae_preview_variants():
@@ -195,6 +198,51 @@ def test_public_dict_exposes_allowed_samplers():
     for base in BASE_SPECS:
         allowed = spec_to_public_dict(spec_for(base))["allowed_samplers"]
         assert allowed[0] == default_sampler_for_base(base)
+
+
+# ── CFG lock for distilled variants (diffusers-ui-zqz) ─────────────────────
+
+def test_turbo_rows_are_cfg_locked():
+    """Distillation bakes guidance into the weights: the row's cfg is the ONLY
+    legal value, matched case-insensitively against the model name."""
+    assert cfg_constraint_for("zimage", "Z-Image-Turbo") == 0.0
+    assert cfg_constraint_for("zimage", "z-image-turbo-8bit") == 0.0  # substring
+    assert cfg_constraint_for("krea2", "Krea-2-Turbo") == 0.0
+
+
+def test_cfg_free_without_a_locking_row():
+    """Non-distilled checkpoints on the same base, models without a name, and
+    bases without any variant row keep the user's CFG."""
+    for base, name in [
+        ("zimage", "Z-Image-Base"),
+        ("zimage", None),
+        ("krea2", "Krea-2-Raw"),
+        ("sana", "SANA-1.5-turbo"),   # sana has no cfg_locked row
+        ("sd-1", "turbo-anime"),
+    ]:
+        assert cfg_constraint_for(base, name) is None, (base, name)
+
+
+def test_cfg_constraint_unknown_base_raises():
+    with pytest.raises(KeyError):
+        cfg_constraint_for("bogus-base", "Z-Image-Turbo")
+
+
+def test_cfg_conflict_error_names_the_model_and_locked_value():
+    msg = cfg_conflict_error("zimage", "Z-Image-Turbo", 4.0)
+    assert msg is not None
+    assert "Z-Image-Turbo" in msg and "zimage" in msg and "CFG 0" in msg
+    assert cfg_conflict_error("zimage", "Z-Image-Turbo", 0.0) is None
+    assert cfg_conflict_error("zimage", "Z-Image", 4.0) is None
+
+
+def test_public_dict_exposes_cfg_locked_flag():
+    """frontend/bases.js cfgLockForModel keys the input lock off this member;
+    bases without rows (sana) are served an empty list."""
+    zv = spec_to_public_dict(spec_for("zimage"))["variant_defaults"]
+    assert all(v["cfg_locked"] for v in zv)
+    for v in spec_to_public_dict(spec_for("sana"))["variant_defaults"]:
+        assert v["cfg_locked"] is False
 
 
 # ── registry rejects unknown bases (HTTP 400 at the API) ──────────────────

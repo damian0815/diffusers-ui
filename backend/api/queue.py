@@ -10,6 +10,7 @@ from pydantic import BaseModel, ValidationError
 from backend.domain import ImageGenerationParams, ItemStatus, QueueItem
 from backend.config import settings
 from backend.model_registry.bases import (
+    cfg_conflict_error,
     default_sampler_for_base,
     sampler_conflict_error,
     spec_for,
@@ -308,6 +309,21 @@ async def enqueue_batch(queue_id: str, request: Request, body: dict = Body(...))
     # board (the "Default" gallery, wired up in main.py's lifespan). An omitted
     # sampler takes the base's default; a sampler the base cannot run is a 422.
     sampler = _resolve_sampler(batch.sampler, model_entry.base if model_entry else None)
+
+    # CFG lock (diffusers-ui-zqz): a distilled variant declared cfg_locked in its
+    # VariantDefault must run at the baked-in guidance value — the pipeline
+    # would otherwise accept any CFG and silently spend a second NFE per step
+    # on the uncond branch distillation removed. Same pre-VRAM pattern as
+    # _resolve_sampler; an unregistered key or unknown base has no policy here
+    # (the worker reports the missing model itself).
+    if model_entry is not None:
+        try:
+            cfg_conflict = cfg_conflict_error(
+                model_entry.base, model_entry.name, batch.cfg)
+        except KeyError:
+            cfg_conflict = None
+        if cfg_conflict is not None:
+            raise HTTPException(status_code=422, detail=cfg_conflict)
 
     item_dicts: list[dict] = []
     broadcaster = request.app.state.broadcaster

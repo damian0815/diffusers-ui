@@ -96,10 +96,18 @@ class PrequantAffine:
 @dataclass(frozen=True)
 class VariantDefault:
     """Sampling default applied when the model NAME contains ``substring``
-    (checked against model.name.lower()), e.g. turbo variants."""
+    (checked against model.name.lower()), e.g. turbo variants.
+
+    ``cfg_locked`` marks a *distilled* variant: its guidance was baked into
+    the weights during distillation, so ``cfg`` is not merely the initial
+    value — it is the only legal one (CFG above it re-adds the uncond branch
+    the distillation removed). ``cfg_constraint_for`` / ``cfg_conflict_error``
+    read this, ``enqueue_batch`` enforces it, and the UI locks the input.
+    """
     substring: str
     steps: int
     cfg: float
+    cfg_locked: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -213,7 +221,7 @@ BASE_SPECS: dict[str, BaseSpec] = {
         name_patterns=("krea",),
         default_steps=28,
         default_cfg=4.5,
-        variant_defaults=(VariantDefault("turbo", 8, 0.0),),
+        variant_defaults=(VariantDefault("turbo", 8, 0.0, cfg_locked=True),),
         loader_kind="modern",
         dtype="bfloat16",
         quantizable_components=("transformer", "text_encoder"),
@@ -293,7 +301,10 @@ BASE_SPECS: dict[str, BaseSpec] = {
         default_steps=28,
         default_cfg=4.0,
         # Official Tongyi-MAI/Z-Image-Turbo model card: 9 steps, guidance 0.0.
-        variant_defaults=(VariantDefault("turbo", 9, 0.0),),
+        # Turbo is a TDM-style distillation — CFG is baked in, so the row
+        # LOCKS cfg to 0 (diffusers-ui-zqz); the base's default_cfg=4.0 stays
+        # available for future non-distilled Z-Image checkpoints.
+        variant_defaults=(VariantDefault("turbo", 9, 0.0, cfg_locked=True),),
         loader_kind="modern",
         dtype="bfloat16",
         quantizable_components=("transformer", "text_encoder"),
@@ -421,6 +432,44 @@ def sampler_conflict_error(base: str, sampler: str) -> str | None:
     )
 
 
+def cfg_constraint_for(base: str, model_name: str | None) -> float | None:
+    """The CFG the model *must* run with, or ``None`` = the user's choice.
+
+    The lock is variant-keyed, not base-keyed: it lives on a
+    ``VariantDefault`` row (name-substring match, first row wins — the same
+    semantics ``frontend/bases.js`` uses for defaults) and only applies when
+    that row carries ``cfg_locked``. A distilled ``turbo`` checkpoint has its
+    guidance baked into the weights, while a non-distilled checkpoint of the
+    same base keeps CFG free. Unknown bases raise (like ``samplers_for_base``).
+    """
+    if not model_name:
+        return None
+    name = model_name.lower()
+    for variant in spec_for(base).variant_defaults:
+        if variant.substring in name:
+            return variant.cfg if variant.cfg_locked else None
+    return None
+
+
+def cfg_conflict_error(base: str, model_name: str | None, cfg: float) -> str | None:
+    """Return a human-readable error when ``cfg`` cannot run ``model_name``.
+
+    ``None`` means the pair is fine. Mirrors ``sampler_conflict_error``: it is
+    the API's pre-inference rejection message (see ``enqueue_batch``), so a
+    bad CFG is a 422 at submission instead of a corrupted render minutes
+    later (diffusers-ui-zqz).
+    """
+    constraint = cfg_constraint_for(base, model_name)
+    if constraint is None or abs(cfg - constraint) < 1e-6:
+        return None
+    return (
+        f"Model {model_name!r} (base {base!r}) is distilled to run with CFG "
+        f"{constraint:g} — the guidance is baked into its weights, a different "
+        f"value re-adds the uncond branch the distillation removed. Set 'cfg' "
+        f"to {constraint:g}."
+    )
+
+
 def spec_to_public_dict(spec: BaseSpec) -> dict:
     """JSON-safe projection of a spec for ``GET /api/v2/models/bases``.
 
@@ -439,7 +488,8 @@ def spec_to_public_dict(spec: BaseSpec) -> dict:
         "default_steps": spec.default_steps,
         "default_cfg": spec.default_cfg,
         "variant_defaults": [
-            {"substring": v.substring, "steps": v.steps, "cfg": v.cfg}
+            {"substring": v.substring, "steps": v.steps, "cfg": v.cfg,
+             "cfg_locked": v.cfg_locked}
             for v in spec.variant_defaults
         ],
         # Preference-ordered samplers for this base (index 0 = the default the

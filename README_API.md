@@ -625,18 +625,40 @@ List all registered models.
       "vae_tiling": false,
       "use_compel": true,
       "files_missing": false,
-      "merge": null
+      "transformer_override": null,
+      "override_missing": false,
+      "merge": null,
+      "precision": "INT8 (torchao)",
+      "precision_locked": true,
+      "precision_components": {
+        "transformer": "INT8 (torchao)",
+        "text_encoder": "INT8 (torchao)"
+      }
     }
   ]
 }
 ```
+
+`precision` (diffusers-ui-qt8) describes the weights **as they exist on disk**, read
+from each component's `config.json` `quantization_config` (diffusers-native
+serialized quantizer) or, failing that, the safetensors header dtype
+(`BF16`/`FP16`/`FP32`, or `INT8 (MLX-affine)` for the mzbac-style packing).
+`precision_locked: true` means a serialized quantizer fixes the precision — the UI
+replaces the Quantization select with a read-only chip. All three keys are
+**absent** when the precision cannot be determined (repo not cached yet, no probe
+component, unreadable config); `GET /scan_hf_cache` and `GET /scan_local_dir`
+return the same fields, which is why they are disk-only and never trigger a
+download.
 
 ### `GET /bases`
 
 List the declarative model-base registry (`backend/model_registry/bases.py`
 `BASE_SPECS`) that drives the frontend: base dropdown options, install hints,
 sampling defaults (including name-substring variants like `turbo`), and the
-per-base capability flags the UI keys its controls off. Adding a base is a
+per-base capability flags the UI keys its controls off. `variant_defaults[].
+cfg_locked` marks a distilled variant whose `cfg` is not just the default but
+the only legal value — `enqueue_batch` rejects anything else with 422, and the
+Generate panel disables the CFG input for such models. Adding a base is a
 one-entry Python change — no frontend or HTML edits.
 
 **Response**
@@ -651,7 +673,7 @@ one-entry Python change — no frontend or HTML edits.
       "name_patterns": ["krea"],
       "default_steps": 28,
       "default_cfg": 4.5,
-      "variant_defaults": [{ "substring": "turbo", "steps": 8, "cfg": 0.0 }],
+      "variant_defaults": [{ "substring": "turbo", "steps": 8, "cfg": 0.0, "cfg_locked": true }],
       "allowed_samplers": ["euler_flowmatch_dynshift", "euler_flowmatch_shift1", "euler_flowmatch_shift8"],
       "capabilities": {
         "resolutionStep": 16, "preview": "taew21", "schedulerSwap": false,
@@ -775,6 +797,14 @@ Update a model's name, quantization and/or prompt-encoding settings.
 ```
 Send `"quantization": ""` to clear quantization.  
 `use_compel`: `true`/`false` — toggles Compel prompt encoding for the model.
+
+Setting `quantization` on a model whose weights are **already quantized on disk**
+(`precision_locked: true`) → **400**, with the detected precision in `detail`.
+diffusers drops such a request without warning, so accepting it would leave the
+entry claiming a precision the weights do not have; clear it with `""` instead.
+Model **loading** enforces the same rule (a contradicting request fails the batch
+before any VRAM is spent), while a request that merely matches what is on disk is
+allowed through — that keeps entries created before detection working.
 
 **Response** Updated model entry dict.
 

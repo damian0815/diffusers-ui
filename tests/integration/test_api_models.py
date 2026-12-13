@@ -559,7 +559,7 @@ async def test_bases_endpoint_row_fields(client):
             assert key in caps, f"{base} capabilities missing {key}"
         assert caps["quantization"] == spec.capabilities.quantization
     assert rows["krea2"]["variant_defaults"] == [
-        {"substring": "turbo", "steps": 8, "cfg": 0.0}]
+        {"substring": "turbo", "steps": 8, "cfg": 0.0, "cfg_locked": True}]
 
 
 @pytest.mark.asyncio

@@ -296,7 +296,9 @@
             </div>
             <div class="field">
               <label class="field-label">CFG</label>
-              <input type="number" x-model.number="cfg" step="0.5" min="0" max="30">
+              <input type="number" x-model.number="cfg" step="0.5" min="0" max="30"
+                     :disabled="cfgLock() !== null"
+                     :title="cfgLock() !== null ? 'CFG is distilled into this checkpoint — locked to ' + cfgLock() : null">
             </div>
           </div>
 
@@ -305,7 +307,9 @@
               <label class="field-label">CFG Rescale</label>
               <input type="number" x-model.number="cfgRescale" step="0.05" min="0" max="1">
             </div>
-            <div class="field">
+            <!-- Inert when the base keeps its serialized scheduler (diffusers-ui-zqz):
+                 gated on the same flag as Prediction Type, same pattern as CFG Rescale. -->
+            <div class="field" x-show="genCaps().schedulerSwap">
               <label class="field-label">Sampler</label>
               <select x-model="sampler">
                 <template x-for="s in samplerOptions()" :key="s">
@@ -329,31 +333,47 @@
           <div class="section-divider" x-show="genCaps().loras"></div>
           <div class="section-heading" x-show="genCaps().loras">LoRA</div>
 
-          <div class="row" style="align-items:center;" x-show="genCaps().loras">
-            <div class="field" style="flex:1">
-              <select x-model="_selectedLoraFile">
-                <option value="">— Select LoRA —</option>
-                <template x-for="lora in loraEntries" :key="lora.filename">
-                  <option :value="lora.filename" x-text="lora.name"></option>
-                </template>
-              </select>
+          <!-- One x-show for the whole block: the picker and every LoRA row
+               appear and disappear together with the base's `loras` capability. -->
+          <div class="lora-section" x-show="genCaps().loras">
+            <div class="row" style="align-items:center;">
+              <div class="field" style="flex:1">
+                <!-- Editable combobox: type to filter, suggestions from the
+                     installed LoRAs, Enter (or Add) to queue the match. -->
+                <input type="text" class="lora-pick" list="lora-files" x-model="_loraQuery"
+                       placeholder="Type a LoRA name…"
+                       @keydown.enter.prevent="addLora(_loraQuery)">
+                <datalist id="lora-files">
+                  <template x-for="lora in loraEntries" :key="lora.filename">
+                    <option :value="lora.filename" :label="lora.name"></option>
+                  </template>
+                </datalist>
+              </div>
+              <button class="btn-secondary" @click="addLora(_loraQuery)"
+                      :disabled="!_loraQuery.trim()">Add</button>
             </div>
-            <button class="btn-secondary" @click="addLora(_selectedLoraFile)" :disabled="!_selectedLoraFile">Add</button>
-          </div>
 
-          <template x-for="(lora, idx) in activeLoras" :key="lora.filename">
-            <div class="row" style="align-items:center;" x-show="genCaps().loras">
-              <span style="flex:1; font-size:12px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;"
-                    x-text="lora.filename"></span>
-              <input type="range" min="-1" max="2" step="0.05"
-                     :value="lora.strength"
-                     @input="updateLoraStrength(idx, $event.target.value)"
-                     style="width:100px;">
-              <span style="width:40px; text-align:right; font-size:11px;"
-                    x-text="lora.strength.toFixed(2)"></span>
-              <button class="icon-btn sm" @click="removeLora(idx)" title="Remove">✕</button>
-            </div>
-          </template>
+            <template x-for="(lora, idx) in activeLoras" :key="lora.filename">
+              <div class="lora-item" :class="{ 'is-off': loraStrengthIs(lora, 0) }">
+                <div class="lora-item-head">
+                  <span class="lora-item-name" x-text="lora.filename" :title="lora.filename"></span>
+                  <button class="icon-btn sm" @click="removeLora(idx)" title="Remove">✕</button>
+                </div>
+                <div class="lora-item-row">
+                  <button class="icon-btn sm" :class="{ active: loraStrengthIs(lora, 0) }"
+                          @click="updateLoraStrength(idx, 0)" title="Strength 0 (off)">0</button>
+                  <button class="icon-btn sm" :class="{ active: loraStrengthIs(lora, 1) }"
+                          @click="updateLoraStrength(idx, 1)" title="Strength 1 (as trained)">1</button>
+                  <input type="range" min="-1" max="2" step="0.05"
+                         :value="lora.strength"
+                         @input="updateLoraStrength(idx, $event.target.value)">
+                  <input type="number" class="lora-strength-value" min="-1" max="2" step="0.05"
+                         :value="lora.strength"
+                         @change="updateLoraStrength(idx, $event.target.value)">
+                </div>
+              </div>
+            </template>
+          </div>
 
         </div><!-- /panel-scroll -->
       </div><!-- /panel-inner -->
@@ -541,7 +561,7 @@
               <span class="info-value" x-text="selectedImageMeta?.cfg_rescale_multiplier ?? '—'"></span>
             </div>
           </div>
-          <div class="info-row">
+          <div class="info-row" x-show="imageCaps(selectedImageMeta).schedulerSwap">
             <button class="info-adopt-btn" @click="adoptField('sampler')" title="Use sampler">↩</button>
             <div class="info-field">
               <span class="info-label">Sampler</span>
@@ -1683,13 +1703,14 @@
                 </div>
                 <div class="model-discover-actions">
                   <select class="quant-select"
-                          x-show="!isInstalled(c) && c.kind !== 'lora' && baseCapabilities(c.base).quantization"
+                          x-show="!isInstalled(c) && c.kind !== 'lora' && baseCapabilities(c.base).quantization && !c.precision_locked"
                           @change="c.quantization = $event.target.value"
                           title="Quantization — INT8: TorchAO weight-only (SANA: bitsandbytes). INT4: bitsandbytes NF4. CUDA only.">
                     <option value="">No quantization</option>
                     <option value="int8">INT8 (8-bit)</option>
                     <option value="int4">INT4 (4-bit)</option>
                   </select>
+                  <span class="quant-chip" x-show="c.precision_locked" x-text="c.precision"></span>
                   <button class="btn-secondary"
                           :disabled="isInstalled(c)"
                           @click="c.kind === 'lora' ? installLoraCandidate(c) : registerCandidate(c)"
@@ -1760,9 +1781,9 @@
             </div>
             <div class="model-row-quant" x-show="!m.merge && !m.transformer_override">
               <label class="field-label" style="margin:0;font-size:11px"
-                     x-show="baseCapabilities(m.base).quantization">Quantization</label>
+                     x-show="baseCapabilities(m.base).quantization && !m.precision_locked">Quantization</label>
               <select class="quant-select"
-                      x-show="baseCapabilities(m.base).quantization"
+                      x-show="baseCapabilities(m.base).quantization && !m.precision_locked"
                       :value="m.quantization || ''"
                       @change="setModelQuantization(m.key, $event.target.value)"
                       title="Quantization — INT8: TorchAO weight-only (SANA: bitsandbytes). INT4: bitsandbytes NF4. CUDA only.; reload model to apply">
@@ -1770,7 +1791,10 @@
                 <option value="int8">INT8 (8-bit)</option>
                 <option value="int4">INT4 (4-bit)</option>
               </select>
-              <span class="quant-hint" x-show="m.quantization && baseCapabilities(m.base).quantization"
+              <!-- Already quantized on disk (diffusers-ui-qt8): the value is the
+                   model's, not a setting, so it is shown rather than offered. -->
+              <span class="quant-chip" x-show="m.precision_locked" x-text="m.precision"></span>
+              <span class="quant-hint" x-show="m.quantization && baseCapabilities(m.base).quantization && !m.precision_locked"
                     title="Model will be reloaded with new quantization on next generation">
                 (applied on next load)
               </span>

@@ -616,6 +616,64 @@ async def test_bases_endpoint_serves_allowed_samplers(client):
     assert "euler_a" not in rows["sana"]["allowed_samplers"]
 
 
+# ---------------------------------------------------------------------------
+# CFG lock for distilled variants — diffusers-ui-zqz
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_enqueue_rejects_off_lock_cfg_on_turbo_variant(client):
+    """Z-Image Turbo bakes guidance into the weights (9-step distillation).
+    A CFG above the locked value re-adds the uncond branch the distillation
+    removed — that must be a 422 at submission, not a corrupted render
+    minutes and one model-load later."""
+    key = await _install(client, "zimage", "Z-Image-Turbo")
+    status, data = await _enqueue(client, key, cfg=4.0)
+    assert status == 422
+    assert "Z-Image-Turbo" in data["detail"] and "CFG" in data["detail"]
+    assert not data.get("items")
+
+
+@pytest.mark.asyncio
+async def test_enqueue_accepts_the_locked_cfg_value(client):
+    key = await _install(client, "zimage", "Z-Image-Turbo")
+    status, data = await _enqueue(client, key, cfg=0.0)
+    assert status == 200
+    assert data["items"][0]["cfg"] == 0.0
+
+
+@pytest.mark.asyncio
+async def test_omitted_cfg_defaults_to_7_5_and_breaks_the_lock(client):
+    """BatchParams.cfg's legacy default (7.5) is NOT exempt — a locked model
+    needs the caller to send the baked value explicitly. The 422 message names
+    it, so legacy clients recover from the error text alone."""
+    key = await _install(client, "krea2", "Krea-2-Turbo")
+    status, data = await _enqueue(client, key)
+    assert status == 422
+    assert "Krea-2-Turbo" in data["detail"]
+
+
+@pytest.mark.asyncio
+async def test_cfg_stays_free_for_non_distilled_model_on_locked_base(client):
+    """The lock is variant-keyed, not base-keyed: a future non-distilled
+    Z-Image checkpoint keeps the user's CFG, and so does a sana whose name
+    merely happens to contain 'turbo' (its base has no cfg_locked row)."""
+    key = await _install(client, "zimage", "Z-Image-Base")
+    status, _ = await _enqueue(client, key, cfg=4.0)
+    assert status == 200
+    key = await _install(client, "sana", "SANA-1.5-turbo")
+    status, _ = await _enqueue(client, key, cfg=4.5)
+    assert status == 200
+
+
+@pytest.mark.asyncio
+async def test_bases_endpoint_serves_cfg_lock(client):
+    """frontend/bases.js cfgLockForModel reads cfg_locked from this row."""
+    rows = {b["id"]: b for b in (await client.get("/api/v2/models/bases")).json()["bases"]}
+    assert rows["zimage"]["variant_defaults"] == [
+        {"substring": "turbo", "steps": 9, "cfg": 0.0, "cfg_locked": True}]
+    assert rows["sana"]["variant_defaults"] == []
+
+
 @pytest.mark.asyncio
 async def test_resubmit_of_a_sana_item_keeps_its_flow_sampler(client):
     key = await _install(client, "sana", "SANA resubmit")

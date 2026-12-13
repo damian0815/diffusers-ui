@@ -14,6 +14,7 @@ from backend.domain import ModelEntry
 from backend.model_registry import null_embed
 from backend.model_registry.bases import BaseSpec, spec_for
 from backend.model_registry.mlx_affine import load_prequant_safetensors_dir
+from backend.model_registry.precision import detect_precision, quant_request_conflict
 
 class _MatMulCastLogFilter(logging.Filter):
     """Drop bitsandbytes' dtype-cast notice (a log record, not a warning)."""
@@ -66,6 +67,19 @@ class PipelineLoader:
         self._unload()
         try:
             spec = spec_for(entry.base)
+            if not entry.merge:
+                # Weights that arrive quantized cannot be re-quantized, and
+                # diffusers ignores the attempt silently (diffusers-ui-qt8) —
+                # refuse before any VRAM is spent rather than running something
+                # other than what the entry claims. Only a *contradiction* is
+                # refused: an entry predating detection may carry the same value
+                # the disk already has, and that request is simply a no-op.
+                conflict = quant_request_conflict(
+                    entry.quantization,
+                    detect_precision(entry.source, entry.source_type, entry.hf_api_key),
+                )
+                if conflict:
+                    raise PipelineLoadError(conflict)
             if entry.merge:
                 self._pipeline = _load_merge_pipeline(entry, self._registry)
             elif spec.loader_kind == "sana":

@@ -95,6 +95,24 @@ function samplingDefaultsForModel(model) {
   return null;
 }
 
+// CFG value a model MUST run with, or null = user's choice. Mirrors backend
+// cfg_constraint_for (diffusers-ui-zqz): the lock lives on a variant_defaults
+// row flagged cfg_locked (distilled checkpoints bake guidance into the
+// weights), matched against the model name, first matching row wins — the same
+// semantics samplingDefaultsForModel uses. Rows hydrated without the flag
+// (pre-change API) simply carry no lock.
+function cfgLockForModel(model) {
+  const spec = baseSpec(model?.base);
+  if (!spec || !model.name) return null;
+  const name = model.name.toLowerCase();
+  for (const v of (spec.variant_defaults || [])) {
+    if (v && v.substring && name.includes(v.substring)) {
+      return v.cfg_locked ? (v.cfg ?? 0) : null;
+    }
+  }
+  return null;
+}
+
 // Samplers a base can actually run, preference-ordered — index 0 is the default
 // the Generate panel selects (and that enqueue_batch fills in server-side when
 // the field is omitted). The list is DECLARED per base in backend/model_registry/
@@ -132,6 +150,7 @@ window.baseSpec = baseSpec;
 window.baseCapabilities = baseCapabilities;
 window.guessBaseFromId = guessBaseFromId;
 window.samplingDefaultsForModel = samplingDefaultsForModel;
+window.cfgLockForModel = cfgLockForModel;
 window.samplersForBase = samplersForBase;
 window.defaultSamplerForBase = defaultSamplerForBase;
 window.FALLBACK_FLOW_MATCH_SAMPLERS = FALLBACK_FLOW_MATCH_SAMPLERS;
