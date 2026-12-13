@@ -568,7 +568,10 @@
               <span class="info-value" x-text="selectedImageMeta?.sampler || '—'"></span>
             </div>
           </div>
-          <div class="info-row">
+          <!-- Gated like the Sampler row above (diffusers-ui-mlw): for swap-less
+               bases the worker keeps the serialized scheduler and ignores
+               prediction_type, so showing it would advertise an inert setting. -->
+          <div class="info-row" x-show="imageCaps(selectedImageMeta).schedulerSwap">
             <button class="info-adopt-btn" @click="adoptField('predictionType')" title="Use prediction type">↩</button>
             <div class="info-field">
               <span class="info-label">Prediction Type</span>
