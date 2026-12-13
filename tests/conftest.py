@@ -154,6 +154,7 @@ async def client(mock_pipeline, tmp_path, monkeypatch):
     monkeypatch.setattr(cfg_mod.settings, "thumbnails_dir", tmp_path / "images" / "thumbs")
     monkeypatch.setattr(cfg_mod.settings, "models_json", tmp_path / "models.json")
     monkeypatch.setattr(cfg_mod.settings, "loras_dir", tmp_path / "loras")
+    monkeypatch.setattr(cfg_mod.settings, "bsf_dir", tmp_path / "bsf")
 
     # Use a file-based SQLite in tmp_path — avoids multi-connection in-memory isolation issues
     db_path = tmp_path / "test.db"
@@ -180,7 +181,8 @@ async def client(mock_pipeline, tmp_path, monkeypatch):
     from backend.model_registry.loader import PipelineLoader
     from backend.pipeline.preview import PreviewBroadcaster
     from backend.pipeline.worker import PipelineWorker
-    from backend.api import queue, images, boards, models, websocket, loras
+    from backend.api import queue, images, boards, models, websocket, loras, bsf
+    from backend.bsf.service import BSFService
     from backend.gallery.db import init_db
     import asyncio
 
@@ -230,6 +232,7 @@ async def client(mock_pipeline, tmp_path, monkeypatch):
     test_app.state.broadcaster = _broadcaster
     test_app.state.worker = _worker
     test_app.state.loader = _loader
+    test_app.state.bsf_service = BSFService(_loader, _registry, _queue, _worker, _broadcaster)
 
     test_app.include_router(queue.router)
     test_app.include_router(images.router)
@@ -237,6 +240,7 @@ async def client(mock_pipeline, tmp_path, monkeypatch):
     test_app.include_router(models.router)
     test_app.include_router(loras.router)
     test_app.include_router(websocket.router)
+    test_app.include_router(bsf.router)
 
     from httpx import AsyncClient, ASGITransport
     async with AsyncClient(

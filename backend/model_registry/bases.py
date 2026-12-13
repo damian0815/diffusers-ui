@@ -64,6 +64,36 @@ class BaseCapabilities:
 
 
 @dataclass(frozen=True)
+class PrequantAffine:
+    """Loader recipe for repos that arrive already int8-quantized in the
+    **MLX-affine** format (``mzbac/*-8bit`` and friends).
+
+    Such a repo is not a valid diffusers snapshot: the transformer subfolder
+    ships ``model-0000N-of-0000M.safetensors`` with no
+    ``diffusion_pytorch_model.safetensors[.index.json]``, and every quantized
+    Linear is a U32-packed ``.weight`` + ``.scales`` + ``.biases`` triple
+    (``backend/model_registry/mlx_affine.py``). ``from_pretrained`` therefore
+    cannot read it at all and the components have to be assembled by hand.
+
+    Two things cannot come from the repo itself and are declared here:
+
+    ``pipeline_class``
+        The repo's ``model_index.json`` is unreliable in exactly these
+        community repos (mzbac's declares ``QwenImagePipeline`` while
+        ``transformer/config.json`` says ``ZImageTransformer2DModel``), so the
+        class to construct is taken from the base, not the snapshot.
+
+    ``te_fallback``
+        The text encoder is MLX-quantized the same way, but ``transformers`` has
+        no affine ingest hook, so it is loaded dense from the canonical repo of
+        the same architecture. The transformer is the big win (7.7 GB vs 33 GB);
+        re-fetching Qwen3-4B is the cheaper half of the old download.
+    """
+    pipeline_class: str
+    te_fallback: str
+
+
+@dataclass(frozen=True)
 class VariantDefault:
     """Sampling default applied when the model NAME contains ``substring``
     (checked against model.name.lower()), e.g. turbo variants."""
@@ -149,6 +179,10 @@ class BaseSpec:
     reinit_scheduler: bool = False               # rebuild scheduler from its config after load
     default_vae_tiling: bool = False             # best-effort VAE tiling even when entry.vae_tiling is False
     load_error_hint: str | None = None           # extra guidance appended to load failures
+    # Set when this base has a pre-quantized MLX-affine repo family the modern
+    # loader must route around ``from_pretrained`` for (diffusers-ui-r5y). None
+    # means no probe at load time at all — no extra network round trip.
+    prequant_affine: PrequantAffine | None = None
 
 
 # Ordered newest / most-specific first — see module docstring.
@@ -264,6 +298,16 @@ BASE_SPECS: dict[str, BaseSpec] = {
         dtype="bfloat16",
         quantizable_components=("transformer", "text_encoder"),
         sampler_family="flow",
+        # mzbac/Z-Image-Turbo-8bit and the rest of the MLX-affine family load
+        # through the hand-assembled path in loader._load_prequant_affine_pipeline
+        # (diffusers-ui-r5y): the snapshot has no diffusers weight filenames and
+        # its Linear weights are U32-packed int8 triples, so from_pretrained
+        # cannot read it. The official repo's model_index.json in that family is
+        # wrong too (it declares QwenImagePipeline), hence the explicit class.
+        prequant_affine=PrequantAffine(
+            pipeline_class="ZImagePipeline",
+            te_fallback="Tongyi-MAI/Z-Image-Turbo",
+        ),
     ),
     "sana": BaseSpec(
         id="sana",

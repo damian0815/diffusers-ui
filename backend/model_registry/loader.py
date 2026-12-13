@@ -13,6 +13,7 @@ from backend.config import settings
 from backend.domain import ModelEntry
 from backend.model_registry import null_embed
 from backend.model_registry.bases import BaseSpec, spec_for
+from backend.model_registry.mlx_affine import load_prequant_safetensors_dir
 
 class _MatMulCastLogFilter(logging.Filter):
     """Drop bitsandbytes' dtype-cast notice (a log record, not a warning)."""
@@ -466,6 +467,12 @@ def _load_modern_pipeline(entry: ModelEntry, spec: BaseSpec):
       quantized either way, so the VAE is never quantized.
 
     ``load_error_hint`` (when set) is appended to every load failure.
+
+    Bases whose ``BaseSpec.prequant_affine`` row is set get one extra probe
+    first (diffusers-ui-r5y): a repo that arrives already int8-quantized in the
+    MLX-affine format is not a readable diffusers snapshot at all, so it detours
+    into ``_load_prequant_affine_pipeline`` instead of failing inside
+    ``from_pretrained``.
     """
     from diffusers import DiffusionPipeline
 
@@ -476,6 +483,10 @@ def _load_modern_pipeline(entry: ModelEntry, spec: BaseSpec):
     )
 
     try:
+        # The probe is gated on the spec so unrelated bases pay no lookup.
+        if spec.prequant_affine is not None and _detect_mlx_affine(entry):
+            return _load_prequant_affine_pipeline(entry, spec)
+
         kwargs: dict = {"dtype": _resolve_dtype(spec.dtype)}
         if entry.hf_api_key:
             kwargs["token"] = entry.hf_api_key
@@ -574,11 +585,318 @@ def _load_modern_pipeline(entry: ModelEntry, spec: BaseSpec):
         # Gated/access/version errors land here. Keep the upstream error text
         # and surface the base's extra guidance (license/token checks, …).
         hint = f" {spec.load_error_hint}" if spec.load_error_hint else ""
+        if _looks_like_affine_repo(exc):
+            hint += f" {_AFFINE_WEIGHT_HINT}"
         raise PipelineLoadError(
             f"Failed to load {spec.id} model {entry.name!r} from "
             f"{entry.source!r} on {settings.device!r}.{hint} "
             f"Upstream error: {exc}"
         ) from exc
+
+
+# Diffusers reports an unreadable component subfolder as a missing
+# ``diffusion_pytorch_model.bin`` (it falls back to that name when neither the
+# safetensors file nor its index exists) — which is exactly what a pre-quantized
+# MLX-affine repo looks like to it. Naming the real cause turns a cryptic dead
+# end into an actionable message for bases without a prequant_affine row.
+_AFFINE_WEIGHT_HINT = (
+    "This repo may be a pre-quantized MLX-affine checkpoint: those ship their "
+    "weights as model-0000N-of-0000M.safetensors with no "
+    "diffusion_pytorch_model.safetensors[.index.json], which diffusers cannot "
+    "read. Only bases declaring a prequant_affine row (currently Z-Image) load "
+    "them — otherwise install the canonical dense repo and quantize on load."
+)
+
+
+def _looks_like_affine_repo(exc: Exception) -> bool:
+    text = str(exc).lower()
+    return "diffusion_pytorch_model.bin" in text and "no file named" in text
+
+
+# ---------------------------------------------------------------------------
+# Pre-quantized MLX-affine repos (diffusers-ui-r5y)
+#
+# ``mzbac/Z-Image-Turbo-8bit`` and the rest of that family are NOT loadable by
+# ``from_pretrained``, for two independent reasons (both verified against the
+# live repo, and documented in EveryDream2trainer's doc/PREQUANT_MLX_AFFINE.md):
+#
+#   1. the transformer subfolder ships ``model-0000N-of-0000M.safetensors`` with
+#      no ``diffusion_pytorch_model.safetensors`` and no index file, so diffusers
+#      gives up and reports the .bin name missing — a hand-written index would
+#      not help, because
+#   2. every quantized Linear is a U32-packed int8 triple
+#      (``.weight`` + ``.scales`` + ``.biases``) that no diffusers or
+#      transformers ingest path understands, and
+#   3. the snapshot's own ``model_index.json`` lies (mzbac declares
+#      ``QwenImagePipeline`` while ``transformer/config.json`` declares
+#      ``ZImageTransformer2DModel``), so the pipeline class comes from the spec.
+#
+# So each component is built standalone and the pipeline is constructed by hand.
+# What this buys is the DOWNLOAD (7.7 GB of transformer weights instead of ~33 GB
+# of bf16 plus the quantize-on-load pass) — not VRAM: the dequantized dense
+# module is materialized on CPU in the spec dtype (~12 GiB resident for the 6.15B
+# Z-Image DiT) before torchao int8 is applied. Direct int8 ingest without the
+# bf16 spike is upstream's v2 and is out of scope here.
+# ---------------------------------------------------------------------------
+
+_AFFINE_MANIFEST = "quantization.json"   # repo-root fingerprint of the format
+
+# Host peak of the whole pre-quantized load, measured on the GPU box
+# (diffusers 0.43.0 / torchao 0.18.0, mzbac/Z-Image-Turbo-8bit, int8):
+# **20.5 GiB RSS** — ~12.3 GiB for the dequantized 6.15B DiT, then the dense
+# bf16 Qwen3-4B fallback encoder (~8 GiB) before torchao shrinks both. Below
+# this floor the load leans on swap or gets OOM-killed by the kernel, and no
+# device_map trick avoids it: the dense module has to exist before torchao can
+# see it (direct int8 ingest is upstream's v2, EveryDream2trainer-72x).
+_PREQUANT_HOST_RAM_GIB = 20.5
+
+
+def _detect_mlx_affine(entry: ModelEntry) -> bool:
+    """True when the model source ships an MLX-affine ``quantization.json``.
+
+    Reads the small root manifest either from the local pipeline dir or, for a
+    Hub repo id, as a single-file download. ANY failure (file absent, unparsable,
+    offline, gated) means "not this format" and the caller falls through to the
+    standard load, which then produces the usual upstream error.
+    """
+    data = _read_affine_manifest(entry)
+    if not isinstance(data, dict):
+        return False
+    if data.get("mode") == "affine":
+        return True
+    layers = data.get("layers")
+    return isinstance(layers, list) and any(
+        isinstance(layer, dict) and layer.get("mode") == "affine" for layer in layers
+    )
+
+
+def _read_affine_manifest(entry: ModelEntry) -> dict | None:
+    """Parse the repo's root ``quantization.json``, or None when there is none."""
+    import json
+
+    source = Path(entry.source)
+    if entry.source_type == "local_path" or source.is_dir():
+        path = source / _AFFINE_MANIFEST
+        if not path.is_file():
+            return None
+    else:
+        try:
+            from huggingface_hub import hf_hub_download
+
+            path = Path(hf_hub_download(
+                repo_id=entry.source, filename=_AFFINE_MANIFEST,
+                token=entry.hf_api_key))
+        except Exception:
+            return None
+
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return json.load(fh)
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def _load_prequant_affine_pipeline(entry: ModelEntry, spec: BaseSpec):
+    """Assemble a pipeline from an MLX-affine repo, component by component.
+
+    Sequenced to keep peak host RAM bounded: the transformer is dequantized and
+    (for ``int8``) torchao-quantized FIRST, freeing the dense bf16 state dict
+    before anything else is loaded. The repo's own subfolder names are the
+    pipeline init kwargs — the diffusers snapshot convention holds for vae /
+    scheduler / tokenizer, which ARE plain diffusers components.
+    """
+    recipe = spec.prequant_affine
+    quant = entry.quantization
+
+    # Affine int8 + bitsandbytes is a contradiction: bnb cannot consume the
+    # dequantized dense module in this flow (upstream refuses it by name too),
+    # and torchao is what the UI already uses for int8. Say so instead of
+    # half-applying a second quantizer on top of the first.
+    if quant == "int4":
+        raise PipelineLoadError(
+            f"{entry.source} is pre-quantized (MLX affine int8); int4 via "
+            "bitsandbytes cannot be applied to it. Choose 'int8' (TorchAO "
+            "int8wo, applied after dequantization) or 'none'."
+        )
+    if quant == "int8":
+        _reject_quant_on_non_cuda()
+
+    repo_dir = _prequant_snapshot_dir(entry)
+    default_dtype, vae_dtype = _prequant_dtypes(spec.dtype)
+
+    transformer = _prequant_transformer(repo_dir, default_dtype, quantize=quant == "int8")
+    vae = _prequant_diffusers_component(repo_dir, "vae", vae_dtype, entry)
+    scheduler = _prequant_scheduler(repo_dir)
+    tokenizer = _prequant_tokenizer(repo_dir, entry)
+    text_encoder = _prequant_text_encoder(entry, recipe, default_dtype, quantize=quant == "int8")
+
+    pipeline = _resolve_diffusers_class(recipe.pipeline_class)(
+        scheduler=scheduler,
+        vae=vae,
+        text_encoder=text_encoder,
+        tokenizer=tokenizer,
+        transformer=transformer,
+    )
+    if spec.reinit_scheduler:
+        pipeline.scheduler = type(pipeline.scheduler).from_config(pipeline.scheduler.config)
+    pipeline.to(device=settings.device)
+    logging.info(
+        "Loaded pre-quantized (mlx_affine) %s model %r from %s: transformer "
+        "dequantized to %s%s, text encoder from %s, placed on %s",
+        spec.id, entry.name, entry.source, default_dtype,
+        " then torchao int8wo" if quant == "int8" else "",
+        recipe.te_fallback, settings.device,
+    )
+    return pipeline
+
+
+def _prequant_snapshot_dir(entry: ModelEntry) -> Path:
+    """Local directory of the affine repo, downloading it with its unusable
+    ``text_encoder/`` subfolder skipped (it comes from the fallback repo)."""
+    source = Path(entry.source)
+    if entry.source_type == "local_path" or source.is_dir():
+        return source
+
+    from huggingface_hub import snapshot_download
+
+    logging.info("Pre-quantized repo %r: downloading (text_encoder/ skipped)", entry.source)
+    return Path(snapshot_download(
+        entry.source, ignore_patterns=["text_encoder/*"], token=entry.hf_api_key))
+
+
+def _prequant_dtypes(spec_dtype: str | dict) -> tuple[object, object]:
+    """(default, vae) torch dtypes for a spec whose dtype may be per-module."""
+    resolved = _resolve_dtype(spec_dtype)
+    if isinstance(resolved, dict):
+        return resolved["default"], resolved.get("vae", resolved["default"])
+    return resolved, resolved
+
+
+def _resolve_diffusers_class(class_name: str):
+    """Look a diffusers class up by the name a config declares."""
+    import diffusers
+
+    cls = getattr(diffusers, class_name, None)
+    if cls is None:
+        raise PipelineLoadError(
+            f"this diffusers release has no class {class_name!r} — update diffusers "
+            "(these repos are only supported by recent releases)"
+        )
+    return cls
+
+
+def _diffusers_class_in_config(config_path: Path):
+    """The diffusers class a component's own ``config.json`` declares.
+
+    Used for the transformer and the VAE: unlike ``model_index.json``, these
+    subfolder configs carry the real class of the weights inside them (mzbac's
+    ``transformer/config.json`` correctly says ``ZImageTransformer2DModel``).
+    """
+    import json
+
+    try:
+        with open(config_path, encoding="utf-8") as fh:
+            class_name = json.load(fh).get("_class_name")
+    except (OSError, json.JSONDecodeError) as exc:
+        raise PipelineLoadError(f"unreadable component config {config_path}: {exc}") from exc
+    if not class_name:
+        raise PipelineLoadError(f"{config_path} declares no _class_name")
+    return _resolve_diffusers_class(class_name)
+
+
+def _prequant_transformer(repo_dir: Path, dtype, quantize: bool):
+    """Meta-build the DiT from its config, then assign dequantized weights."""
+    transformer_dir = repo_dir / "transformer"
+    cls = _diffusers_class_in_config(transformer_dir / "config.json")
+
+    config = cls.load_config(transformer_dir)
+    with torch.device("meta"):
+        transformer = cls.from_config(config)
+
+    peak = _mem_available_gib()
+    if peak is not None and peak < _PREQUANT_HOST_RAM_GIB:
+        logging.warning(
+            "MLX-affine load needs ~%.0f GiB of host RAM to hold the dequantized "
+            "%s transformer (%.1f GiB available) — expect swap thrash or an OOM "
+            "kill. Load a dense repo with int8 instead on a host this small.",
+            _PREQUANT_HOST_RAM_GIB, cls.__name__, peak,
+        )
+    state_dict = load_prequant_safetensors_dir(transformer_dir, out_dtype=dtype)
+    # The unquantized tensors in these shards (norms, biases, small linears) are
+    # stored as F32 and pass through untouched, so align them here BEFORE the
+    # assign: casting the assembled module with ``transformer.to(dtype=...)``
+    # instead makes diffusers emit its "modules that should be kept in float32:
+    # []" warning for a list that is empty, and walks 6B parameters a second time
+    # to convert nothing.
+    state_dict = {
+        key: (value.to(dtype) if value.dtype != dtype and value.dtype.is_floating_point else value)
+        for key, value in state_dict.items()
+    }
+    transformer.load_state_dict(state_dict, strict=True, assign=True)
+    del state_dict
+    gc.collect()
+
+    if quantize:
+        from torchao.quantization import Int8WeightOnlyConfig, quantize_
+
+        quantize_(transformer, Int8WeightOnlyConfig())
+        gc.collect()
+    return transformer
+
+
+def _prequant_diffusers_component(repo_dir: Path, subfolder: str, dtype, entry: ModelEntry):
+    """Load a plain diffusers component subfolder (vae) of an affine repo."""
+    cls = _diffusers_class_in_config(repo_dir / subfolder / "config.json")
+    kwargs: dict = {"subfolder": subfolder, "dtype": dtype}
+    if entry.hf_api_key:
+        kwargs["token"] = entry.hf_api_key
+    return cls.from_pretrained(repo_dir, **kwargs)
+
+
+def _prequant_scheduler(repo_dir: Path):
+    """Scheduler from the repo's ``scheduler/`` config, by its declared class."""
+    import json
+
+    config_path = repo_dir / "scheduler" / "scheduler_config.json"
+    cls_name = None
+    try:
+        with open(config_path, encoding="utf-8") as fh:
+            cls_name = json.load(fh).get("_class_name")
+    except (OSError, json.JSONDecodeError):
+        pass
+    if cls_name:
+        return _resolve_diffusers_class(cls_name).from_pretrained(
+            repo_dir, subfolder="scheduler")
+    from diffusers import FlowMatchEulerDiscreteScheduler
+
+    return FlowMatchEulerDiscreteScheduler.from_pretrained(repo_dir, subfolder="scheduler")
+
+
+def _prequant_tokenizer(repo_dir: Path, entry: ModelEntry):
+    from transformers import AutoTokenizer
+
+    kwargs: dict = {"subfolder": "tokenizer"}
+    if entry.hf_api_key:
+        kwargs["token"] = entry.hf_api_key
+    return AutoTokenizer.from_pretrained(repo_dir, **kwargs)
+
+
+def _prequant_text_encoder(entry: ModelEntry, recipe, dtype, quantize: bool):
+    """Dense text encoder from the fallback repo (its affine shards are
+    unreadable to transformers, so the repo's own copy is not used)."""
+    from transformers import AutoModel
+
+    kwargs: dict = {"subfolder": "text_encoder", "dtype": dtype}
+    if entry.hf_api_key:
+        kwargs["token"] = entry.hf_api_key
+    if quantize:
+        # Same recipe the standard int8 modern path hands transformers' loader
+        # (library-native TorchAoConfig — see _torchao_component_config).
+        kwargs["quantization_config"] = _torchao_component_config("text_encoder")
+    logging.info(
+        "Pre-quantized repo %r ships an unreadable quantized text encoder; "
+        "loading it from %r instead", entry.source, recipe.te_fallback)
+    return AutoModel.from_pretrained(recipe.te_fallback, **kwargs)
 
 
 # ---------------------------------------------------------------------------

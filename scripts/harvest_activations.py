@@ -148,7 +148,7 @@ def main(argv: list[str] | None = None) -> int:
         metadata["patch_grid_w"],
         config.output_dir,
     )
-    log.info("Next: uv run python scripts/train_bsf.py --dataset %s ...", config.output_dir)
+    log.info("Next: uv run python scripts/train_bsf.py --harvest-dir %s --output-dir bsf/<run_name> ...", config.output_dir)
     return 0
 
 

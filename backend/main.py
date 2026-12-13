@@ -27,7 +27,8 @@ from backend.pipeline.preview import PreviewBroadcaster
 from backend.pipeline.worker import PipelineWorker
 from backend.training.trainer import TITrainer
 from backend.training.embeddings import EmbeddingService
-from backend.api import queue, images, boards, models, websocket, loras, training
+from backend.bsf.service import BSFService
+from backend.api import queue, images, boards, models, websocket, loras, training, bsf
 
 logger = logging.getLogger(__name__)
 
@@ -54,6 +55,10 @@ worker = PipelineWorker(
 
 ti_trainer = TITrainer(pipeline_loader, model_registry, broadcaster,
                        embedding_service=embedding_service)
+
+# BSF explorer (diffusers-ui-fmq.5) — reads settings.bsf_dir, guards the GPU
+# against the queue worker, serialized internally.
+bsf_service = BSFService(pipeline_loader, model_registry, queue_manager, worker, broadcaster)
 
 
 @asynccontextmanager
@@ -236,6 +241,7 @@ app.state.loader = pipeline_loader
 app.state.worker = worker
 app.state.ti_trainer = ti_trainer
 app.state.embeddings = embedding_service
+app.state.bsf_service = bsf_service
 
 app.include_router(queue.router)
 app.include_router(images.router)
@@ -244,6 +250,7 @@ app.include_router(models.router)
 app.include_router(websocket.router)
 app.include_router(loras.router)
 app.include_router(training.router)
+app.include_router(bsf.router)
 
 # Serve the frontend as static files (must be last — catch-all)
 _frontend_dir = resources.frontend_dir()
