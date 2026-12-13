@@ -37,12 +37,14 @@ CAPABILITIES: dict[str, BaseCapabilities] = {
 
 # Which prompt-encoder path the worker should run for a base. Kept in a table (rather
 # than leaving an ``if base == ...`` branch in the worker): "sana" runs the Gemma
-# builder, "sdxl"/"sd" share the Compel builder.
+# builder, "sdxl"/"sd" share the Compel builder, "zimage" the Qwen3 chat-template
+# builder (diffusers-ui-xt4).
 _PROMPT_ENCODERS: dict[str, str] = {
     "sd-1": "sd",
     "sd-2": "sd",
     "sdxl": "sdxl",
     "sana": "sana",
+    "zimage": "zimage",
 }
 
 # How a base runs img2img: "native" passes image + strength to __call__,

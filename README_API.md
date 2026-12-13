@@ -783,7 +783,11 @@ string → **400**), but only honored by bases whose `BaseSpec` capability row
 sets `quantization: true` (`sana`, `krea2`, `openmoss`, `zimage`); other bases
 reject it with **400**. Quantized loading requires a CUDA device.  
 `vae_tiling`: enable VAE tiling on load (lower VRAM)  
-`use_compel`: encode prompts via Compel (default `true`; supports weighted syntax and long prompts)
+`use_compel`: encode prompts via Compel (default `true`; honored only for bases
+whose `capabilities.compel` is true — `sd-1`, `sd-2`, `sdxl`, `sana`, and since
+compel 2.7 / diffusers-ui-xt4, `zimage` via `CompelForZImage`). Weighted syntax
+works on all of them; long prompts are chunked for the SD-family bases, while
+zimage mirrors the pipeline's own semantics (truncation at 512 tokens).
 
 **Response** Single model entry dict.
 

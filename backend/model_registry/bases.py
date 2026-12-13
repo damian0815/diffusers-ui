@@ -293,7 +293,13 @@ BASE_SPECS: dict[str, BaseSpec] = {
         # when the weights or the decode are unavailable.
         capabilities=BaseCapabilities(
             resolution_step=16, preview_variant="taef1", scheduler_swap=False, step_callback=True,
-            compel=False, cfg_rescale=False, fp16_autocast=False, img2img=False, loras=True,
+            # compel=True since diffusers-ui-xt4: Compel 2.7's CompelForZImage
+            # wraps parsed prompt branches in the Qwen3 chat template and
+            # mirrors ZImagePipeline._encode_prompt (penultimate non-normalized
+            # hidden states, 512-token truncation, pad trimming), so weighted
+            # syntax works without changing plain-prompt outputs. krea2/openmoss
+            # stay False — that library has no wrappers for their pipelines yet.
+            compel=True, cfg_rescale=False, fp16_autocast=False, img2img=False, loras=True,
             merges=False, quantization=True,
         ),
         class_names=("ZImagePipeline",),
@@ -432,26 +438,45 @@ def sampler_conflict_error(base: str, sampler: str) -> str | None:
     )
 
 
-def cfg_constraint_for(base: str, model_name: str | None) -> float | None:
+def cfg_constraint_for(
+    base: str,
+    model_name: str | None,
+    *,
+    cfg_locked: bool | None = None,
+) -> float | None:
     """The CFG the model *must* run with, or ``None`` = the user's choice.
 
-    The lock is variant-keyed, not base-keyed: it lives on a
-    ``VariantDefault`` row (name-substring match, first row wins — the same
-    semantics ``frontend/bases.js`` uses for defaults) and only applies when
-    that row carries ``cfg_locked``. A distilled ``turbo`` checkpoint has its
-    guidance baked into the weights, while a non-distilled checkpoint of the
-    same base keeps CFG free. Unknown bases raise (like ``samplers_for_base``).
+    When ``cfg_locked`` is explicitly set on a ``ModelEntry``, it is
+    authoritative: ``False`` unlocks CFG regardless of model name; ``True``
+    locks CFG to the matching ``VariantDefault.cfg`` if present, else ``0.0``.
+    When ``cfg_locked`` is ``None`` (legacy entries without the flag), falls
+    back to matching ``VariantDefault`` rows (name-substring match, first row
+    wins) that carry ``cfg_locked=True``. Unknown bases raise (like
+    ``samplers_for_base``).
     """
-    if not model_name:
+    spec = spec_for(base)
+    if cfg_locked is False:
         return None
-    name = model_name.lower()
-    for variant in spec_for(base).variant_defaults:
-        if variant.substring in name:
-            return variant.cfg if variant.cfg_locked else None
-    return None
+    name = (model_name or "").lower()
+    matched_cfg: float | None = None
+    if name:
+        for variant in spec.variant_defaults:
+            if variant.substring in name:
+                if variant.cfg_locked:
+                    matched_cfg = variant.cfg
+                break
+    if cfg_locked is True:
+        return matched_cfg if matched_cfg is not None else 0.0
+    return matched_cfg
 
 
-def cfg_conflict_error(base: str, model_name: str | None, cfg: float) -> str | None:
+def cfg_conflict_error(
+    base: str,
+    model_name: str | None,
+    cfg: float,
+    *,
+    cfg_locked: bool | None = None,
+) -> str | None:
     """Return a human-readable error when ``cfg`` cannot run ``model_name``.
 
     ``None`` means the pair is fine. Mirrors ``sampler_conflict_error``: it is
@@ -459,7 +484,7 @@ def cfg_conflict_error(base: str, model_name: str | None, cfg: float) -> str | N
     bad CFG is a 422 at submission instead of a corrupted render minutes
     later (diffusers-ui-zqz).
     """
-    constraint = cfg_constraint_for(base, model_name)
+    constraint = cfg_constraint_for(base, model_name, cfg_locked=cfg_locked)
     if constraint is None or abs(cfg - constraint) < 1e-6:
         return None
     return (

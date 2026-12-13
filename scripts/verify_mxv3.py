@@ -81,7 +81,8 @@ def make_entry(vae_tiling: bool) -> ModelEntry:
         source_type="hf_repo_id",
         quantization="int8",
         vae_tiling=vae_tiling,
-        use_compel=False,  # zimage caps: compel=False
+        use_compel=False,  # mxv.3 deliberately verifies the raw-string path —
+                           # zimage caps flipped to compel=True by diffusers-ui-xt4
     )
 
 

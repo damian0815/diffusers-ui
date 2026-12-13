@@ -64,6 +64,10 @@ class ContractPipeline:
             "prompt", "negative_prompt", "width", "height",
             "num_inference_steps", "guidance_scale", "generator",
         }
+        if caps.compel:
+            # the real pipeline accepts precomputed embeds (Z-Image: a LIST of
+            # unpadded row tensors, no attention masks — diffusers-ui-xt4)
+            self.allowed |= {"prompt_embeds", "negative_prompt_embeds"}
         if caps.step_callback:
             self.allowed |= {"callback_on_step_end",
                              "callback_on_step_end_tensor_inputs"}
@@ -126,11 +130,33 @@ class ContractPipeline:
         ])
 
 
+def _stub_compel_encoder(monkeypatch, spec):
+    """Contract fakes carry no tokenizer/text_encoder, so the real Compel
+    wrappers cannot run here — the builder itself is unit-tested
+    (test_compel_encoder) and Compel is tested upstream. Bases that declare
+    compel=True get their worker-side builder stubbed with the exact row-list
+    shape the pipeline contract expects (diffusers-ui-xt4)."""
+    if not spec.capabilities.compel:
+        return
+    builders = {"zimage": "build_zimage_prompt_embeds"}
+
+    def _stub(pipe, prompts, neg_prompts):
+        return {
+            "prompt": None,
+            "negative_prompt": None,
+            "prompt_embeds": [torch.zeros(4, 8) for _ in prompts],
+            "negative_prompt_embeds": [torch.zeros(4, 8) for _ in neg_prompts],
+        }
+
+    monkeypatch.setattr(f"backend.pipeline.worker.{builders[spec.id]}", _stub)
+
+
 def _bare_worker(tmp_path, monkeypatch, spec, pipeline=None):
     """PipelineWorker with mocked queue/registry/loader/broadcaster (no DB,
     no GPU) — same harness as test_base_wiring / test_openmoss_worker."""
     monkeypatch.setattr(settings, "images_dir", tmp_path / "images")
     monkeypatch.setattr(settings, "thumbnails_dir", tmp_path / "images" / "thumbs")
+    _stub_compel_encoder(monkeypatch, spec)
     worker = PipelineWorker(
         queue=MagicMock(), registry=MagicMock(),
         loader=MagicMock(), broadcaster=MagicMock(),
@@ -158,7 +184,10 @@ def test_suite_covers_all_known_modern_bases():
 
 
 def test_zimage_is_a_pure_decl_entry():
-    """The epic's proof: zimage needed ZERO other production files."""
+    """The epic's proof: zimage needed ZERO other production files. (The Compel
+    route added later, diffusers-ui-xt4, is still declarative at the base level:
+    the caps flip here plus shared rows in capabilities._PROMPT_ENCODERS and the
+    compel_encoder builder — no worker branches on the base id.)"""
     z = spec_for("zimage")
     assert z.loader_kind == "modern"
     assert z.class_names == ("ZImagePipeline",)
@@ -201,9 +230,17 @@ async def test_generation_call_contract(tmp_path, monkeypatch, spec):
     # cfg=0.0 (Turbo convention) is forwarded UNCHANGED — never clamped
     assert kw["guidance_scale"] == 0.0
     assert kw["num_inference_steps"] == 4
-    # raw string prompts (compel=False on every modern base)
-    assert isinstance(kw["prompt"], str)
-    assert "prompt_embeds" not in kw
+    # Prompt kwargs follow the caps: compel=False bases (krea2/openmoss) get raw
+    # strings; zimage's CompelForZImage route (diffusers-ui-xt4, builder stubbed
+    # by _stub_compel_encoder) hands the pipeline its list-form embeds with the
+    # strings suppressed.
+    if caps.compel:
+        assert kw["prompt"] is None and kw["negative_prompt"] is None
+        assert isinstance(kw["prompt_embeds"], list)
+        assert len(kw["prompt_embeds"]) == len(kw["negative_prompt_embeds"]) == 1
+    else:
+        assert isinstance(kw["prompt"], str)
+        assert "prompt_embeds" not in kw
     # guidance_rescale absent (cfg_rescale=False)
     assert "guidance_rescale" not in kw
     # callback_on_step_end present iff step_callback
@@ -457,6 +494,10 @@ async def modern_client(client, monkeypatch):
         return pipe
 
     monkeypatch.setattr(PipelineLoader, "load", fake_load)
+    # zimage's caps.compel sends the live worker through CompelForZImage —
+    # same stub as _bare_worker; compel=False specs are no-ops here.
+    for spec in MODERN_SPECS:
+        _stub_compel_encoder(monkeypatch, spec)
     worker = client._transport.app.state.worker
     task = asyncio.create_task(worker.run())
     try:

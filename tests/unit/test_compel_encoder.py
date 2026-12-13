@@ -8,6 +8,7 @@ from backend.pipeline.compel_encoder import (
     build_prompt_embeds,
     build_sana_prompt_embeds,
     build_sana_prompt_embeds_native,
+    build_zimage_prompt_embeds,
 )
 
 
@@ -161,6 +162,52 @@ def test_build_prompt_embeds_sdxl_uses_compel_for_sdxl_with_pooled(fake_prompt_w
     assert fake_prompt_wrappers["sdxl"]["prompts"] == prompts
     assert fake_prompt_wrappers["sdxl"]["negative_prompt"] == neg_prompts
     assert fake_prompt_wrappers["sd"] is None
+
+
+# ── Z-Image (Qwen3, compel>=2.7) — diffusers-ui-xt4 ─────────────────────────
+
+
+class _FakeZImageConditioning:
+    """Shaped like CompelForZImage's LabelledConditioning: LIST-of-tensor rows
+    (unpadded, pad-trimmed), no attention masks — what ZImagePipeline encodes
+    internally and what its __call__ consumes."""
+
+    def __init__(self):
+        self.embeds = [torch.zeros(5, 8), torch.zeros(7, 8)]
+        self.negative_embeds = [torch.zeros(4, 8), torch.zeros(4, 8)]
+
+
+def test_build_zimage_prompt_embeds_maps_list_form_rows(monkeypatch):
+    seen = {}
+    cond = _FakeZImageConditioning()
+
+    def fake_wrapper(pipe):
+        seen["pipe"] = pipe
+
+        def _call(prompts, negative_prompt=None):
+            seen["prompts"] = prompts
+            seen["negative_prompt"] = negative_prompt
+            return cond
+
+        return _call
+
+    monkeypatch.setattr(compel, "CompelForZImage", fake_wrapper)
+
+    prompts = ["a cat++", "a dog"]
+    neg_prompts = ["blurry", ""]
+    kwargs = build_zimage_prompt_embeds("fake-pipeline", prompts, neg_prompts)
+
+    assert seen["pipe"] == "fake-pipeline"
+    assert seen["prompts"] == prompts
+    assert seen["negative_prompt"] == neg_prompts
+    # rows handed through verbatim (list of tensors, NOT a stacked batch)
+    assert kwargs["prompt_embeds"] is cond.embeds
+    assert kwargs["negative_prompt_embeds"] is cond.negative_embeds
+    # strings suppressed so __call__ skips its own encoding
+    assert kwargs["prompt"] is None
+    assert kwargs["negative_prompt"] is None
+    # no masks: ZImagePipeline derives nothing from them (it pads+trims itself)
+    assert not any("attention_mask" in k for k in kwargs)
 
 
 # ── trained CFG null (y_embedding) override — diffusers-ui-vus ──────────────

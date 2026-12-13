@@ -39,6 +39,7 @@ from backend.pipeline.compel_encoder import (
     build_prompt_embeds,
     build_sana_prompt_embeds,
     build_sana_prompt_embeds_native,
+    build_zimage_prompt_embeds,
 )
 from backend.pipeline.mem_stats import MemoryAdvisor
 from backend.prompt_utils import EMBEDDING_RE, expand_prompt
@@ -733,44 +734,57 @@ class PipelineWorker:
         # Encode prompts.
         # When use_compel is ON (default), encode via Compel — this supports
         # weighted syntax and long prompts. CompelForSana handles SANA's Gemma
-        # text encoder. When OFF, pass raw strings and let the pipeline encode
-        # internally. Encoding runs in a thread because it calls the GPU-bound
-        # text encoder.
+        # text encoder; CompelForZImage (compel>=2.7) the Z-Image Qwen3 chat
+        # template (diffusers-ui-xt4). When OFF, pass raw strings and let the
+        # pipeline encode internally. Encoding runs in a thread because it calls
+        # the GPU-bound text encoder.
         # Per-item CFG-null choice (diffusers-ui-gs7): rows that asked for the
         # trained null need us to hold the negative embeddings, which both sana
         # encoders do — the choice is deliberately independent of use_compel.
+        # The whole block fails loud: an encode error after mark_processing
+        # would otherwise leave the batch stuck in "processing" (a raise that
+        # escapes _run_batch is only logged by the worker loop).
         trained_null_flags = [i.params.null_conditioning == "trained" for i in batch]
-        if entry.use_compel and caps.compel:
-            encoder = prompt_encoder_for(entry.base)
-            if encoder == "sana":
-                prompt_kwargs: dict = await asyncio.to_thread(
-                    build_sana_prompt_embeds, pipeline, prompts, neg_prompts,
+        try:
+            if entry.use_compel and caps.compel:
+                encoder = prompt_encoder_for(entry.base)
+                if encoder == "sana":
+                    prompt_kwargs: dict = await asyncio.to_thread(
+                        build_sana_prompt_embeds, pipeline, prompts, neg_prompts,
+                        trained_null_flags,
+                    )
+                elif encoder == "zimage":
+                    prompt_kwargs = await asyncio.to_thread(
+                        build_zimage_prompt_embeds, pipeline, prompts, neg_prompts,
+                    )
+                else:
+                    prompt_kwargs = await asyncio.to_thread(
+                        build_prompt_embeds, pipeline, prompts, neg_prompts,
+                        is_sdxl=(encoder == "sdxl"),
+                    )
+            elif caps.trained_null and any(
+                wanted and not n.strip()
+                for wanted, n in zip(trained_null_flags, neg_prompts)
+            ):
+                # Compel off, but a trained null is asked for: precompute with the
+                # pipeline's own encoder — same prompt semantics as the raw-string
+                # path, and the override becomes possible (diffusers-ui-gs7).
+                prompt_kwargs = await asyncio.to_thread(
+                    build_sana_prompt_embeds_native, pipeline, prompts, neg_prompts,
                     trained_null_flags,
+                    guidance_scale=params.cfg,
+                    complex_human_instruction=pipeline_call_extras(entry.base).get(
+                        "complex_human_instruction"),
                 )
             else:
-                prompt_kwargs = await asyncio.to_thread(
-                    build_prompt_embeds, pipeline, prompts, neg_prompts,
-                    is_sdxl=(encoder == "sdxl"),
-                )
-        elif caps.trained_null and any(
-            wanted and not n.strip()
-            for wanted, n in zip(trained_null_flags, neg_prompts)
-        ):
-            # Compel off, but a trained null is asked for: precompute with the
-            # pipeline's own encoder — same prompt semantics as the raw-string
-            # path, and the override becomes possible (diffusers-ui-gs7).
-            prompt_kwargs = await asyncio.to_thread(
-                build_sana_prompt_embeds_native, pipeline, prompts, neg_prompts,
-                trained_null_flags,
-                guidance_scale=params.cfg,
-                complex_human_instruction=pipeline_call_extras(entry.base).get(
-                    "complex_human_instruction"),
-            )
-        else:
-            prompt_kwargs = {
-                "prompt": prompts if len(prompts) > 1 else prompts[0],
-                "negative_prompt": neg_prompts if len(neg_prompts) > 1 else neg_prompts[0],
-            }
+                prompt_kwargs = {
+                    "prompt": prompts if len(prompts) > 1 else prompts[0],
+                    "negative_prompt": neg_prompts if len(neg_prompts) > 1 else neg_prompts[0],
+                }
+        except Exception as exc:
+            logger.exception("Prompt encoding failed for base %s", entry.base)
+            await self._fail_batch(batch, f"Prompt encoding failed: {exc}")
+            return False
 
         # Metadata must describe the render: with no recovered y_embedding, a blank
         # negative used the encoded empty string whatever was asked. (Items with a

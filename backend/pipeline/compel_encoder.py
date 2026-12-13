@@ -1,5 +1,5 @@
 """
-Compel-based prompt encoding for SD 1.x / 2.x, SDXL and SANA pipelines.
+Compel-based prompt encoding for SD 1.x / 2.x, SDXL, SANA and Z-Image pipelines.
 
 Compel (https://github.com/damian0815/compel) enables:
   - Weighted prompt syntax: (term:1.5), (term:0.8), (term--)
@@ -18,6 +18,10 @@ Usage (SDXL):
 Usage (SANA):
     kwargs = build_sana_prompt_embeds(pipeline, prompts, neg_prompts,
                                       use_trained_null=[...])  # per-item CFG null
+    pipeline(**kwargs, width=..., ...)
+
+Usage (Z-Image):
+    kwargs = build_zimage_prompt_embeds(pipeline, prompts, neg_prompts)
     pipeline(**kwargs, width=..., ...)
 """
 from __future__ import annotations
@@ -282,3 +286,45 @@ def build_sana_prompt_embeds(
             "empty string instead."
         )
     return kwargs
+
+
+def build_zimage_prompt_embeds(
+    pipeline,
+    prompts: list[str],
+    neg_prompts: list[str],
+) -> dict:
+    """
+    Encode *prompts* and *neg_prompts* for a Z-Image pipeline using
+    ``CompelForZImage`` (compel >= 2.7 — Qwen3 text encoder; diffusers-ui-xt4).
+
+    Unlike the CLIP/Gemma builders, ``ZImagePipeline`` consumes a **list of
+    unpadded per-row embedding tensors** and no attention masks: its own
+    ``_encode_prompt`` trims pad rows before returning. ``CompelForZImage``
+    reproduces that path exactly — Qwen3 chat template (``enable_thinking=True``,
+    the pipeline's hard-coded value), penultimate non-normalized hidden states,
+    truncation at ``max_sequence_length=512`` (the pipeline default; long prompts
+    are TRUNCATED here, not chunked — same semantics as the raw-string path) —
+    and wraps the PARSED branches so template control tokens stay unweighted
+    while ``(term:1.5)``/``++`` syntax and ``.blend()``/``.and()`` keep working.
+
+    ``prompt`` / ``negative_prompt`` are forwarded as ``None`` so the pipeline
+    skips its internal encoding (its guard at ``prompt_embeds is not None and
+    prompt is None`` reads exactly these keys).
+
+    Args:
+        pipeline:    a loaded ``ZImagePipeline``.
+        prompts:     positive prompt strings, one per batch item.
+        neg_prompts: negative prompt strings, same length as *prompts*.
+
+    Returns:
+        dict of pipeline keyword arguments.
+    """
+    from compel import CompelForZImage
+
+    cond = CompelForZImage(pipeline)(prompts, negative_prompt=neg_prompts)
+    return {
+        "prompt": None,
+        "negative_prompt": None,
+        "prompt_embeds": cond.embeds,
+        "negative_prompt_embeds": cond.negative_embeds,
+    }

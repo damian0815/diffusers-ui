@@ -63,6 +63,19 @@ def test_prompt_encoders():
     assert prompt_encoder_for("sd-2") == "sd"
     assert prompt_encoder_for("sdxl") == "sdxl"
     assert prompt_encoder_for("sana") == "sana"
+    # diffusers-ui-xt4: CompelForZImage (compel>=2.7) — the caps flip must come
+    # with this route, or the worker KeyErrors the moment a zimage batch runs.
+    assert prompt_encoder_for("zimage") == "zimage"
+
+
+def test_compel_rows():
+    """Which bases may route prompts through Compel at all. Z-Image joined with
+    compel 2.7 (diffusers-ui-xt4); krea2/openmoss still have no Compel wrapper,
+    so their Generate controls stay hidden and batches take raw strings."""
+    for base in ("sd-1", "sd-2", "sdxl", "sana", "zimage"):
+        assert capabilities_for(base).compel is True, base
+    for base in ("krea2", "openmoss"):
+        assert capabilities_for(base).compel is False, base
 
 
 def test_img2img_impls():
