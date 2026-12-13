@@ -675,6 +675,44 @@ async def test_bases_endpoint_serves_cfg_lock(client):
 
 
 @pytest.mark.asyncio
+async def test_per_model_cfg_locked_flag_install_patch_and_rename(client):
+    """Explicit cfg_locked on install/PATCH overrides the 'turbo' name heuristic
+    and survives model renames."""
+    # 1. Install without 'turbo' in name, explicitly locked
+    resp = await client.post(
+        "/api/v2/models/install?source=org/custom-distilled",
+        json={"name": "Custom Distilled", "base": "zimage",
+              "source_type": "hf_repo_id", "cfg_locked": True},
+    )
+    assert resp.status_code == 200
+    m = resp.json()
+    assert m["cfg_locked"] is True
+    key = m["key"]
+
+    status, _ = await _enqueue(client, key, cfg=4.0)
+    assert status == 422
+    status, _ = await _enqueue(client, key, cfg=0.0)
+    assert status == 200
+
+    # 2. Rename preserves the explicit lock
+    patch = await client.patch(f"/api/v2/models/{key}", json={"name": "Renamed Checkpoint"})
+    assert patch.status_code == 200
+    assert patch.json()["cfg_locked"] is True
+    status, _ = await _enqueue(client, key, cfg=4.0)
+    assert status == 422
+
+    # 3. PATCH cfg_locked=False unlocks CFG even if renamed to contain 'turbo'
+    patch = await client.patch(
+        f"/api/v2/models/{key}",
+        json={"name": "Z-Image-Turbo-Unlocked", "cfg_locked": False},
+    )
+    assert patch.status_code == 200
+    assert patch.json()["cfg_locked"] is False
+    status, _ = await _enqueue(client, key, cfg=4.0)
+    assert status == 200
+
+
+@pytest.mark.asyncio
 async def test_resubmit_of_a_sana_item_keeps_its_flow_sampler(client):
     key = await _install(client, "sana", "SANA resubmit")
     _status, data = await _enqueue(client, key)

@@ -129,12 +129,15 @@ function app() {
       quantization: '',
       vaeTiling: false,
       useCompel: true,
+      cfgLocked: false,
+      _cfgLockedManual: false,
       pending: false,
     },
     modelEditingKey: null,
     modelEditName: '',
     vaeTilingPendingKey: null,
     useCompelPendingKey: null,
+    cfgLockedPendingKey: null,
     autoSelectLatest: true,
     hfOpen: false,        // ── Add from HuggingFace expandable panel
     mergeOpen: false,     // ── Add Merge expandable panel (inline since diffusers-ui-dox)
@@ -384,6 +387,7 @@ function app() {
         if (typeof saved.hfInstall.quantization === 'string')  this.hfInstall.quantization = saved.hfInstall.quantization;
         if (typeof saved.hfInstall.vaeTiling === 'boolean')     this.hfInstall.vaeTiling = saved.hfInstall.vaeTiling;
         if (typeof saved.hfInstall.useCompel === 'boolean')     this.hfInstall.useCompel = saved.hfInstall.useCompel;
+        if (typeof saved.hfInstall.cfgLocked === 'boolean')     this.hfInstall.cfgLocked = saved.hfInstall.cfgLocked;
         this.hfInstall._nameAutoFilled = false;
       }
 
@@ -414,6 +418,7 @@ function app() {
           quantization: this.hfInstall.quantization,
           vaeTiling: this.hfInstall.vaeTiling,
           useCompel: this.hfInstall.useCompel,
+          cfgLocked: this.hfInstall.cfgLocked,
         },
       };
       if (flush) Persist.flush(UI_STATE_KEY, state);
@@ -628,7 +633,7 @@ function app() {
         prompt: promptOverride ?? this.prompt,
         negative_prompt: negOverride ?? this.negativePrompt,
         seed: this.seed, width: this.width, height: this.height,
-        steps: this.steps, cfg: this.cfg,
+        steps: this.steps, cfg: this.cfgLock() ?? this.cfg,
         cfg_rescale_multiplier: this.cfgRescale,
         sampler: this.sampler,
         prediction_type: this.predictionType,
@@ -1132,7 +1137,7 @@ function app() {
       if (what === 'all' || what === 'size')    { this._conformResolution('incoming', { width: meta.width, height: meta.height }); }
       if (what === 'all' || what === 'model')   { this.modelKey = meta.model_key || this.modelKey; }
       if (what === 'all' || what === 'seed')    { this.seed = meta.seed; }
-      if (what === 'all' || what === 'steps')   { this.steps = meta.steps; this.cfg = meta.cfg; this.cfgRescale = meta.cfg_rescale_multiplier; this.sampler = meta.sampler; this.predictionType = meta.prediction_type || 'default'; this._coerceSamplerToBase(); }
+      if (what === 'all' || what === 'steps')   { this.steps = meta.steps; this.cfg = meta.cfg; this.cfgRescale = meta.cfg_rescale_multiplier; this.sampler = meta.sampler; this.predictionType = meta.prediction_type || 'default'; this._coerceSamplerToBase(); this._coerceCfgToModel(); }
       if (what === 'all' && meta.source_image) {
         this.sourceImage = {
           name: meta.source_image,
@@ -1758,7 +1763,12 @@ function app() {
       this.discoverOpen = true;   // results render inside the section
       try {
         const data = await (await fetch('/api/v2/models/scan_hf_cache')).json();
-        this.candidates = data.candidates || [];
+        this.candidates = (data.candidates || []).map(c => ({
+          ...c,
+          cfg_locked: typeof c.cfg_locked === 'boolean'
+            ? c.cfg_locked
+            : defaultCfgLockedForName(c.name, c.source),
+        }));
         this.scanDone = true;
       } catch (e) { this._setError(`Scan failed: ${e.message}`); }
     },
@@ -1768,7 +1778,12 @@ function app() {
       this.discoverOpen = true;   // results render inside the section
       try {
         const data = await (await fetch(`/api/v2/models/scan_local_dir?path=${encodeURIComponent(this.localScanPath)}`)).json();
-        this.candidates = data.candidates || [];
+        this.candidates = (data.candidates || []).map(c => ({
+          ...c,
+          cfg_locked: typeof c.cfg_locked === 'boolean'
+            ? c.cfg_locked
+            : defaultCfgLockedForName(c.name, c.source),
+        }));
         this.scanDone = true;
       } catch (e) { this._setError(`Scan failed: ${e.message}`); }
     },
@@ -1790,6 +1805,7 @@ function app() {
           name: candidate.name,
           base: candidate.base,
           source_type: candidate.source_type,
+          cfg_locked: !!candidate.cfg_locked,
           ...(quant ? { quantization: quant } : {}),
         };
         const resp = await fetch(`/api/v2/models/install?${new URLSearchParams({ source: candidate.source })}`, {
@@ -1827,7 +1843,7 @@ function app() {
       return guessBaseFromId(id);
     },
 
-    // Called whenever the repoId input changes — keeps name and base in sync.
+    // Called whenever the repoId input changes — keeps name, base, and default CFG lock in sync.
     onHfRepoIdInput() {
       const id = this._normaliseHfRepoId(this.hfInstall.repoId);
       const short = id.split('/').pop() || '';
@@ -1836,6 +1852,16 @@ function app() {
         this.hfInstall._nameAutoFilled = true;
       }
       this.hfInstall.base = this._guessBaseFromId(id);
+      if (!this.hfInstall._cfgLockedManual) {
+        this.hfInstall.cfgLocked = defaultCfgLockedForName(this.hfInstall.name, id);
+      }
+    },
+
+    onHfNameInput() {
+      this.hfInstall._nameAutoFilled = false;
+      if (!this.hfInstall._cfgLockedManual) {
+        this.hfInstall.cfgLocked = defaultCfgLockedForName(this.hfInstall.name, this.hfInstall.repoId);
+      }
     },
 
     // Install-card notice for the selected base (license / remote-code warnings),
@@ -1861,6 +1887,7 @@ function app() {
           ...(this.hfInstall.quantization     ? { quantization:  this.hfInstall.quantization }      : {}),
           vae_tiling: this.hfInstall.vaeTiling,
           use_compel: this.hfInstall.useCompel,
+          cfg_locked: !!this.hfInstall.cfgLocked,
         };
         const resp = await fetch(`/api/v2/models/install?${new URLSearchParams({ source: repoId })}`, {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -1869,7 +1896,7 @@ function app() {
         if (!resp.ok) throw new Error(await resp.text());
         await this.loadModels();
         // Reset form on success
-        this.hfInstall = { repoId: '', name: '', base: 'sd-1', apiKey: '', quantization: '', vaeTiling: false, useCompel: true, pending: false };
+        this.hfInstall = { repoId: '', name: '', base: 'sd-1', apiKey: '', quantization: '', vaeTiling: false, useCompel: true, cfgLocked: false, _cfgLockedManual: false, pending: false };
       } catch (e) {
         this._setError(`Install failed: ${e.message}`);
       } finally {
@@ -1950,6 +1977,21 @@ function app() {
         await this.loadModels();
       } catch (e) { this._setError(`Could not update Compel: ${e.message}`); }
       finally { this.useCompelPendingKey = null; }
+    },
+
+    async setModelCfgLocked(key, locked) {
+      this.cfgLockedPendingKey = key;
+      try {
+        const resp = await fetch(`/api/v2/models/${key}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ cfg_locked: !!locked }),
+        });
+        if (!resp.ok) throw new Error(await resp.text());
+        await this.loadModels();
+        this._coerceCfgToModel();
+      } catch (e) { this._setError(`Could not update CFG lock: ${e.message}`); }
+      finally { this.cfgLockedPendingKey = null; }
     },
 
     toggleMerge() {

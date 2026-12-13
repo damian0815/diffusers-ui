@@ -91,6 +91,7 @@ class ModelRegistry:
         quantization: str | None = None,
         vae_tiling: bool = False,
         use_compel: bool = True,
+        cfg_locked: bool | None = None,
     ) -> ModelEntry:
         """Create a new entry with a generated UUID key and register it.
 
@@ -113,6 +114,7 @@ class ModelRegistry:
             quantization=quantization,
             vae_tiling=vae_tiling,
             use_compel=use_compel,
+            cfg_locked=cfg_locked,
         )
         return self.add(entry)
 
@@ -150,6 +152,15 @@ class ModelRegistry:
         if entry is None:
             raise ModelNotFoundError(f"No model with key {key!r}")
         entry.use_compel = bool(enabled)
+        self._save()
+        return entry
+
+    def update_cfg_locked(self, key: str, locked: bool) -> ModelEntry:
+        """Explicitly lock (CFG=0) or unlock CFG for a registered model."""
+        entry = self._entries.get(key)
+        if entry is None:
+            raise ModelNotFoundError(f"No model with key {key!r}")
+        entry.cfg_locked = bool(locked)
         self._save()
         return entry
 

@@ -236,6 +236,17 @@ def test_cfg_conflict_error_names_the_model_and_locked_value():
     assert cfg_conflict_error("zimage", "Z-Image", 4.0) is None
 
 
+def test_explicit_cfg_locked_overrides_name_heuristic():
+    """Explicit per-model cfg_locked is authoritative over substring matching."""
+    # Explicitly locked even when name has no "turbo" and base has no variant row
+    assert cfg_constraint_for("sdxl", "My Distilled Model", cfg_locked=True) == 0.0
+    assert cfg_conflict_error("sdxl", "My Distilled Model", 7.5, cfg_locked=True) is not None
+    assert cfg_conflict_error("sdxl", "My Distilled Model", 0.0, cfg_locked=True) is None
+    # Explicitly unlocked even when name contains "turbo" on a locked base
+    assert cfg_constraint_for("zimage", "Z-Image-Turbo", cfg_locked=False) is None
+    assert cfg_conflict_error("zimage", "Z-Image-Turbo", 4.0, cfg_locked=False) is None
+
+
 def test_public_dict_exposes_cfg_locked_flag():
     """frontend/bases.js cfgLockForModel keys the input lock off this member;
     bases without rows (sana) are served an empty list."""

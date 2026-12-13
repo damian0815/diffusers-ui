@@ -185,6 +185,9 @@ class ModelEntry:
     quantization: str | None = None      # validated against VALID_QUANTIZATIONS; honored by sana/openmoss loaders
     vae_tiling: bool = False             # enable VAE tiling on load (lower VRAM)
     use_compel: bool = True    # encode prompts via Compel (weighted syntax, long prompts)
+    # Per-model CFG lock (None = legacy entry, fall back to BaseSpec variant_defaults;
+    # True = guidance-distilled / locked to CFG=0; False = explicitly unlocked).
+    cfg_locked: bool | None = None
     merge: list[MergeComponent] | None = None   # present only on merge entries
     # Composed models (diffusers-ui-dox): absolute path to a .safetensors holding
     # a SanaTransformer2DModel state dict that PipelineLoader swaps into the base

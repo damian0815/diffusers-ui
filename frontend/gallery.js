@@ -957,6 +957,9 @@ function gallery() {
       this.regenModal._enqueuing = true;
       this.regenModal._progress = { done: 0, total: names.length };
 
+      const targetModel = (this.availableModels || []).find(m => m.key === modelKey);
+      const lockedCfg = typeof cfgLockForModel === 'function' ? cfgLockForModel(targetModel) : null;
+
       try {
         for (const name of names.toReversed()) {
           const metaResp = await fetch(`/api/v1/images/i/${name}/metadata`);
@@ -970,7 +973,7 @@ function gallery() {
             width: meta.width,
             height: meta.height,
             steps: meta.steps,
-            cfg: meta.cfg,
+            cfg: lockedCfg !== null ? lockedCfg : meta.cfg,
             cfg_rescale_multiplier: meta.cfg_rescale_multiplier || 0.0,
             sampler: meta.sampler,
             prediction_type: meta.prediction_type || "default",

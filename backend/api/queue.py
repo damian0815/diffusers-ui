@@ -319,7 +319,9 @@ async def enqueue_batch(queue_id: str, request: Request, body: dict = Body(...))
     if model_entry is not None:
         try:
             cfg_conflict = cfg_conflict_error(
-                model_entry.base, model_entry.name, batch.cfg)
+                model_entry.base, model_entry.name, batch.cfg,
+                cfg_locked=model_entry.cfg_locked,
+            )
         except KeyError:
             cfg_conflict = None
         if cfg_conflict is not None:

@@ -181,7 +181,7 @@ describe('app _persistUiState', () => {
     expect(raw.prompt).toBe('hello world');
     expect(raw.seed).toBe(7);
     expect(raw.modelKey).toBe('m1');
-    expect(raw.hfInstall).toEqual({ repoId: 'o/r', name: 'Repo', base: 'sdxl', quantization: 'int8', vaeTiling: false, useCompel: true });
+    expect(raw.hfInstall).toEqual({ repoId: 'o/r', name: 'Repo', base: 'sdxl', quantization: 'int8', vaeTiling: false, useCompel: true, cfgLocked: false });
     expect(raw.hfInstall.apiKey).toBeUndefined();
 
     const c2 = window.app();
@@ -418,6 +418,56 @@ describe('CFG lock comes from the BaseSpec (diffusers-ui-zqz)', () => {
     c._coerceCfgToModel();
     expect(c.cfg).toBe(4.0);
     expect(c.cfgLock()).toBeNull();
+  });
+
+  it('adoptSettings("steps" / "all") and _buildEnqueueBody honor cfgLock', () => {
+    window.setBaseSpecs(LOCKED_SPECS);
+    const c = window.app();
+    c.models = [{ key: 't1', base: 'zimg', name: 'Z-Image-Turbo' }];
+    c.modelKey = 't1';
+    c.selectedImageMeta = {
+      prompt: 'hi', negative_prompt: '', model_key: 't1',
+      width: 512, height: 512, steps: 28, cfg: 7.5,
+      cfg_rescale_multiplier: 0, sampler: 'euler_flowmatch_dynshift',
+      prediction_type: 'default', seed: 42,
+    };
+
+    c.adoptSettings('steps');
+    expect(c.cfg).toBe(0);
+
+    c.cfg = 4.5; // simulate drifted state
+    expect(c._buildEnqueueBody(false).batch.cfg).toBe(0);
+
+    c.adoptSettings('all');
+    expect(c.cfg).toBe(0);
+  });
+
+  it('explicit model.cfg_locked overrides name heuristic and HF install defaults from turbo', () => {
+    window.setBaseSpecs(LOCKED_SPECS);
+    // Explicit boolean beats name matching in both directions
+    expect(window.cfgLockForModel({ base: 'sd-1', name: 'Custom Distilled', cfg_locked: true })).toBe(0);
+    expect(window.cfgLockForModel({ base: 'zimg', name: 'Z-Image-Turbo', cfg_locked: false })).toBeNull();
+    // Helper defaults true iff 'turbo' appears in name or source
+    expect(window.defaultCfgLockedForName('Z-Image-Turbo')).toBe(true);
+    expect(window.defaultCfgLockedForName('Custom', 'org/model-turbo-v1')).toBe(true);
+    expect(window.defaultCfgLockedForName('Z-Image-Base', 'org/z-image')).toBe(false);
+
+    // HF install auto-checks cfgLocked when 'turbo' is in repoId, unless manually toggled
+    const c = window.app();
+    c.hfInstall.repoId = 'Tongyi-MAI/Z-Image-Turbo';
+    c.onHfRepoIdInput();
+    expect(c.hfInstall.cfgLocked).toBe(true);
+
+    c.hfInstall.repoId = 'Tongyi-MAI/Z-Image-Base';
+    c.onHfRepoIdInput();
+    expect(c.hfInstall.cfgLocked).toBe(false);
+
+    // Manual override is respected on subsequent edits
+    c.hfInstall.cfgLocked = true;
+    c.hfInstall._cfgLockedManual = true;
+    c.hfInstall.repoId = 'org/plain-model';
+    c.onHfRepoIdInput();
+    expect(c.hfInstall.cfgLocked).toBe(true);
   });
 });
 

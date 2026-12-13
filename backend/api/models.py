@@ -9,7 +9,11 @@ import asyncio
 
 from backend.domain import ModelEntry
 from backend.model_registry import null_embed
-from backend.model_registry.bases import all_base_specs, spec_to_public_dict
+from backend.model_registry.bases import (
+    all_base_specs,
+    cfg_constraint_for,
+    spec_to_public_dict,
+)
 from backend.model_registry.registry import (
     ModelNotFoundError,
     ModelMergeError,
@@ -34,6 +38,7 @@ class InstallBody(BaseModel):
     quantization: str | None = None
     vae_tiling: bool = False
     use_compel: bool = True
+    cfg_locked: bool | None = None
 
 
 class UpdateBody(BaseModel):
@@ -42,6 +47,7 @@ class UpdateBody(BaseModel):
     quantization: str | None = None
     vae_tiling: bool | None = None
     use_compel: bool | None = None
+    cfg_locked: bool | None = None
 
 
 class MergeComponentBody(BaseModel):
@@ -264,6 +270,7 @@ async def install_model(source: str, body: InstallBody, request: Request):
             quantization=body.quantization,
             vae_tiling=body.vae_tiling,
             use_compel=body.use_compel,
+            cfg_locked=body.cfg_locked,
         )
     except QuantizationNotSupportedError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
@@ -320,6 +327,8 @@ async def update_model(key: str, body: UpdateBody, request: Request):
             entry = registry.update_vae_tiling(key, body.vae_tiling)
         if body.use_compel is not None:
             entry = registry.update_use_compel(key, body.use_compel)
+        if body.cfg_locked is not None:
+            entry = registry.update_cfg_locked(key, body.cfg_locked)
     except ModelNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
     except QuantizationNotSupportedError as exc:
@@ -392,6 +401,13 @@ def _entry_to_dict(entry: ModelEntry, registry) -> dict:
     # Composed models keep their own missing-file flag (diffusers-ui-dox) —
     # deliberately separate from files_missing, which describes the base dir.
     override_missing = bool(entry.transformer_override) and not Path(entry.transformer_override).exists()
+    try:
+        effective_cfg_locked = (
+            cfg_constraint_for(entry.base, entry.name, cfg_locked=entry.cfg_locked)
+            is not None
+        )
+    except KeyError:
+        effective_cfg_locked = bool(entry.cfg_locked)
     out = {
         "key": entry.key,
         "name": entry.name,
@@ -404,6 +420,7 @@ def _entry_to_dict(entry: ModelEntry, registry) -> dict:
         "quantization": entry.quantization,
         "vae_tiling": entry.vae_tiling,
         "use_compel": entry.use_compel,
+        "cfg_locked": effective_cfg_locked,
         "files_missing": files_missing,
         "transformer_override": entry.transformer_override,
         "override_missing": override_missing,

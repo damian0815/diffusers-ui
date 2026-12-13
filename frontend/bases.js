@@ -95,22 +95,35 @@ function samplingDefaultsForModel(model) {
   return null;
 }
 
+// Default value for the per-model "No CFG (0)" checkbox when registering a
+// new model: true when "turbo" appears in the model name or source.
+function defaultCfgLockedForName(name, source = '') {
+  return /turbo/i.test(`${name || ''} ${source || ''}`);
+}
+
 // CFG value a model MUST run with, or null = user's choice. Mirrors backend
-// cfg_constraint_for (diffusers-ui-zqz): the lock lives on a variant_defaults
-// row flagged cfg_locked (distilled checkpoints bake guidance into the
-// weights), matched against the model name, first matching row wins — the same
-// semantics samplingDefaultsForModel uses. Rows hydrated without the flag
-// (pre-change API) simply carry no lock.
+// cfg_constraint_for: an explicit boolean `model.cfg_locked` (set via the
+// Models tab checkbox) is authoritative — false unlocks even if the name
+// contains "turbo", true locks to the matching variant's cfg (or 0). Legacy
+// model objects without a boolean `cfg_locked` fall back to the BaseSpec
+// `variant_defaults` substring check (diffusers-ui-zqz).
 function cfgLockForModel(model) {
-  const spec = baseSpec(model?.base);
-  if (!spec || !model.name) return null;
-  const name = model.name.toLowerCase();
-  for (const v of (spec.variant_defaults || [])) {
-    if (v && v.substring && name.includes(v.substring)) {
-      return v.cfg_locked ? (v.cfg ?? 0) : null;
+  if (!model) return null;
+  const spec = baseSpec(model.base);
+  const name = (model.name || '').toLowerCase();
+  let variantCfg = null;
+  if (spec && name) {
+    for (const v of (spec.variant_defaults || [])) {
+      if (v && v.substring && name.includes(v.substring)) {
+        if (v.cfg_locked) variantCfg = v.cfg ?? 0;
+        break;
+      }
     }
   }
-  return null;
+  if (typeof model.cfg_locked === 'boolean') {
+    return model.cfg_locked ? (variantCfg ?? 0) : null;
+  }
+  return variantCfg;
 }
 
 // Samplers a base can actually run, preference-ordered — index 0 is the default
@@ -150,6 +163,7 @@ window.baseSpec = baseSpec;
 window.baseCapabilities = baseCapabilities;
 window.guessBaseFromId = guessBaseFromId;
 window.samplingDefaultsForModel = samplingDefaultsForModel;
+window.defaultCfgLockedForName = defaultCfgLockedForName;
 window.cfgLockForModel = cfgLockForModel;
 window.samplersForBase = samplersForBase;
 window.defaultSamplerForBase = defaultSamplerForBase;

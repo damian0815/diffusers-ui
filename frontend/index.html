@@ -1482,7 +1482,7 @@
             <div class="field" style="flex:2">
               <label class="field-label">Name</label>
               <input type="text" x-model="hfInstall.name"
-                     @input="hfInstall._nameAutoFilled = false"
+                     @input="onHfNameInput()"
                      placeholder="Display name"
                      :disabled="hfInstall.pending">
             </div>
@@ -1513,6 +1513,12 @@
                      x-show="baseCapabilities(hfInstall.base).compel">
                 <input type="checkbox" x-model="hfInstall.useCompel" :disabled="hfInstall.pending">
                 <span>Compel</span>
+              </label>
+              <label class="checkbox-label" title="Guidance-distilled checkpoint — locks CFG to 0">
+                <input type="checkbox" x-model="hfInstall.cfgLocked"
+                       @change="hfInstall._cfgLockedManual = true"
+                       :disabled="hfInstall.pending">
+                <span>No CFG (0)</span>
               </label>
             </div>
           </div>
@@ -1714,6 +1720,12 @@
                     <option value="int4">INT4 (4-bit)</option>
                   </select>
                   <span class="quant-chip" x-show="c.precision_locked" x-text="c.precision"></span>
+                  <label class="checkbox-label"
+                         x-show="!isInstalled(c) && c.kind !== 'lora'"
+                         title="Guidance-distilled checkpoint — locks CFG to 0">
+                    <input type="checkbox" x-model="c.cfg_locked">
+                    <span>No CFG (0)</span>
+                  </label>
                   <button class="btn-secondary"
                           :disabled="isInstalled(c)"
                           @click="c.kind === 'lora' ? installLoraCandidate(c) : registerCandidate(c)"
@@ -1818,6 +1830,13 @@
                 <span>Compel</span>
               </label>
               <span class="spinner" x-show="useCompelPendingKey === m.key" aria-label="Saving"></span>
+              <label class="checkbox-label" title="Guidance-distilled checkpoint — locks CFG to 0">
+                <input type="checkbox" :checked="!!m.cfg_locked"
+                       :disabled="cfgLockedPendingKey === m.key"
+                       @change="setModelCfgLocked(m.key, $event.target.checked)">
+                <span>No CFG (0)</span>
+              </label>
+              <span class="spinner" x-show="cfgLockedPendingKey === m.key" aria-label="Saving"></span>
             </div>
             <div class="model-row-quant" x-show="m.merge">
               <span class="hint" style="margin:0;font-size:11px">
