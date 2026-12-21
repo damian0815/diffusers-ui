@@ -86,8 +86,8 @@ def test_public_dict_shape():
     caps = d["capabilities"]
     # camelCase keys matching frontend/bases.js
     for key in ("resolutionStep", "preview", "schedulerSwap", "stepCallback",
-                "compel", "cfgRescale", "img2img", "loras", "merges", "quantization",
-                "trainedNull"):
+                "compel", "cfgRescale", "img2img", "img2imgImpl", "loras",
+                "merges", "quantization", "trainedNull"):
         assert key in caps
     assert caps["quantization"] is True
     assert caps["resolutionStep"] == 16
@@ -134,7 +134,8 @@ def test_modern_bases_support_loras_via_declared_routes():
     assert spec_for("krea2").lora_target == "pipeline"
     assert spec_for("zimage").lora_target == "pipeline"
     assert spec_for("openmoss").lora_target == "transformer"
-    # img2img remains unsupported on all modern bases
+    # img2img remains unsupported on the other modern bases (flux2_klein is
+    # the first exception — "reference_edit", diffusers-ui-2xi.2)
     for base in ("krea2", "openmoss", "zimage"):
         assert spec_for(base).capabilities.img2img is False, base
 
@@ -272,8 +273,12 @@ def test_flux2_klein_is_a_pure_decl_entry():
     assert caps.cfg_rescale is False
     assert caps.loras is True
     assert caps.quantization is True
-    # img2img flips to True with the "reference_edit" impl (diffusers-ui-2xi.2)
-    assert caps.img2img is False
+    assert caps.loras is True
+    assert caps.quantization is True
+    # reference_edit: image= only, no strength, no squash-resize (2xi.2)
+    assert caps.img2img is True
+    assert spec.img2img_impl == "reference_edit"
+    assert spec_to_public_dict(spec)["capabilities"]["img2imgImpl"] == "reference_edit"
     # flow sampler family, default first, served through the public projection
     assert spec.sampler_family == "flow"
     assert default_sampler_for_base("flux2_klein") == "euler_flowmatch_dynshift"
@@ -306,6 +311,25 @@ def test_flux2_klein_variant_defaults_shape():
         {"substring": "4b", "steps": 4, "cfg": 1.0, "cfg_locked": True},
         {"substring": "9b", "steps": 4, "cfg": 1.0, "cfg_locked": True},
     ]
+
+
+# ── img2img mode declaration (diffusers-ui-2xi.2) ─────────────────────────
+
+def test_img2img_impl_agrees_with_capability_flag():
+    """One declaration decides both: a base has img2img iff it has an impl row,
+    so capabilities._IMG2IMG_IMPLS can be DERIVED from the specs without the
+    tables drifting."""
+    for base, spec in BASE_SPECS.items():
+        assert spec.capabilities.img2img is (spec.img2img_impl is not None), base
+
+
+def test_img2img_impl_public_projection():
+    assert spec_to_public_dict(spec_for("sd-1"))["capabilities"]["img2imgImpl"] == "native"
+    assert spec_to_public_dict(spec_for("sana"))["capabilities"]["img2imgImpl"] == "precomputed_timesteps"
+    assert spec_to_public_dict(spec_for("flux2_klein"))["capabilities"]["img2imgImpl"] == "reference_edit"
+    # no mode => null alongside the False flag
+    d = spec_to_public_dict(spec_for("zimage"))["capabilities"]
+    assert d["img2img"] is False and d["img2imgImpl"] is None
 
 
 # ── registry rejects unknown bases (HTTP 400 at the API) ──────────────────

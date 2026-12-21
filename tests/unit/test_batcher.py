@@ -102,3 +102,30 @@ def test_missing_lora_strengths_default_to_one():
     assert get_critical_params(a.params) == get_critical_params(b.params)
 
 
+# ── img2img / reference grouping (diffusers-ui-2xi.2) ─────────────────────
+
+def test_different_init_images_separate_groups():
+    """ONE shared image= reaches the pipeline call, so items with different
+    sources must never batch together."""
+    a = make_item(init_image="one.png")
+    b = make_item(init_image="two.png")
+    groups = group_into_batches([a, b])
+    assert len(groups) == 2
+
+
+def test_same_source_different_strength_separate_groups():
+    a = make_item(init_image="one.png", strength=0.4)
+    b = make_item(init_image="one.png", strength=0.9)
+    assert len(group_into_batches([a, b])) == 2
+
+
+def test_strength_is_inert_without_a_source_image():
+    """Text-to-image items differ only in an unused strength → one batch
+    (inactive differences never split, the NAG sentinel rule)."""
+    a = make_item(strength=0.4)
+    b = make_item(strength=0.9)
+    groups = group_into_batches([a, b])
+    assert len(groups) == 1
+    assert len(groups[0]) == 2
+
+

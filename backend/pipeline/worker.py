@@ -999,6 +999,7 @@ class PipelineWorker:
                         logger.warning("crop: init_path=%s exists=%s", init_path, init_path.exists())
                         init_pil = PILImage_.open(init_path).convert("RGB")
                         logger.warning("crop: init_pil loaded size=%s mode=%s", init_pil.size, init_pil.mode)
+                        impl = img2img_impl_for(entry.base)
                         if params.crop_width > 0:
                             src_w, src_h = init_pil.size
                             out_w, out_h = params.width, params.height
@@ -1024,9 +1025,16 @@ class PipelineWorker:
                             init_pil = init_pil.crop((x0, y0, x0 + out_w, y0 + out_h))
                             logger.warning("crop: after crop branch final size=%s", init_pil.size)
                         else:
-                            init_pil = init_pil.resize((params.width, params.height), PILImage.LANCZOS)
-                            logger.warning("crop: after direct resize final size=%s", init_pil.size)
-                        if img2img_impl_for(entry.base) == "precomputed_timesteps":
+                            if impl == "reference_edit":
+                                # Squashing the source to the requested output
+                                # dims distorts the subject — Klein conditions on
+                                # the reference's own layout (diffusers-ui-2xi.2);
+                                # let the pipeline do its aspect flooring instead.
+                                logger.warning("reference_edit: passing un-squashed %s", init_pil.size)
+                            else:
+                                init_pil = init_pil.resize((params.width, params.height), PILImage.LANCZOS)
+                                logger.warning("crop: after direct resize final size=%s", init_pil.size)
+                        if impl == "precomputed_timesteps":
                             # Pre-compute truncated timesteps.
                             pipeline.scheduler.set_timesteps(params.steps, device=pipeline._execution_device)
                             init_t = min(int(params.steps * params.strength), params.steps)
@@ -1065,8 +1073,14 @@ class PipelineWorker:
                                     del pipeline._img2img_timesteps
                                 pipeline.scheduler.set_timesteps = _orig_st
                         else:
+                            # A SINGLE PIL for the whole batch: Klein treats a list
+                            # of images as multiple references for ONE generation,
+                            # never one-per-batch-item (diffusers-ui-2xi.2). The
+                            # reference is shared across the batch — CriticalParams
+                            # groups on init_image so that is safe.
                             call_kwargs['image'] = init_pil
-                            call_kwargs['strength'] = params.strength
+                            if impl != "reference_edit":
+                                call_kwargs['strength'] = params.strength
                     if type(pipeline) is SanaPAGPipeline:
                         call_kwargs['guidance_scale'] = 0
                         call_kwargs['pag_scale'] = params.cfg

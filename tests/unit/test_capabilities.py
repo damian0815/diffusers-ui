@@ -82,6 +82,21 @@ def test_img2img_impls():
     assert img2img_impl_for("sd-1") == "native"
     assert img2img_impl_for("sdxl") == "native"
     assert img2img_impl_for("sana") == "precomputed_timesteps"
+    # FLUX.2 Klein: __call__ takes image= but NO strength (diffusers-ui-2xi.2)
+    assert img2img_impl_for("flux2_klein") == "reference_edit"
+    # img2img-unsupported bases have no row — the worker guards on caps first
+    with pytest.raises(KeyError):
+        img2img_impl_for("zimage")
+
+
+def test_img2img_impls_derived_from_specs():
+    """_IMG2IMG_IMPLS is projected from BaseSpec.img2img_impl — one declaration
+    per base (no capability-table row to forget when a base is added)."""
+    from backend.pipeline.capabilities import _IMG2IMG_IMPLS
+    from backend.model_registry.bases import BASE_SPECS
+    assert _IMG2IMG_IMPLS == {
+        b: s.img2img_impl for b, s in BASE_SPECS.items() if s.img2img_impl
+    }
 
 
 def test_call_extras_only_sana_has_any():

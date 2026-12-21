@@ -2356,6 +2356,16 @@ function app() {
       return !!this.genCaps().nag && (this.cfgLock() ?? this.cfg) <= 1.0;
     },
 
+    // Whether the img2img Strength slider drives the active base: only the
+    // "native" and "precomputed_timesteps" impls read params.strength — the
+    // "reference_edit" mode (FLUX.2 Klein, diffusers-ui-2xi.2) has no strength
+    // concept at all, so the slider would be an inert control. Unknown/legacy
+    // specs without the row behave like "native".
+    img2imgStrengthApplies() {
+      const impl = this.genCaps().img2imgImpl;
+      return impl !== 'reference_edit';
+    },
+
     // Counterpart of _coerceSamplerToBase for the CFG lock: the input is
     // disabled while a lock is active, but persisted state, model switches and
     // adopt-from-image can still pair the field with a locked model — snap it

@@ -118,7 +118,9 @@
                 <div class="img2img-controls">
                   <button class="icon-btn sm" @click="clearSourceImage()" title="Remove">✕</button>
                   <button class="icon-btn sm" @click="openCropModal()" title="Edit crop rectangle">✂️</button>
-                  <div class="field">
+                  <!-- reference_edit bases ignore strength entirely — the row is
+                       hidden so it is never an inert control (2xi.2). -->
+                  <div class="field" x-show="img2imgStrengthApplies()">
                     <label class="field-label">Strength</label>
                    <div class="img2img-strength-row">
                      <input type="range" x-model.number="sourceStrength" min="0" max="1" step="0.05">

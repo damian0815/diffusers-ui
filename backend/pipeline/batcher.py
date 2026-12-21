@@ -51,6 +51,14 @@ def get_critical_params(params: ImageGenerationParams) -> CriticalParams:
         cfg_rescale_multiplier=params.cfg_rescale_multiplier,
         sampler=params.sampler,
         model_key=params.model_key,
+        # One init image / one strength per pipeline call (the worker hands the
+        # batch a SINGLE shared image= — bases read it as one reference or edit
+        # source for the whole call, diffusers-ui-2xi.2), so both must match.
+        # Without an init image strength is inert: normalise it to the default
+        # so inert differences never split a text-to-image batch (same rule as
+        # the inactive NAG values below).
+        init_image=params.init_image,
+        strength=params.strength if params.init_image else 0.75,
         lora_keys=tuple(k for k, _ in lora_pairs),
         lora_strengths=tuple(s for _, s in lora_pairs),
         # NAG state (diffusers-ui-cx3): one attention-processor config per

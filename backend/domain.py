@@ -112,7 +112,12 @@ class CriticalParams:
     sampler: str
     model_key: str
     prediction_type: str = 'default'
+    # img2img: the worker loads batch[0]'s init_image once per pipeline call
+    # (bases take it as a SINGLE image or reference list — diffusers-ui-2xi.2),
+    # so items with different sources (or different strengths on the bases that
+    # read one) must never share a batch.
     init_image: str | None = None
+    strength: float = 0.75
     lora_keys: tuple[str, ...] = ()
     lora_strengths: tuple[float, ...] = ()
     # NOTE: `null_conditioning` is deliberately absent. The trained-null swap is

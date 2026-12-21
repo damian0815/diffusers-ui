@@ -49,12 +49,14 @@ _PROMPT_ENCODERS: dict[str, str] = {
 
 # How a base runs img2img: "native" passes image + strength to __call__,
 # "precomputed_timesteps" truncates the schedule ahead of time and patches the scheduler
-# (SANA's __call__ cannot take a pre-noised latent).
+# (SANA's __call__ cannot take a pre-noised latent), "reference_edit" passes
+# image only — FLUX.2 Klein's __call__ has no strength, the image is a
+# conditioning reference (diffusers-ui-2xi.2). Derived from the BaseSpec
+# ``img2img_impl`` rows — do not add entries here.
 _IMG2IMG_IMPLS: dict[str, str] = {
-    "sd-1": "native",
-    "sd-2": "native",
-    "sdxl": "native",
-    "sana": "precomputed_timesteps",
+    base: spec.img2img_impl
+    for base, spec in BASE_SPECS.items()
+    if spec.img2img_impl is not None
 }
 
 # Extra __call__ kwargs some bases accept / need (base-keyed; empty if none).
@@ -90,7 +92,8 @@ def prompt_encoder_for(base: str) -> str:
 
 
 def img2img_impl_for(base: str) -> str:
-    """How this base runs img2img ("native" | "precomputed_timesteps")."""
+    """How this base runs img2img
+    ("native" | "precomputed_timesteps" | "reference_edit")."""
     capabilities_for(base)
     return _IMG2IMG_IMPLS[base]
 

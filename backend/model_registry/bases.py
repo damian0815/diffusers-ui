@@ -179,6 +179,19 @@ class BaseSpec:
     # Drives the Generate-panel sampler list, the ``enqueue_batch`` default and
     # its family-mismatch rejection, and the worker's pre-swap guard.
     sampler_family: Literal["epsilon", "flow"] = "epsilon"
+    # How this base runs img2img — the ONE place the mode is decided (read by
+    # ``capabilities.img2img_impl_for``, and served to the UI so it can hide
+    # controls the mode ignores):
+    #   "native"                — pass ``image`` + ``strength`` to __call__ (SD family).
+    #   "precomputed_timesteps" — truncate the schedule + patch the scheduler
+    #                             (SANA's __call__ cannot take a pre-noised latent).
+    #   "reference_edit"        — pass ``image`` ONLY (diffusers-ui-2xi.2): FLUX.2
+    #                             Klein's __call__ has no ``strength`` at all — the
+    #                             image is a conditioning reference, and the worker
+    #                             must not squash-resize it either.
+    # None = img2img unsupported; must agree with ``capabilities.img2img``
+    # (a test asserts the two never disagree).
+    img2img_impl: Literal["native", "precomputed_timesteps", "reference_edit"] | None = None
 
     # ── loader configuration (consumed by loader._load_modern_pipeline /
     #    PipelineLoader.load dispatch) ────────────────────────────────
@@ -208,9 +221,9 @@ BASE_SPECS: dict[str, BaseSpec] = {
     # like zimage: bf16 DiT + Qwen3 text encoder, the FLUX.2 VAE (f16, 32-ch →
     # 2×2-patchified 128-ch tokens) whose latent space madebyollin's taef2
     # tiny decoder was trained on, and the stock tuned flow-match scheduler.
-    # img2img stays False until the "reference_edit" impl lands (diffusers-ui-
-    # 2xi.2): the pipeline takes ``image=`` but NO ``strength``, so the current
-    # "native" branch would TypeError.
+    # img2img is the "reference_edit" mode (diffusers-ui-2xi.2): the pipeline
+    # takes ``image=`` but NO ``strength``, so the worker passes the un-squashed
+    # reference straight through and the UI hides the inert Strength slider.
     "flux2_klein": BaseSpec(
         id="flux2_klein",
         label="FLUX.2 Klein",
@@ -230,7 +243,7 @@ BASE_SPECS: dict[str, BaseSpec] = {
             # (9, 18, 27) into 7680-d rows — a different recipe from Z-Image's
             # penultimate layer, so there is no CompelForFlux2Klein yet
             # (diffusers-ui-2xi.7). cfg_rescale: __call__ has no such kwarg.
-            compel=False, cfg_rescale=False, fp16_autocast=False, img2img=False, loras=True,
+            compel=False, cfg_rescale=False, fp16_autocast=False, img2img=True, loras=True,
             merges=False, quantization=True,
         ),
         class_names=("Flux2KleinPipeline",),
@@ -256,6 +269,7 @@ BASE_SPECS: dict[str, BaseSpec] = {
         dtype="bfloat16",
         quantizable_components=("transformer", "text_encoder"),
         sampler_family="flow",
+        img2img_impl="reference_edit",
     ),
     # krea2 — loads through the generic modern loader (diffusers-ui-hrp.2):
     # int8/int4 quantization of transformer + text_encoder is supported on day
@@ -406,6 +420,7 @@ BASE_SPECS: dict[str, BaseSpec] = {
         # epsilon-family sampler (the queue-wide "euler_a" default) therefore
         # constructs fine and dies mid-denoise (diffusers-ui-43e).
         sampler_family="flow",
+        img2img_impl="precomputed_timesteps",
     ),
     "sdxl": BaseSpec(
         id="sdxl",
@@ -418,6 +433,7 @@ BASE_SPECS: dict[str, BaseSpec] = {
         ),
         name_patterns=("xl", "sdxl"),
         loader_kind="legacy_sd",
+        img2img_impl="native",
     ),
     "sd-2": BaseSpec(
         id="sd-2",
@@ -430,6 +446,7 @@ BASE_SPECS: dict[str, BaseSpec] = {
         ),
         name_patterns=("2.0", "2-", "sd2"),
         loader_kind="legacy_sd",
+        img2img_impl="native",
     ),
     "sd-1": BaseSpec(
         id="sd-1",
@@ -442,6 +459,7 @@ BASE_SPECS: dict[str, BaseSpec] = {
         ),
         # No name patterns: sd-1 is the scanner's fallback for unknown names.
         loader_kind="legacy_sd",
+        img2img_impl="native",
     ),
 }
 
@@ -591,6 +609,10 @@ def spec_to_public_dict(spec: BaseSpec) -> dict:
             "compel": caps.compel,
             "cfgRescale": caps.cfg_rescale,
             "img2img": caps.img2img,
+            # Which img2img mode the worker runs (see BaseSpec.img2img_impl) —
+            # the UI hides controls the mode ignores (Strength for
+            # "reference_edit", diffusers-ui-2xi.2). null = no img2img.
+            "img2imgImpl": spec.img2img_impl,
             "loras": caps.loras,
             "merges": caps.merges,
             "quantization": caps.quantization,

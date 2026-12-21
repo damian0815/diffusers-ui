@@ -391,7 +391,7 @@ Enqueue one or more generation jobs. Accepts both the native flat format and the
 | `nag_tau` | float | `2.5` | NAG L1-norm clamp (must be `> 0`). Advanced / API-only in v1 |
 | `nag_alpha` | float | `0.25` | NAG blend back toward the unguided output (must be `0.0`–`1.0`, else 422). Advanced / API-only in v1 |
 | `count` | int | `1` | number of items to create |
-| `init_image`, `strength`, `source_width`, `source_height`, `crop_*` | | | img2img; rejected up front on bases with `img2img: false` |
+| `init_image`, `strength`, `source_width`, `source_height`, `crop_*` | | | img2img; rejected up front on bases with `img2img: false`. On `img2imgImpl: "reference_edit"` (`flux2_klein`) the source is a conditioning **reference** — `strength` is inert and ignored there |
 | `lora_keys`, `lora_strengths` | list | `[]` | parallel lists |
 | `priority` | int | `1` | ordering rank, see below |
 
@@ -702,8 +702,8 @@ one-entry Python change — no frontend or HTML edits.
       "capabilities": {
         "resolutionStep": 16, "preview": "taew21", "schedulerSwap": false,
         "stepCallback": true, "compel": false, "cfgRescale": false,
-        "img2img": false, "loras": true, "merges": false, "quantization": true,
-        "trainedNull": false, "nag": false
+        "img2img": false, "img2imgImpl": null, "loras": true, "merges": false,
+        "quantization": true, "trainedNull": false, "nag": false
       }
     }
   ]
@@ -714,7 +714,11 @@ Ordered newest / most-specific first. Loader internals (`loader_kind`,
 (true only for `sana`) is what makes the Generate panel offer the per-generation
 `null_conditioning` switch. `nag` (true only for `zimage`) is what makes the
 panel offer the Negative Prompt + NAG Strength controls at CFG-free settings —
-see [`POST /enqueue_batch`](#post-enqueue_batch). `allowed_samplers` lists the samplers that base can
+see [`POST /enqueue_batch`](#post-enqueue_batch). `img2imgImpl` is the img2img
+**mode** for that base — `null` when `img2img` is false, otherwise `"native"`
+(passes `image` + `strength`), `"precomputed_timesteps"` (`sana`) or
+`"reference_edit"` (`flux2_klein`, which takes `image` but **no** `strength` —
+so the panel hides the Strength slider for it). `allowed_samplers` lists the samplers that base can
 run, preference-ordered — index 0 is the default the panel selects and that
 `enqueue_batch` fills in when `sampler` is omitted (see
 [`POST /enqueue_batch`](#post-enqueue_batch)).

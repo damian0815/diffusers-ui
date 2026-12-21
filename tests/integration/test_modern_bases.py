@@ -64,6 +64,13 @@ class ContractPipeline:
             "prompt", "negative_prompt", "width", "height",
             "num_inference_steps", "guidance_scale", "generator",
         }
+        # img2img kwargs follow the declared mode (diffusers-ui-2xi.2): the
+        # real Flux2KleinPipeline __call__ accepts image= but has NO strength
+        # parameter at all — passing one must be as fatal here as it is live.
+        if caps.img2img:
+            self.allowed |= {"image"}
+            if spec.img2img_impl != "reference_edit":
+                self.allowed |= {"strength"}
         if caps.compel:
             # the real pipeline accepts precomputed embeds (Z-Image: a LIST of
             # unpadded row tensors, no attention masks — diffusers-ui-xt4)
@@ -259,6 +266,34 @@ async def test_generation_call_contract(tmp_path, monkeypatch, spec):
 
 
 @pytest.mark.parametrize("spec", MODERN_SPECS, ids=MODERN_IDS)
+async def test_reference_edit_call_contract(tmp_path, monkeypatch, spec):
+    """The "reference_edit" img2img mode (diffusers-ui-2xi.2): ONE un-squashed
+    PIL for the whole batch and NEVER a strength= kwarg — the real
+    Flux2KleinPipeline __call__ rejects both of those mistakes."""
+    if spec.img2img_impl != "reference_edit":
+        pytest.skip(f"{spec.id} does not use the reference_edit mode")
+    pipe = ContractPipeline(spec)
+    worker = _bare_worker(tmp_path, monkeypatch, spec, pipe)
+    settings.images_dir.mkdir(parents=True, exist_ok=True)
+    PILImage.new("RGB", (800, 600), "red").save(settings.images_dir / "ref.png")
+
+    items = [_item(init_image="ref.png", strength=0.3, width=512, height=512)
+             for _ in range(2)]
+    for it in items:
+        it.status = ItemStatus.PROCESSING
+    oom = await worker._run_batch(items)
+    assert oom is False
+
+    kw = pipe.last_kwargs
+    assert "strength" not in kw, "reference_edit must not pass strength"
+    # Klein reads a LIST as multiple references for ONE generation — a batch
+    # of N items must therefore still carry a single PIL.
+    assert isinstance(kw["image"], PILImage.Image)
+    assert kw["image"].size == (800, 600), "reference must not be squashed to the output dims"
+    worker._queue.mark_completed.assert_awaited()
+
+
+@pytest.mark.parametrize("spec", MODERN_SPECS, ids=MODERN_IDS)
 async def test_scheduler_never_swapped(tmp_path, monkeypatch, spec):
     pipe = ContractPipeline(spec)
     worker = _bare_worker(tmp_path, monkeypatch, spec, pipe)
@@ -271,11 +306,14 @@ async def test_scheduler_never_swapped(tmp_path, monkeypatch, spec):
 
 @pytest.mark.parametrize("spec", MODERN_SPECS, ids=MODERN_IDS)
 async def test_unsupported_features_fail_fast_before_load(tmp_path, monkeypatch, spec):
-    """img2img is unsupported on every modern base; LoRA fail-fast stays in the
-    contract for rows whose capabilities say loras=False (none today — LoRAs
-    were enabled by diffusers-ui-pg6)."""
+    """img2img is unsupported on the modern bases that say so (flux2_klein is
+    the first exception — reference_edit, covered by its own contract below);
+    LoRA fail-fast stays in the contract for rows whose capabilities say
+    loras=False (none today — LoRAs were enabled by diffusers-ui-pg6)."""
     worker = _bare_worker(tmp_path, monkeypatch, spec)
-    cases = [({"init_image": "src.png"}, "img2img")]
+    cases = []
+    if not spec.capabilities.img2img:
+        cases.append(({"init_image": "src.png"}, "img2img"))
     if not spec.capabilities.loras:
         cases.append(({"lora_keys": ["a.safetensors"]}, "LoRA"))
     for kwargs, needle in cases:
