@@ -214,7 +214,10 @@
           <!-- NAG-capable bases (diffusers-ui-cx3) honour the negative even at
                CFG-free settings via attention guidance, so the field stays
                visible there — labelled to say WHY. -->
-          <div class="field-group" x-show="cfg !== 0 || nagControlsVisible()">
+          <!-- Bases whose __call__ cannot take the negative at all
+               (flux2_klein, diffusers-ui-2xi.3) hide the box — never
+               an inert control. -->
+          <div class="field-group" x-show="genCaps().negativePrompt && (cfg !== 0 || nagControlsVisible())">
             <label class="field-label"
                    x-text="nagControlsVisible() ? 'Negative Prompt (NAG)' : 'Negative Prompt'"></label>
             <textarea x-model="negativePrompt" rows="2" placeholder="What to avoid…"></textarea>

@@ -87,7 +87,7 @@ def test_public_dict_shape():
     # camelCase keys matching frontend/bases.js
     for key in ("resolutionStep", "preview", "schedulerSwap", "stepCallback",
                 "compel", "cfgRescale", "img2img", "img2imgImpl", "loras",
-                "merges", "quantization", "trainedNull"):
+                "merges", "quantization", "trainedNull", "negativePrompt"):
         assert key in caps
     assert caps["quantization"] is True
     assert caps["resolutionStep"] == 16
@@ -330,6 +330,24 @@ def test_img2img_impl_public_projection():
     # no mode => null alongside the False flag
     d = spec_to_public_dict(spec_for("zimage"))["capabilities"]
     assert d["img2img"] is False and d["img2imgImpl"] is None
+
+
+# ── negative_prompt kwarg legality (diffusers-ui-2xi.3) ───────────────────
+
+def test_negative_prompt_flag_is_klein_only():
+    """Flux2KleinPipeline.__call__ has no negative_prompt kwarg — everything
+    else accepts it (default True, so older rows never needed edits)."""
+    assert spec_for("flux2_klein").capabilities.negative_prompt is False
+    for base in BASE_SPECS:
+        if base != "flux2_klein":
+            assert spec_for(base).capabilities.negative_prompt is True, base
+
+
+def test_public_dict_exposes_negative_prompt():
+    assert spec_to_public_dict(
+        spec_for("flux2_klein"))["capabilities"]["negativePrompt"] is False
+    assert spec_to_public_dict(
+        spec_for("zimage"))["capabilities"]["negativePrompt"] is True
 
 
 # ── registry rejects unknown bases (HTTP 400 at the API) ──────────────────

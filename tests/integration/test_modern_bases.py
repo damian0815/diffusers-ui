@@ -61,9 +61,14 @@ class ContractPipeline:
         self.spec = spec
         caps = spec.capabilities
         self.allowed = {
-            "prompt", "negative_prompt", "width", "height",
+            "prompt", "width", "height",
             "num_inference_steps", "guidance_scale", "generator",
         }
+        # Flux2KleinPipeline.__call__ has NO negative_prompt kwarg at all
+        # (diffusers-ui-2xi.3) — exactly like the real pipeline, passing one
+        # here must TypeError.
+        if caps.negative_prompt:
+            self.allowed |= {"negative_prompt"}
         # img2img kwargs follow the declared mode (diffusers-ui-2xi.2): the
         # real Flux2KleinPipeline __call__ accepts image= but has NO strength
         # parameter at all — passing one must be as fatal here as it is live.
@@ -291,6 +296,27 @@ async def test_reference_edit_call_contract(tmp_path, monkeypatch, spec):
     assert isinstance(kw["image"], PILImage.Image)
     assert kw["image"].size == (800, 600), "reference must not be squashed to the output dims"
     worker._queue.mark_completed.assert_awaited()
+
+
+@pytest.mark.parametrize("spec", MODERN_SPECS, ids=MODERN_IDS)
+async def test_typed_negative_omitted_and_recorded_away(tmp_path, monkeypatch, spec):
+    """caps.negative_prompt=False (FLUX.2 Klein, diffusers-ui-2xi.3): the kwarg
+    is omitted from the call (the real __call__ would TypeError), and a typed
+    negative is RECORDED as "" — gallery metadata describes the render, whose
+    uncond branch is always the encoded empty string (null_conditioning rule).
+    Other bases must still receive the string (generation-contract above)."""
+    if spec.capabilities.negative_prompt:
+        pytest.skip(f"{spec.id} accepts negative_prompt")
+    pipe = ContractPipeline(spec)
+    worker = _bare_worker(tmp_path, monkeypatch, spec, pipe)
+
+    item = _item(negative_prompt="ugly, blurry", cfg=4.0)
+    item.status = ItemStatus.PROCESSING
+    oom = await worker._run_batch([item])
+    assert oom is False
+    assert "negative_prompt" not in pipe.last_kwargs
+    assert "negative_prompt_embeds" not in pipe.last_kwargs
+    assert item.params.negative_prompt == ""
 
 
 @pytest.mark.parametrize("spec", MODERN_SPECS, ids=MODERN_IDS)

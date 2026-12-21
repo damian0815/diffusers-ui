@@ -69,6 +69,16 @@ class BaseCapabilities:
     # the row is True AND the run is CFG-free with a non-blank negative and
     # nag_scale > 1.0. Defaulted so the table stays append-only.
     nag: bool = False
+    # Does the pipeline's __call__ accept a ``negative_prompt`` STRING kwarg?
+    # All bases yes, except Flux2KleinPipeline (diffusers-ui-2xi.3), whose
+    # signature has only ``prompt``/``prompt_embeds``/``negative_prompt_embeds``
+    # — its uncond branch is hardcoded to ``""``. The worker therefore omits
+    # the kwarg on the raw-string path and rewrites typed negatives to "" in
+    # the item metadata (gallery values must describe the render, the
+    # null_conditioning rule); the UI hides the negative box (served as
+    # ``capabilities.negativePrompt``). Defaulted True so the table stays
+    # append-only.
+    negative_prompt: bool = True
 
 
 @dataclass(frozen=True)
@@ -243,8 +253,10 @@ BASE_SPECS: dict[str, BaseSpec] = {
             # (9, 18, 27) into 7680-d rows — a different recipe from Z-Image's
             # penultimate layer, so there is no CompelForFlux2Klein yet
             # (diffusers-ui-2xi.7). cfg_rescale: __call__ has no such kwarg.
+            # negative_prompt=False: __call__ has no negative_prompt kwarg —
+            # the uncond branch is always the encoded "" (diffusers-ui-2xi.3).
             compel=False, cfg_rescale=False, fp16_autocast=False, img2img=True, loras=True,
-            merges=False, quantization=True,
+            merges=False, quantization=True, negative_prompt=False,
         ),
         class_names=("Flux2KleinPipeline",),
         # "klein" is the specific token of every official and community FLUX.2
@@ -609,6 +621,7 @@ def spec_to_public_dict(spec: BaseSpec) -> dict:
             "compel": caps.compel,
             "cfgRescale": caps.cfg_rescale,
             "img2img": caps.img2img,
+            "negativePrompt": caps.negative_prompt,
             # Which img2img mode the worker runs (see BaseSpec.img2img_impl) —
             # the UI hides controls the mode ignores (Strength for
             # "reference_edit", diffusers-ui-2xi.2). null = no img2img.

@@ -381,7 +381,7 @@ Enqueue one or more generation jobs. Accepts both the native flat format and the
 | `board_id` | str | `null` | target gallery UUID. Omitted/`null` → the worker records the image into its **default board** (the "Default" gallery) |
 | `sampler` | str | `null` | one of `SAMPLER_MAP`'s names. Omitted → the model base's default, i.e. `allowed_samplers[0]` from [`GET /bases`](#get-bases) (`euler_flowmatch_dynshift` for SANA and the flow-match bases, `dpmpp_2m` for SD 1.x/2.x/SDXL) |
 | `prediction_type` | str | `"default"` | `default` = do not override the scheduler's own |
-| `negative_prompt` | str | `""` | |
+| `negative_prompt` | str | `""` | ignored (and recorded as empty) on bases whose `capabilities.negativePrompt` is false — `flux2_klein`, whose `__call__` has no negative-prompt kwarg |
 | `seed` | int | `-1` | `-1` = independent random seed per item |
 | `width` / `height` | int | `512` | snapped to the base's `resolutionStep` |
 | `steps` / `cfg` | int / float | `20` / `7.5` | |
@@ -703,7 +703,8 @@ one-entry Python change — no frontend or HTML edits.
         "resolutionStep": 16, "preview": "taew21", "schedulerSwap": false,
         "stepCallback": true, "compel": false, "cfgRescale": false,
         "img2img": false, "img2imgImpl": null, "loras": true, "merges": false,
-        "quantization": true, "trainedNull": false, "nag": false
+        "quantization": true, "trainedNull": false, "nag": false,
+        "negativePrompt": true
       }
     }
   ]
@@ -718,7 +719,11 @@ see [`POST /enqueue_batch`](#post-enqueue_batch). `img2imgImpl` is the img2img
 **mode** for that base — `null` when `img2img` is false, otherwise `"native"`
 (passes `image` + `strength`), `"precomputed_timesteps"` (`sana`) or
 `"reference_edit"` (`flux2_klein`, which takes `image` but **no** `strength` —
-so the panel hides the Strength slider for it). `allowed_samplers` lists the samplers that base can
+so the panel hides the Strength slider for it). `negativePrompt` (false only
+for `flux2_klein`, whose `__call__` has no such kwarg) tells the panel to hide
+the Negative Prompt box; a typed negative is dropped at the worker and
+**recorded as empty** so gallery metadata describes the render.
+`allowed_samplers` lists the samplers that base can
 run, preference-ordered — index 0 is the default the panel selects and that
 `enqueue_batch` fills in when `sampler` is omitted (see
 [`POST /enqueue_batch`](#post-enqueue_batch)).

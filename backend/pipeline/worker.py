@@ -806,8 +806,13 @@ class PipelineWorker:
             else:
                 prompt_kwargs = {
                     "prompt": prompts if len(prompts) > 1 else prompts[0],
-                    "negative_prompt": neg_prompts if len(neg_prompts) > 1 else neg_prompts[0],
                 }
+                # Bases whose __call__ has no negative_prompt kwarg (FLUX.2
+                # Klein — diffusers-ui-2xi.3) would TypeError on it; their
+                # uncond branch is the pipeline's own "" encoding.
+                if caps.negative_prompt:
+                    prompt_kwargs["negative_prompt"] = (
+                        neg_prompts if len(neg_prompts) > 1 else neg_prompts[0])
         except Exception as exc:
             logger.exception("Prompt encoding failed for base %s", entry.base)
             await self._fail_batch(batch, f"Prompt encoding failed: {exc}")
@@ -822,6 +827,19 @@ class PipelineWorker:
                 if (item.params.null_conditioning == "trained"
                         and not item.params.negative_prompt.strip()):
                     item.params.null_conditioning = "empty"
+
+        # Metadata must describe the render (diffusers-ui-2xi.3): a base whose
+        # raw-string path cannot receive the negative at all conditions its
+        # uncond branch on the encoded "" whatever was typed — record "", the
+        # null_conditioning rule again. (The Compel embeds path is excluded: it
+        # hands the pipeline negative_prompt_embeds, which Klein does accept.)
+        if not caps.negative_prompt and "negative_prompt" not in prompt_kwargs:
+            for item in batch:
+                if item.params.negative_prompt.strip():
+                    logger.warning(
+                        "Base %r has no negative_prompt kwarg — recording the "
+                        "render's effective negative as empty", entry.base)
+                    item.params.negative_prompt = ""
 
         # NAG decision + conditioning (diffusers-ui-cx3), once per batch.
         # It is batch-uniform by construction (CriticalParams groups on the
