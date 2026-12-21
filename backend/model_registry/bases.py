@@ -203,6 +203,60 @@ class BaseSpec:
 
 # Ordered newest / most-specific first — see module docstring.
 BASE_SPECS: dict[str, BaseSpec] = {
+    # flux2_klein — FLUX.2 [klein] (diffusers-ui-2xi.1). ``Flux2KleinPipeline``
+    # ships native in diffusers 0.43, so this is another pure-declaration row
+    # like zimage: bf16 DiT + Qwen3 text encoder, the FLUX.2 VAE (f16, 32-ch →
+    # 2×2-patchified 128-ch tokens) whose latent space madebyollin's taef2
+    # tiny decoder was trained on, and the stock tuned flow-match scheduler.
+    # img2img stays False until the "reference_edit" impl lands (diffusers-ui-
+    # 2xi.2): the pipeline takes ``image=`` but NO ``strength``, so the current
+    # "native" branch would TypeError.
+    "flux2_klein": BaseSpec(
+        id="flux2_klein",
+        label="FLUX.2 Klein",
+        badge_label="FLUX.2 Klein",
+        # Apache 2.0, ungated (the klein releases are the open FLUX.2 line) —
+        # no install hint needed.
+        capabilities=BaseCapabilities(
+            # resolution_step=16 matches the VAE grid the pipeline floors to
+            # (it further floors its own latent grid to vae_scale_factor*2=32,
+            # which the packed-token math handles internally).
+            # preview_variant="taef2": the FLUX.2 32-ch latent space, same
+            # tiny decoder openmoss uses — but Klein's sampling latents are
+            # 3-D packed token sequences (B, S, 128), unpacked by
+            # preview.py (diffusers-ui-2xi.4).
+            resolution_step=16, preview_variant="taef2", scheduler_swap=False, step_callback=True,
+            # compel=False: the Qwen3 encoder concatenates hidden layers
+            # (9, 18, 27) into 7680-d rows — a different recipe from Z-Image's
+            # penultimate layer, so there is no CompelForFlux2Klein yet
+            # (diffusers-ui-2xi.7). cfg_rescale: __call__ has no such kwarg.
+            compel=False, cfg_rescale=False, fp16_autocast=False, img2img=False, loras=True,
+            merges=False, quantization=True,
+        ),
+        class_names=("Flux2KleinPipeline",),
+        # "klein" is the specific token of every official and community FLUX.2
+        # [klein] repo; plain FLUX repos ("flux-2-dev", "flux1-dev") must not
+        # match, so no bare "flux" patterns.
+        name_patterns=("klein",),
+        default_steps=50,
+        default_cfg=4.0,
+        # Official model cards (checked Dec 2026, black-forest-labs): the
+        # distilled students (FLUX.2-klein-4b / -9b) run 4 steps at guidance
+        # 1.0 — guidance baked in, so those rows LOCK cfg to 1.0 (the same
+        # cfg_locked machinery as the turbo rows, diffusers-ui-zqz; the label
+        # generalization is diffusers-ui-2xi.6). The "*-base-*" checkpoints are
+        # the non-distilled teachers' line: 50 steps at CFG 4.0, unlocked.
+        # First match wins, so "base" must precede the size tokens.
+        variant_defaults=(
+            VariantDefault("base", 50, 4.0),
+            VariantDefault("4b", 4, 1.0, cfg_locked=True),
+            VariantDefault("9b", 4, 1.0, cfg_locked=True),
+        ),
+        loader_kind="modern",
+        dtype="bfloat16",
+        quantizable_components=("transformer", "text_encoder"),
+        sampler_family="flow",
+    ),
     # krea2 — loads through the generic modern loader (diffusers-ui-hrp.2):
     # int8/int4 quantization of transformer + text_encoder is supported on day
     # one, so the capability row matches openmoss's (Gated license access aside).

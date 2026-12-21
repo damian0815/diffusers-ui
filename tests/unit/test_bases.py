@@ -23,7 +23,7 @@ from backend.model_registry.bases import (
 )
 from backend.pipeline.capabilities import CAPABILITIES, capabilities_for
 
-EXISTING_BASES = ["sd-1", "sd-2", "sdxl", "sana", "krea2", "openmoss"]
+EXISTING_BASES = ["sd-1", "sd-2", "sdxl", "sana", "krea2", "openmoss", "flux2_klein"]
 
 
 # ── spec_for ──────────────────────────────────────────────────────────────
@@ -254,6 +254,58 @@ def test_public_dict_exposes_cfg_locked_flag():
     assert all(v["cfg_locked"] for v in zv)
     for v in spec_to_public_dict(spec_for("sana"))["variant_defaults"]:
         assert v["cfg_locked"] is False
+
+
+# ── FLUX.2 Klein row (diffusers-ui-2xi.1) ─────────────────────────────────
+
+def test_flux2_klein_is_a_pure_decl_entry():
+    """Another zimage-style proof: ONE row drives detection, defaults, caps."""
+    spec = spec_for("flux2_klein")
+    assert spec.loader_kind == "modern"
+    assert spec.class_names == ("Flux2KleinPipeline",)
+    assert spec.quantizable_components == ("transformer", "text_encoder")
+    caps = spec.capabilities
+    assert (caps.resolution_step, caps.preview_variant) == (16, "taef2")
+    assert caps.scheduler_swap is False
+    assert caps.step_callback is True
+    assert caps.compel is False
+    assert caps.cfg_rescale is False
+    assert caps.loras is True
+    assert caps.quantization is True
+    # img2img flips to True with the "reference_edit" impl (diffusers-ui-2xi.2)
+    assert caps.img2img is False
+    # flow sampler family, default first, served through the public projection
+    assert spec.sampler_family == "flow"
+    assert default_sampler_for_base("flux2_klein") == "euler_flowmatch_dynshift"
+    assert spec_to_public_dict(spec)["capabilities"]["preview"] == "taef2"
+
+
+def test_flux2_klein_orders_before_generic_bases():
+    # specificity order (module docstring): must precede the sana heuristic
+    order = list(BASE_SPECS)
+    assert order.index("flux2_klein") < order.index("sana")
+
+
+def test_flux2_klein_distilled_sizes_lock_cfg_to_one():
+    """The official -4b/-9b students are distilled at guidance 1.0 — locked,
+    not just defaulted. The *-base-* teacher line stays CFG-free."""
+    assert cfg_constraint_for("flux2_klein", "FLUX.2-klein-4B") == 1.0
+    assert cfg_constraint_for("flux2_klein", "flux2-klein-9b-fp8") == 1.0
+    assert cfg_constraint_for("flux2_klein", "FLUX.2-klein-base-4B") is None
+    assert cfg_constraint_for("flux2_klein", "Some Klein Fine-Tune") is None
+    msg = cfg_conflict_error("flux2_klein", "FLUX.2-klein-4B", 4.0)
+    assert msg is not None and "CFG 1" in msg
+    assert cfg_conflict_error("flux2_klein", "FLUX.2-klein-4B", 1.0) is None
+
+
+def test_flux2_klein_variant_defaults_shape():
+    """First match wins, so the unlocked "base" row must precede the locked
+    size tokens (an official *-base-4b name contains BOTH)."""
+    assert spec_to_public_dict(spec_for("flux2_klein"))["variant_defaults"] == [
+        {"substring": "base", "steps": 50, "cfg": 4.0, "cfg_locked": False},
+        {"substring": "4b", "steps": 4, "cfg": 1.0, "cfg_locked": True},
+        {"substring": "9b", "steps": 4, "cfg": 1.0, "cfg_locked": True},
+    ]
 
 
 # ── registry rejects unknown bases (HTTP 400 at the API) ──────────────────

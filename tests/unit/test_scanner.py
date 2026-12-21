@@ -245,6 +245,40 @@ def test_guess_base_openmoss_by_name():
     assert _guess_base_from_name("MOSS-Image-Base") == "openmoss"
 
 
+# ── FLUX.2 Klein detection (diffusers-ui-2xi.1) ─────────────────────────────
+
+def test_detect_base_flux2_klein_via_class_name(tmp_path):
+    d = tmp_path / "FLUX.2-klein-4B"
+    d.mkdir()
+    _write_index(d,
+                 _class_name="Flux2KleinPipeline",
+                 transformer=["diffusers", "Flux2Transformer2DModel"],
+                 vae=["diffusers", "AutoencoderKLFlux2"],
+                 text_encoder=["transformers", "Qwen3ForCausalLM"])
+    assert _detect_base(d) == "flux2_klein"
+
+
+def test_detect_base_flux2_klein_must_not_swallow_plain_flux(tmp_path):
+    """"klein" is the specific token: other FLUX repos (no BaseSpec row) must
+    not be claimed by the pattern set."""
+    assert _guess_base_from_name("FLUX.2-klein-base-4B") == "flux2_klein"
+    assert _guess_base_from_name("flux2-klein-9b") == "flux2_klein"
+    assert _guess_base_from_name("FLUX.2-dev") != "flux2_klein"
+    assert _guess_base_from_name("FLUX.1-dev") != "flux2_klein"
+
+
+def test_scan_local_dir_flux2_klein_candidate(tmp_path):
+    d = tmp_path / "FLUX.2-klein-4B"
+    d.mkdir()
+    _write_index(d, _class_name="Flux2KleinPipeline")
+    results = scan_local_dir(tmp_path)
+    assert len(results) == 1
+    cand = results[0]
+    assert cand.base == "flux2_klein"
+    assert cand.kind == "model"
+    assert cand.source_type == "local_path"
+
+
 def test_transformer_index_without_known_class_still_sana(tmp_path):
     """Regression guard for the ordering change: old-style sana dirs
     (transformer key, no/unknown _class_name) must still detect as sana."""

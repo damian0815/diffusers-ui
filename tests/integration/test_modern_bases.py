@@ -180,7 +180,7 @@ def _item(**overrides) -> QueueItem:
 # ── the suite must actually cover the known modern bases ──────────────────
 
 def test_suite_covers_all_known_modern_bases():
-    assert {"krea2", "openmoss", "zimage"} <= set(MODERN_IDS)
+    assert {"krea2", "openmoss", "zimage", "flux2_klein"} <= set(MODERN_IDS)
 
 
 def test_zimage_is_a_pure_decl_entry():
