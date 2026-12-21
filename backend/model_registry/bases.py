@@ -61,6 +61,14 @@ class BaseCapabilities:
     # condition the uncond branch on the negative prompt as typed (empty string
     # when blank). Defaulted so the table stays append-only for new bases.
     trained_null: bool = False
+    # Can the worker run Normalized Attention Guidance on this base
+    # (diffusers-ui-cx3)? NAG restores negative prompting on CFG-free runs by
+    # extrapolating inside the transformer's attention features, so it needs a
+    # per-base attention hook — implemented for the Z-Image single-stream
+    # blocks in ``backend/pipeline/nag.py``. The worker only activates it when
+    # the row is True AND the run is CFG-free with a non-blank negative and
+    # nag_scale > 1.0. Defaulted so the table stays append-only.
+    nag: bool = False
 
 
 @dataclass(frozen=True)
@@ -300,7 +308,7 @@ BASE_SPECS: dict[str, BaseSpec] = {
             # syntax works without changing plain-prompt outputs. krea2/openmoss
             # stay False — that library has no wrappers for their pipelines yet.
             compel=True, cfg_rescale=False, fp16_autocast=False, img2img=False, loras=True,
-            merges=False, quantization=True,
+            merges=False, quantization=True, nag=True,
         ),
         class_names=("ZImagePipeline",),
         name_patterns=("z-image", "zimage", "z_image"),
@@ -533,5 +541,6 @@ def spec_to_public_dict(spec: BaseSpec) -> dict:
             "merges": caps.merges,
             "quantization": caps.quantization,
             "trainedNull": caps.trained_null,
+            "nag": caps.nag,
         },
     }

@@ -48,6 +48,9 @@ class QueueStore:
                     board_id=item.params.board_id,
                     prediction_type=item.params.prediction_type,
                     null_conditioning=item.params.null_conditioning,
+                    nag_scale=item.params.nag_scale,
+                    nag_tau=item.params.nag_tau,
+                    nag_alpha=item.params.nag_alpha,
                     output_image_name=item.output_image_name,
                     error=item.error,
                     priority_value=item.priority_value,
@@ -115,6 +118,10 @@ def _row_to_domain(row: PersistedQueueItem) -> QueueItem:
         prediction_type=row.prediction_type if row.prediction_type else "default",
         # Rows written before diffusers-ui-gs7 read back as the pre-switch choice.
         null_conditioning=(row.null_conditioning or "trained"),
+        # Rows written before diffusers-ui-cx3 read back with the domain defaults.
+        nag_scale=row.nag_scale if row.nag_scale is not None else 3.0,
+        nag_tau=row.nag_tau if row.nag_tau is not None else 2.5,
+        nag_alpha=row.nag_alpha if row.nag_alpha is not None else 0.25,
         lora_keys=json.loads(row.lora_keys) if row.lora_keys else [],
         lora_strengths=json.loads(row.lora_strengths) if row.lora_strengths else [],
     )

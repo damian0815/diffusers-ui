@@ -88,6 +88,17 @@ class ImageGenerationParams:
     # Per-generation CFG-null choice (only meaningful for bases with the
     # `trained_null` capability — SANA; see NullConditioning).
     null_conditioning: NullConditioning = 'trained'
+    # ── Normalized Attention Guidance (diffusers-ui-cx3) ──────────────────
+    # Negative guidance inside attention features, for CFG-free runs on bases
+    # with the `nag` capability (Z-Image). The worker activates it only when
+    # cfg <= 1.0, the negative prompt is non-blank and nag_scale > 1.0 —
+    # otherwise these values are inert (kept for resubmit/adopt).
+    #   nag_scale: extrapolation strength (UI knob "NAG Strength", 1.0 = off)
+    #   nag_tau:   per-token L1 norm-ratio clamp on the extrapolated features
+    #   nag_alpha: blend back toward the unguided output
+    nag_scale: float = 3.0
+    nag_tau: float = 2.5
+    nag_alpha: float = 0.25
 
 
 @dataclass(frozen=True)
@@ -103,10 +114,21 @@ class CriticalParams:
     prediction_type: str = 'default'
     init_image: str | None = None
     lora_keys: tuple[str, ...] = ()
+    lora_strengths: tuple[float, ...] = ()
     # NOTE: `null_conditioning` is deliberately absent. The trained-null swap is
     # applied per batch row in compel_encoder.apply_sana_trained_null, so a
     # single pipeline call can serve items that disagree — batching them together
     # is a win, not a correctness risk.
+    # NAG is the opposite case (diffusers-ui-cx3): one attention-processor
+    # configuration per pipeline call, so an item with a blank negative
+    # (nag_active False — must never pay NAG overhead) or a different strength
+    # cannot share a batch with an active-NAG item. The three values are only
+    # compared when nag_active is True (get_critical_params normalises them to
+    # the defaults for inactive items so inert differences don't split batches).
+    nag_active: bool = False
+    nag_scale: float = 1.0
+    nag_tau: float = 2.5
+    nag_alpha: float = 0.25
 
 
 class ItemStatus(str, Enum):

@@ -22,7 +22,11 @@ from backend.model_registry.bases import (
     sampler_conflict_error,
     spec_for,
 )
-from backend.pipeline.batcher import get_critical_params
+from backend.pipeline.batcher import (
+    get_critical_params,
+    nag_requested,
+    normalize_lora_pairs,
+)
 from backend.pipeline.capabilities import (
     capabilities_for,
     img2img_impl_for,
@@ -42,6 +46,7 @@ from backend.pipeline.compel_encoder import (
     build_zimage_prompt_embeds,
 )
 from backend.pipeline.mem_stats import MemoryAdvisor
+from backend.pipeline.nag import nag_context
 from backend.prompt_utils import EMBEDDING_RE, expand_prompt
 
 _BATCH_STATE_FILENAME = "batch_state.json"
@@ -154,6 +159,18 @@ def _is_oom(exc: Exception) -> bool:
     return "out of memory" in msg or "outofmemory" in msg
 
 
+def _should_use_nag(caps, params) -> bool:
+    """Whether this batch must run with Normalized Attention Guidance
+    (diffusers-ui-cx3): the base declares the capability AND the request asks
+    for it (CFG-free run, non-blank negative, nag_scale > 1.0).
+
+    Batch-level by construction: CriticalParams groups on the params half
+    (``batcher.nag_requested``), so every item of a batch agrees once the model
+    (and therefore the capability row) is shared.
+    """
+    return bool(caps.nag) and nag_requested(params)
+
+
 def _flow_match_x0_estimate(sched, model_output, timestep, sample):
     """Denoised estimate x̂₀ = x_t − σ_t·v for a flow-match scheduler.
 
@@ -224,6 +241,7 @@ class PipelineWorker:
         self._loaded_loras: set[str] = set()
         self._loaded_adapter_names: dict[str, str] = {}
         self._loaded_loras_token: object | None = None
+        self._loras_dirty: bool = False
 
     async def run(self) -> None:
         """
@@ -412,6 +430,7 @@ class PipelineWorker:
             return
         self._loaded_loras.clear()
         self._loaded_adapter_names.clear()
+        self._loras_dirty = False
         token = object()
         self._loaded_loras_token = token
         pipeline._loaded_loras_token = token
@@ -435,12 +454,14 @@ class PipelineWorker:
         # Collect unique LoRA filenames from the batch
         batch_loras: dict[str, float] = {}
         for item in batch:
-            for key, strength in zip(item.params.lora_keys, item.params.lora_strengths):
+            for key, strength in normalize_lora_pairs(
+                item.params.lora_keys, item.params.lora_strengths
+            ):
                 if key not in batch_loras:
                     batch_loras[key] = strength
 
         batch_lora_set = set(batch_loras.keys())
-        if not batch_lora_set and not self._loaded_loras:
+        if not batch_lora_set and not self._loaded_loras and not self._loras_dirty:
             return  # nothing to do — never touch pipeline LoRA state at all
 
         if spec_for(base).lora_target == "pipeline":
@@ -480,8 +501,8 @@ class PipelineWorker:
             filename: f"lora_adapter_{i}" for i, filename in enumerate(sorted(batch_lora_set))
         }
 
-        # Skip if LoRAs haven't changed
-        if batch_lora_set == self._loaded_loras:
+        # Skip reload if the LoRA set hasn't changed and the cache is clean
+        if batch_lora_set == self._loaded_loras and not self._loras_dirty:
             # Same set — just update weights (they may differ per batch).
             # Reuse the adapter names recorded at load time so an earlier
             # partial failure doesn't drift the lora_adapter_N index.
@@ -489,39 +510,45 @@ class PipelineWorker:
                 ordered = sorted(batch_lora_set)
                 adapter_names = [self._loaded_adapter_names[f] for f in ordered]
                 weights = [batch_loras[f] for f in ordered]
-                await asyncio.to_thread(enable)
-                await asyncio.to_thread(set_weights, adapter_names, weights)
+                try:
+                    await asyncio.to_thread(enable)
+                    await asyncio.to_thread(set_weights, adapter_names, weights)
+                except Exception:
+                    self._loras_dirty = True
+                    raise
             return
 
-        # Unload previous LoRAs if any
-        if self._loaded_loras:
+        # Unload previous LoRAs (or partial-load residue) before loading
+        if self._loaded_loras or self._loras_dirty:
             await asyncio.to_thread(unload)
             self._loaded_loras.clear()
             self._loaded_adapter_names.clear()
+            self._loras_dirty = False
 
         # Load new LoRAs
         if batch_lora_set:
-            loaded = set()
-            loaded_adapters: dict[str, str] = {}
             for filename in sorted(batch_lora_set):
+                # Mark dirty before touching the pipeline: a load that fails
+                # mid-way (e.g. succeeds on unet, fails on text_encoder) can
+                # still leave adapter residue behind that must be unloaded.
+                self._loras_dirty = True
                 try:
                     await asyncio.to_thread(load_one, filename, adapter_name_for[filename])
-                    loaded.add(filename)
-                    loaded_adapters[filename] = adapter_name_for[filename]
+                    self._loaded_loras.add(filename)
+                    self._loaded_adapter_names[filename] = adapter_name_for[filename]
                 except Exception as exc:
                     logger.error("Failed to load LoRA %s: %s", filename, exc)
                     # Skip this LoRA but continue with others
                     continue
 
             # Activate successfully loaded LoRAs with their weights
-            ordered_loaded = sorted(loaded)
-            adapter_names = [loaded_adapters[f] for f in ordered_loaded]
+            ordered_loaded = sorted(self._loaded_loras)
+            adapter_names = [self._loaded_adapter_names[f] for f in ordered_loaded]
             weights = [batch_loras[f] for f in ordered_loaded]
             if adapter_names:
                 await asyncio.to_thread(enable)
                 await asyncio.to_thread(set_weights, adapter_names, weights)
-            self._loaded_loras = loaded
-            self._loaded_adapter_names = loaded_adapters
+                self._loras_dirty = False
 
     @staticmethod
     def _adapter_key_prefix(weights_file) -> str | None:
@@ -796,6 +823,47 @@ class PipelineWorker:
                         and not item.params.negative_prompt.strip()):
                     item.params.null_conditioning = "empty"
 
+        # NAG decision + conditioning (diffusers-ui-cx3), once per batch.
+        # It is batch-uniform by construction (CriticalParams groups on the
+        # params half of the predicate and every item shares model_key → same
+        # capability row). nag_embeds are the RAW text-encoder negative
+        # embeddings (cap_feat_dim space) that nag_context refines internally;
+        # the compel path already produced them, the raw-string path encodes
+        # them here via the pipeline's own encoder.
+        nag_active = _should_use_nag(caps, params)
+        nag_embeds: list | None = None
+        if nag_active:
+            neg_embeds = prompt_kwargs.get("negative_prompt_embeds")
+            if neg_embeds is None:
+                try:
+                    # encode neg_prompts as the *prompt* argument with CFG off:
+                    # ZImagePipeline.encode_prompt returns (encoded_prompt, [])
+                    # in that mode, so the negatives are the FIRST output.
+                    neg_embeds, _ = await asyncio.to_thread(
+                        pipeline.encode_prompt,
+                        prompt=neg_prompts,
+                        device=pipeline._execution_device,
+                        do_classifier_free_guidance=False,
+                    )
+                except Exception as exc:
+                    logger.exception("NAG negative encoding failed for base %s", entry.base)
+                    await self._fail_batch(batch, f"NAG negative encoding failed: {exc}")
+                    return False
+            if neg_embeds:
+                nag_embeds = list(neg_embeds)
+                # At CFG==0 the pipeline never reads the negatives, so pull them
+                # out of call_kwargs and let NAG own the negative stream. At
+                # 0 < CFG <= 1 the pipeline's own uncond branch still needs them
+                # and the two coexist (see nag.py's CFG-double handling).
+                if params.cfg <= 0.0:
+                    prompt_kwargs.pop("negative_prompt_embeds", None)
+            else:
+                nag_active = False
+
+        # Mutable holder so the in-thread pipeline call can report whether the
+        # NAG hook actually guided any step (drives the metadata rule below).
+        nag_ran: dict[str, bool] = {"value": False}
+
         step_counter: dict[str, int] = {"n": 0}
         # snapped output dims — filled by _run_pipeline before the call; the
         # tiny decoders need them to unpack packed (token-sequence) latents.
@@ -1067,8 +1135,22 @@ class PipelineWorker:
 
                             pipeline.scheduler.step = _wrapped_step
                             _sched_step_restore = orig_step
+                        # NAG wraps the whole pipeline call so its hooks live
+                        # exactly for the denoising duration (diffusers-ui-cx3).
+                        if nag_active:
+                            _nag_ctx = nag_context(
+                                pipeline, entry.base, nag_embeds,
+                                scale=params.nag_scale, tau=params.nag_tau,
+                                alpha=params.nag_alpha,
+                            )
+                        else:
+                            _nag_ctx = contextlib.nullcontext(None)
                         try:
-                            return pipeline(**call_kwargs)
+                            with _nag_ctx as _nag_state:
+                                result = pipeline(**call_kwargs)
+                            nag_ran["value"] = bool(
+                                _nag_state is not None and _nag_state.applied)
+                            return result
                         finally:
                             if _sched_step_restore is not None:
                                 pipeline.scheduler.step = _sched_step_restore
@@ -1092,7 +1174,9 @@ class PipelineWorker:
                     "queue_item_completed",
                     {"item_id": item.item_id, "image_name": image_name},
                 )
-                await self._record_in_gallery(item, image_name, entry.name)
+                await self._record_in_gallery(
+                    item, image_name, entry.name, nag_ran=nag_ran["value"],
+                )
 
             return False  # success — no OOM
 
@@ -1222,9 +1306,16 @@ class PipelineWorker:
         )
 
     async def _record_in_gallery(
-        self, item: QueueItem, image_name: str, model_name: str
+        self, item: QueueItem, image_name: str, model_name: str,
+        *, nag_ran: bool = False,
     ) -> None:
-        """Record a completed image in the gallery database and broadcast the event."""
+        """Record a completed image in the gallery database and broadcast the event.
+
+        ``nag_ran`` (diffusers-ui-cx3): True only when NAG actually drove this
+        render — then the item's NAG hyper-parameters are recorded; otherwise the
+        columns stay NULL so gallery metadata describes the render, not an inert
+        request value (the null_conditioning rule again).
+        """
         board_id = item.params.board_id or self._default_board_id
         if self._session_factory is None or board_id is None:
             return
@@ -1235,6 +1326,9 @@ class PipelineWorker:
                 record = await service.record_image(
                     item, image_name, board_id, model_name,
                     request_serial_number=item.item_id,
+                    nag_scale=item.params.nag_scale if nag_ran else None,
+                    nag_tau=item.params.nag_tau if nag_ran else None,
+                    nag_alpha=item.params.nag_alpha if nag_ran else None,
                 )
                 await session.commit()
                 # Build event payload (same shape as _image_record_to_dict / _image_record_to_dict)
@@ -1253,6 +1347,10 @@ class PipelineWorker:
                     "sampler": item.params.sampler,
                     "prediction_type": item.params.prediction_type,
                     "null_conditioning": item.params.null_conditioning,
+                    # Same "describe the render" rule as the DB columns above.
+                    "nag_scale": item.params.nag_scale if nag_ran else None,
+                    "nag_tau": item.params.nag_tau if nag_ran else None,
+                    "nag_alpha": item.params.nag_alpha if nag_ran else None,
                     "model_key": item.params.model_key,
                     "model_name": model_name,
                     "lora_keys": item.params.lora_keys,

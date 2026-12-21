@@ -57,6 +57,12 @@ class ImageRecord(Base):
     prediction_type = Column(String, default="default")
     # Per-generation CFG null ("trained" | "empty") — SANA only, diffusers-ui-gs7
     null_conditioning = Column(String, default="trained")
+    # Normalized Attention Guidance (diffusers-ui-cx3). Recorded ONLY when NAG
+    # actually ran (mirrors the null_conditioning rule: the columns describe the
+    # render, not an inert request parameter on a CFG>1 or blank-negative run).
+    nag_scale = Column(Float, nullable=True)
+    nag_tau = Column(Float, nullable=True)
+    nag_alpha = Column(Float, nullable=True)
     model_key = Column(String, default="")
     model_name = Column(String, default="")
 

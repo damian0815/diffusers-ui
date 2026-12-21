@@ -368,6 +368,11 @@ def _image_record_to_dict(record) -> dict:
         "scheduler": record.sampler, # duplicate, for annoying client
         "prediction_type": getattr(record, 'prediction_type', 'default') or 'default',
         "null_conditioning": getattr(record, 'null_conditioning', 'trained') or 'trained',
+        # NAG (diffusers-ui-cx3): present only when the render used NAG — the
+        # frontend shows the NAG row gated on nag_scale, never on capability.
+        "nag_scale": getattr(record, 'nag_scale', None),
+        "nag_tau": getattr(record, 'nag_tau', None),
+        "nag_alpha": getattr(record, 'nag_alpha', None),
         "model_key": record.model_key,
         "model_name": record.model_name,
         "starred": record.starred,

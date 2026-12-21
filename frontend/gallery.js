@@ -979,6 +979,13 @@ function gallery() {
             prediction_type: meta.prediction_type || "default",
             // Reproduce the original CFG-null choice (diffusers-ui-gs7).
             null_conditioning: meta.null_conditioning || "trained",
+            // Reproduce the original NAG state (diffusers-ui-cx3): a recorded
+            // nag_scale means NAG drove the render; its absence means it did
+            // not — resend 1.0 (off) so a NAG-capable model doesn't start
+            // guidance on its own for this regeneration.
+            nag_scale: meta.nag_scale != null ? meta.nag_scale : 1.0,
+            nag_tau: meta.nag_tau != null ? meta.nag_tau : 2.5,
+            nag_alpha: meta.nag_alpha != null ? meta.nag_alpha : 0.25,
             model_key: modelKey,
             board_id: this.selectedBoardId,
             count: 1,

@@ -82,6 +82,13 @@ def _apply_inline_migrations(conn) -> None:
         # Per-generation CFG null choice (SANA trained y_embedding vs "")
         if "null_conditioning" not in existing:
             conn.execute(text("ALTER TABLE images ADD COLUMN null_conditioning VARCHAR DEFAULT 'trained'"))
+        # NAG hyper-parameters (diffusers-ui-cx3) — recorded only when NAG ran.
+        if "nag_scale" not in existing:
+            conn.execute(text("ALTER TABLE images ADD COLUMN nag_scale FLOAT"))
+        if "nag_tau" not in existing:
+            conn.execute(text("ALTER TABLE images ADD COLUMN nag_tau FLOAT"))
+        if "nag_alpha" not in existing:
+            conn.execute(text("ALTER TABLE images ADD COLUMN nag_alpha FLOAT"))
     if "galleries" in tables:
         existing = _column_names(conn, "galleries")
         # Implicit "last viewed" bookmark pointer per board
@@ -103,6 +110,14 @@ def _apply_inline_migrations(conn) -> None:
         # Per-generation CFG null choice (diffusers-ui-gs7)
         if "null_conditioning" not in existing:
             conn.execute(text("ALTER TABLE queue_items ADD COLUMN null_conditioning VARCHAR NOT NULL DEFAULT 'trained'"))
+        # NAG hyper-parameters (diffusers-ui-cx3) — persisted per queued item so
+        # a restart restores the request exactly as submitted.
+        if "nag_scale" not in existing:
+            conn.execute(text("ALTER TABLE queue_items ADD COLUMN nag_scale FLOAT NOT NULL DEFAULT 3.0"))
+        if "nag_tau" not in existing:
+            conn.execute(text("ALTER TABLE queue_items ADD COLUMN nag_tau FLOAT NOT NULL DEFAULT 2.5"))
+        if "nag_alpha" not in existing:
+            conn.execute(text("ALTER TABLE queue_items ADD COLUMN nag_alpha FLOAT NOT NULL DEFAULT 0.25"))
 
 
 async def init_db() -> None:

@@ -109,12 +109,20 @@ class GalleryService:
         board_id: str,
         model_name: str,
         request_serial_number: int | None = None,
+        nag_scale: float | None = None,
+        nag_tau: float | None = None,
+        nag_alpha: float | None = None,
     ) -> ImageRecord:
         """Persist a generated image record in the given gallery.
 
         ``request_serial_number`` is the submission serial (= QueueItem.item_id),
         constant from enqueue through generation so the gallery can be sorted
         by submission order.
+
+        ``nag_*`` record the NAG hyper-parameters of a render where NAG actually
+        ran (diffusers-ui-cx3); ``None`` (the default) means NAG did not drive
+        this image — the same "metadata describes the render" rule as
+        null_conditioning.
 
         If ``item.params.init_image`` is set (img2img), the source image file
         is copied into a dedicated "Image To Image Sources" board so it has a
@@ -135,6 +143,10 @@ class GalleryService:
             cfg_rescale_multiplier=p.cfg_rescale_multiplier,
             sampler=p.sampler,
             null_conditioning=p.null_conditioning,
+            # Only set when the worker reports NAG actually ran (cx3).
+            nag_scale=nag_scale,
+            nag_tau=nag_tau,
+            nag_alpha=nag_alpha,
             model_key=p.model_key,
             model_name=model_name,
             request_serial_number=request_serial_number,

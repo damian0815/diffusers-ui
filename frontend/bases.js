@@ -13,7 +13,7 @@
 const DEFAULT_SD_CAPS = {
   resolutionStep: 8, preview: 'sd1', schedulerSwap: true, stepCallback: true,
   compel: true, cfgRescale: true, img2img: true, loras: true, merges: false,
-  quantization: false, trainedNull: false,
+  quantization: false, trainedNull: false, nag: false,
 };
 
 // Same shape as one spec_to_public_dict() row from /api/v2/models/bases,

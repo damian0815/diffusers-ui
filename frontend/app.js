@@ -4,7 +4,7 @@ const UI_STATE_KEY = 'diffusers-ui:app-state';
 const UI_STATE_SCALARS = [
   'prompt', 'negativePrompt', 'seed', 'width', 'height', 'steps', 'cfg',
   'cfgRescale', 'sampler', 'predictionType', 'batchCount', 'prependPriority',
-  'nullConditioning', 'autoSelectLatest',
+  'nullConditioning', 'nagScale', 'autoSelectLatest',
   'showPreview', 'showInfoOverlay', 'lockAspectRatio', 'selectedAspectRatio',
   'sourceStrength', 'activeTab', 'localScanPath', 'modelKey', 'targetBoardId',
   'composeScanDir',
@@ -52,6 +52,12 @@ function app() {
     // y_embedding null, 'empty' = the encoded "". Sent with every enqueue; only
     // bases whose capability row says trainedNull use it.
     nullConditioning: 'trained',
+    // NAG strength (diffusers-ui-cx3): the user-facing knob. tau/alpha are fixed
+    // defaults for v1 (not shown) but sent so the request is explicit. nagScale
+    // 1.0 = off. Only bases whose capability row says nag use these.
+    nagScale: 3.0,
+    nagTau: 2.5,
+    nagAlpha: 0.25,
     prependPriority: 2,         // rank sent by the ⏫ prepend button (min 2; higher = earlier)
     targetBoardId: null,
     _galleries: [],
@@ -404,6 +410,7 @@ function app() {
         cfgRescale: this.cfgRescale, sampler: this.sampler,
         predictionType: this.predictionType, batchCount: this.batchCount,
         prependPriority: this.prependPriority, nullConditioning: this.nullConditioning,
+        nagScale: this.nagScale,
         autoSelectLatest: this.autoSelectLatest, showPreview: this.showPreview,
         showInfoOverlay: this.showInfoOverlay, lockAspectRatio: this.lockAspectRatio,
         selectedAspectRatio: this.selectedAspectRatio, sourceStrength: this.sourceStrength,
@@ -638,6 +645,11 @@ function app() {
         sampler: this.sampler,
         prediction_type: this.predictionType,
         null_conditioning: this.nullConditioning,
+        // NAG (diffusers-ui-cx3): always sent; the backend only applies it on a
+        // nag-capable base when CFG-free + non-blank negative + nag_scale>1.
+        nag_scale: this.nagScale,
+        nag_tau: this.nagTau,
+        nag_alpha: this.nagAlpha,
         model_key: this.modelKey,
         board_id: this.targetBoardId || this._currentBoardId,
         count: this.batchCount,
@@ -1137,7 +1149,18 @@ function app() {
       if (what === 'all' || what === 'size')    { this._conformResolution('incoming', { width: meta.width, height: meta.height }); }
       if (what === 'all' || what === 'model')   { this.modelKey = meta.model_key || this.modelKey; }
       if (what === 'all' || what === 'seed')    { this.seed = meta.seed; }
-      if (what === 'all' || what === 'steps')   { this.steps = meta.steps; this.cfg = meta.cfg; this.cfgRescale = meta.cfg_rescale_multiplier; this.sampler = meta.sampler; this.predictionType = meta.prediction_type || 'default'; this._coerceSamplerToBase(); this._coerceCfgToModel(); }
+      if (what === 'all' || what === 'steps')   {
+        this.steps = meta.steps; this.cfg = meta.cfg;
+        this.cfgRescale = meta.cfg_rescale_multiplier; this.sampler = meta.sampler;
+        this.predictionType = meta.prediction_type || 'default';
+        this._coerceSamplerToBase(); this._coerceCfgToModel();
+        // NAG strength rides with the sampling settings only when the image
+        // recorded it (nag_scale present ⇒ NAG drove the render). A non-NAG
+        // image leaves the user's current strength untouched.
+        if (meta.nag_scale != null) this.nagScale = meta.nag_scale;
+        if (meta.nag_tau != null)   this.nagTau = meta.nag_tau;
+        if (meta.nag_alpha != null) this.nagAlpha = meta.nag_alpha;
+      }
       if (what === 'all' && meta.source_image) {
         this.sourceImage = {
           name: meta.source_image,
@@ -2264,6 +2287,11 @@ function app() {
         case 'sampler':       this.sampler = meta.sampler; this._coerceSamplerToBase(); break;
         case 'predictionType': this.predictionType = meta.prediction_type || 'default'; break;
         case 'nullConditioning': this.nullConditioning = meta.null_conditioning || 'trained'; break;
+        case 'nagScale':
+          if (meta.nag_scale != null) this.nagScale = meta.nag_scale;
+          if (meta.nag_tau != null)   this.nagTau = meta.nag_tau;
+          if (meta.nag_alpha != null) this.nagAlpha = meta.nag_alpha;
+          break;
       }
     },
 
@@ -2318,6 +2346,14 @@ function app() {
     // the title in index.html.
     cfgLock() {
       return cfgLockForModel(this.models.find(m => m.key === this.modelKey));
+    },
+
+    // Whether the NAG controls should be visible for the currently selected
+    // model: the base declares the `nag` capability AND the effective CFG is
+    // CFG-free (cfg <= 1.0, so NAG's activation window is what the UI shows).
+    // Drives the Negative-Prompt "(NAG)" badge and the NAG Strength slider.
+    nagControlsVisible() {
+      return !!this.genCaps().nag && (this.cfgLock() ?? this.cfg) <= 1.0;
     },
 
     // Counterpart of _coerceSamplerToBase for the CFG lock: the input is

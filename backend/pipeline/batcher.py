@@ -1,8 +1,39 @@
 from __future__ import annotations
 
-from typing import Callable, Union
+from typing import Callable, Sequence, Union
 
 from backend.domain import ImageGenerationParams, QueueItem, CriticalParams
+
+
+def normalize_lora_pairs(
+    lora_keys: Sequence[str],
+    lora_strengths: Sequence[float],
+) -> tuple[tuple[str, float], ...]:
+    """Return canonical sorted ``(filename, float(strength))`` pairs.
+
+    Pads missing strengths with ``1.0``, deduplicates repeated keys (first
+    entry wins), and sorts by filename so order-only differences still batch
+    together while any strength difference splits the batch.
+    """
+    seen: dict[str, float] = {}
+    for i, key in enumerate(lora_keys):
+        if key not in seen:
+            strength = float(lora_strengths[i]) if i < len(lora_strengths) else 1.0
+            seen[key] = strength
+    return tuple(sorted(seen.items()))
+
+
+def nag_requested(params: ImageGenerationParams) -> bool:
+    """The params half of NAG activation (diffusers-ui-cx3), without the
+    capability check: a CFG-free run that asks for real negative guidance.
+    The base must additionally declare ``capabilities.nag`` for it to actually
+    run — see ``worker._should_use_nag``. Keep the two halves in ONE place:
+    batch grouping (below) and the worker both read this."""
+    return (
+        params.cfg <= 1.0
+        and params.nag_scale > 1.0
+        and bool((params.negative_prompt or "").strip())
+    )
 
 
 def get_critical_params(params: ImageGenerationParams) -> CriticalParams:
@@ -10,6 +41,8 @@ def get_critical_params(params: ImageGenerationParams) -> CriticalParams:
     Extract the params that must match for two items to be batched together.
     Items with different critical params require separate pipeline calls.
     """
+    active = nag_requested(params)
+    lora_pairs = normalize_lora_pairs(params.lora_keys, params.lora_strengths)
     return CriticalParams(
         width=params.width,
         height=params.height,
@@ -18,7 +51,16 @@ def get_critical_params(params: ImageGenerationParams) -> CriticalParams:
         cfg_rescale_multiplier=params.cfg_rescale_multiplier,
         sampler=params.sampler,
         model_key=params.model_key,
-        lora_keys=tuple(params.lora_keys),
+        lora_keys=tuple(k for k, _ in lora_pairs),
+        lora_strengths=tuple(s for _, s in lora_pairs),
+        # NAG state (diffusers-ui-cx3): one attention-processor config per
+        # pipeline call. Inactive items group with the fixed sentinel values so
+        # an inert difference never splits a batch, while active items split on
+        # every real NAG hyper-parameter (and never group with inactive ones).
+        nag_active=active,
+        nag_scale=params.nag_scale if active else 1.0,
+        nag_tau=params.nag_tau if active else 2.5,
+        nag_alpha=params.nag_alpha if active else 0.25,
     )
 
 

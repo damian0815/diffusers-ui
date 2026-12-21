@@ -35,6 +35,11 @@ class PersistedQueueItem(Base):
     prediction_type = Column(String, nullable=False, default="default")
     # Per-generation CFG null ("trained" | "empty") — SANA only, diffusers-ui-gs7
     null_conditioning = Column(String, nullable=False, default="trained")
+    # Normalized Attention Guidance (diffusers-ui-cx3) — CFG-free negative
+    # guidance, Z-Image only for now. Defaults keep pre-migration rows legal.
+    nag_scale = Column(Float, nullable=False, default=3.0)
+    nag_tau = Column(Float, nullable=False, default=2.5)
+    nag_alpha = Column(Float, nullable=False, default=0.25)
 
     output_image_name = Column(String, nullable=True)
     error = Column(String, nullable=True)

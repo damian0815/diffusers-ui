@@ -29,6 +29,7 @@ class _StrictLoRAPipeline:
         self.load_calls: list[tuple[str, str]] = []
         self.unload_calls: int = 0
         self.last_set_adapters: tuple[list[str], list[float]] | None = None
+        self.call_adapter_snapshots: list[tuple[list[str], list[float]] | None] = []
         self.scheduler = MagicMock()
         self.scheduler.config = {}
         self.vae = MagicMock()
@@ -58,6 +59,9 @@ class _StrictLoRAPipeline:
         self.unload_calls += 1
 
     def __call__(self, **kwargs):
+        self.call_adapter_snapshots.append(
+            self.last_set_adapters if self.adapters else None
+        )
         return SimpleNamespace(images=[PILImage.new("RGB", (64, 64), "white")])
 
 
@@ -165,3 +169,64 @@ async def test_lora_reloads_cleanly_across_model_switch_and_external_unload(
 
     worker._queue.mark_failed.assert_not_awaited()
     assert worker._queue.mark_completed.await_count == 3
+
+
+@pytest.mark.asyncio
+async def test_multi_lora_different_strengths_never_share_batch_and_apply_exact_weights(
+    tmp_path, monkeypatch
+):
+    """End-to-end: queued items with the same multi-LoRA set but different
+    strengths must not be grouped into one batch, must update adapter weights
+    between batches without reloading, and must unload cleanly on a no-LoRA run."""
+    from backend.pipeline.batcher import get_critical_params
+    from backend.queue.manager import QueueManager
+
+    worker, _loader, entry_a, _entry_b = _make_worker(tmp_path, monkeypatch)
+    qm = QueueManager()
+    worker._queue = qm
+
+    item1 = await qm.enqueue(QueueItem(params=make_params(
+        model_key=entry_a.key, width=64, height=64, steps=2,
+        lora_keys=["a.safetensors", "b.safetensors"], lora_strengths=[1.0, 0.2],
+    )))
+    item2 = await qm.enqueue(QueueItem(params=make_params(
+        model_key=entry_a.key, width=64, height=64, steps=2,
+        lora_keys=["a.safetensors", "b.safetensors"], lora_strengths=[0.0, 0.8],
+    )))
+    item3 = await qm.enqueue(QueueItem(params=make_params(
+        model_key=entry_a.key, width=64, height=64, steps=2,
+    )))
+
+    pipe = _StrictLoRAPipeline("org/model-a")
+    monkeypatch.setattr(worker, "_apply_scheduler", lambda *a, **k: None)
+
+    batches_run: list[list[int]] = []
+    with patch("diffusers.DiffusionPipeline.from_pretrained", return_value=pipe):
+        for _ in range(3):
+            pivots = await qm.next_pending_batch_window(0, limit=1)
+            assert pivots
+            pivot = pivots[0]
+            crit = get_critical_params(pivot.params)
+            rest = await qm.dequeue_matching(
+                lambda it, _c=crit, _r=pivot.priority_value: (
+                    it.priority_value == _r and get_critical_params(it.params) == _c
+                ),
+                limit=3,
+            )
+            batch = [pivot, *rest]
+            batches_run.append([i.item_id for i in batch])
+            await worker._run_batch(batch)
+
+    assert batches_run == [[item1.item_id], [item2.item_id], [item3.item_id]]
+    assert pipe.call_adapter_snapshots == [
+        (["lora_adapter_0", "lora_adapter_1"], [1.0, 0.2]),
+        (["lora_adapter_0", "lora_adapter_1"], [0.0, 0.8]),
+        None,
+    ]
+    assert pipe.load_calls == [
+        ("a.safetensors", "lora_adapter_0"),
+        ("b.safetensors", "lora_adapter_1"),
+    ]
+    assert pipe.unload_calls == 1
+    assert pipe.adapters == set()
+

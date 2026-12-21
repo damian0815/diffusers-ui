@@ -363,3 +363,88 @@ async def test_load_loras_partial_failure_keeps_recorded_adapter_name(worker_ctx
     assert pipe.last_set_adapters == (["lora_adapter_1"], [0.9])
     assert len(pipe.load_calls) == 1
 
+
+@pytest.mark.asyncio
+async def test_load_loras_multiple_loras_weight_update_and_removal(worker_ctx):
+    """Updating strengths (even reordered) on the same multi-LoRA set updates
+    weights in place; removing one LoRA unloads and reloads only the remainder."""
+    _, _, _, worker = worker_ctx
+    pipe = StrictAdapterPipeline()
+
+    b1 = [QueueItem(params=make_params(
+        lora_keys=["a.safetensors", "b.safetensors"], lora_strengths=[1.0, 0.5]
+    ))]
+    await worker._load_loras(pipe, b1, "sdxl")
+    assert pipe.load_calls == [
+        ("a.safetensors", "lora_adapter_0"),
+        ("b.safetensors", "lora_adapter_1"),
+    ]
+    assert pipe.last_set_adapters == (["lora_adapter_0", "lora_adapter_1"], [1.0, 0.5])
+
+    # Same set in opposite order with different strengths (including 0.0)
+    b2 = [QueueItem(params=make_params(
+        lora_keys=["b.safetensors", "a.safetensors"], lora_strengths=[0.9, 0.0]
+    ))]
+    await worker._load_loras(pipe, b2, "sdxl")
+    assert len(pipe.load_calls) == 2
+    assert pipe.unload_calls == 0
+    assert pipe.last_set_adapters == (["lora_adapter_0", "lora_adapter_1"], [0.0, 0.9])
+
+    # Drop a.safetensors -> must unload and reload only b.safetensors
+    b3 = [_item_with_lora("b.safetensors", 0.7)]
+    await worker._load_loras(pipe, b3, "sdxl")
+    assert pipe.unload_calls == 1
+    assert pipe.adapters == {"lora_adapter_0"}
+    assert pipe.last_set_adapters == (["lora_adapter_0"], [0.7])
+
+
+@pytest.mark.asyncio
+async def test_load_loras_unloads_after_set_adapters_failure(worker_ctx):
+    """If set_adapters raises after load_lora_weights succeeded, a subsequent
+    no-LoRA batch must still unload the adapters left on the pipeline."""
+    _, _, _, worker = worker_ctx
+    pipe = StrictAdapterPipeline()
+    orig_set = pipe.set_adapters
+
+    def boom(names, adapter_weights=None):
+        raise RuntimeError("set_adapters exploded")
+
+    pipe.set_adapters = boom
+
+    b1 = [QueueItem(params=make_params(
+        lora_keys=["a.safetensors", "b.safetensors"], lora_strengths=[1.0, 0.5]
+    ))]
+    with pytest.raises(RuntimeError, match="set_adapters exploded"):
+        await worker._load_loras(pipe, b1, "sdxl")
+
+    assert pipe.adapters == {"lora_adapter_0", "lora_adapter_1"}
+    pipe.set_adapters = orig_set
+
+    # Next batch has no LoRAs -> must unload stale adapters
+    await worker._load_loras(pipe, [QueueItem(params=make_params())], "sdxl")
+    assert pipe.unload_calls == 1
+    assert pipe.adapters == set()
+
+
+@pytest.mark.asyncio
+async def test_load_loras_unloads_residue_after_partial_single_load_failure(worker_ctx):
+    """If a LoRA load mutates pipeline state before raising and no adapters
+    finished loading, the next no-LoRA batch must still call unload."""
+    _, _, _, worker = worker_ctx
+    pipe = StrictAdapterPipeline()
+
+    def partial_fail(loras_dir, weight_name, adapter_name):
+        pipe.adapters.add(adapter_name)  # e.g. loaded onto unet before text_encoder failed
+        raise RuntimeError("text_encoder mismatch")
+
+    pipe.load_lora_weights = partial_fail
+
+    await worker._load_loras(pipe, [_item_with_lora("broken.safetensors", 1.0)], "sdxl")
+    assert worker._loaded_loras == set()
+    assert pipe.adapters == {"lora_adapter_0"}
+
+    await worker._load_loras(pipe, [QueueItem(params=make_params())], "sdxl")
+    assert pipe.unload_calls == 1
+    assert pipe.adapters == set()
+
+

@@ -49,6 +49,14 @@ class BatchParams(BaseModel):
     # Per-generation CFG null for bases that have a trained one (SANA):
     # "trained" (y_embedding) | "empty" (the encoded ""). See domain.NullConditioning.
     null_conditioning: Literal["trained", "empty"] = "trained"
+    # Normalized Attention Guidance (diffusers-ui-cx3). The worker only runs NAG
+    # on a base with the `nag` capability when cfg<=1.0, the negative is
+    # non-blank and nag_scale>1.0 — otherwise these are inert. nag_scale is the
+    # user-facing strength knob; nag_tau / nag_alpha are fixed defaults in the
+    # basic UI but exposed here for API/advanced callers.
+    nag_scale: float = 3.0
+    nag_tau: float = 2.5
+    nag_alpha: float = 0.25
     priority: int | None = 1  # queue ordering rank: higher renders/processed earlier; serial breaks ties
 
 
@@ -298,6 +306,20 @@ async def enqueue_batch(queue_id: str, request: Request, body: dict = Body(...))
     else:
         batch = _parse_enqueue_request_clean(body)
 
+    # NAG hyper-parameter ranges (diffusers-ui-cx3). Kept independent of the
+    # capability so a bogus value is always a 422 at submission, never a
+    # silent clamp at generation time. scale<1 or alpha outside [0,1] would
+    # make the guidance ill-defined (negative blend, unbounded clamp).
+    if batch.nag_scale < 1.0:
+        raise HTTPException(status_code=422,
+                            detail="batch.nag_scale must be >= 1.0 (1.0 = NAG off)")
+    if batch.nag_tau <= 0.0:
+        raise HTTPException(status_code=422,
+                            detail="batch.nag_tau must be > 0.0")
+    if not (0.0 <= batch.nag_alpha <= 1.0):
+        raise HTTPException(status_code=422,
+                            detail="batch.nag_alpha must be within [0.0, 1.0]")
+
     queue    = request.app.state.queue
     registry = request.app.state.registry
     base_seed = batch.seed if batch.seed >= 0 else None  # None → random per item
@@ -356,6 +378,9 @@ async def enqueue_batch(queue_id: str, request: Request, body: dict = Body(...))
             lora_keys=batch.lora_keys,
             lora_strengths=batch.lora_strengths,
             null_conditioning=batch.null_conditioning,
+            nag_scale=batch.nag_scale,
+            nag_tau=batch.nag_tau,
+            nag_alpha=batch.nag_alpha,
         )
         _priority = batch.priority if batch.priority is not None else 1
         item = QueueItem(params=params, priority_value=_priority)
@@ -664,6 +689,12 @@ def _queue_item_to_image_dict(item: QueueItem, model_name: str | None) -> dict:
         "sampler": p.sampler,
         "prediction_type": p.prediction_type,
         "null_conditioning": p.null_conditioning,
+        # NAG request params (diffusers-ui-cx3). The QUEUE view shows the
+        # request; the completed image's recorded values (which are NULL when
+        # NAG did not run) come from the gallery record instead.
+        "nag_scale": p.nag_scale,
+        "nag_tau": p.nag_tau,
+        "nag_alpha": p.nag_alpha,
         "model_key": p.model_key,
         "model_name": model_name,
         "board_id": p.board_id,

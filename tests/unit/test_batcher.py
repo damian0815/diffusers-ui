@@ -78,3 +78,27 @@ def test_get_critical_params_extracts_correctly():
     assert cp.cfg == 9.0
     assert cp.model_key == "xyz"
 
+
+def test_different_lora_strengths_separate_groups():
+    """Items with the same LoRA files but different strengths must never batch."""
+    a = make_item(lora_keys=["a.safetensors", "b.safetensors"], lora_strengths=[1.0, 0.5])
+    b = make_item(lora_keys=["a.safetensors", "b.safetensors"], lora_strengths=[0.0, 1.0])
+    groups = group_into_batches([a, b])
+    assert len(groups) == 2
+
+
+def test_same_loras_reordered_grouped_together():
+    """Order-only differences in lora_keys/lora_strengths still share a batch."""
+    a = make_item(lora_keys=["a.safetensors", "b.safetensors"], lora_strengths=[0.4, 0.8])
+    b = make_item(lora_keys=["b.safetensors", "a.safetensors"], lora_strengths=[0.8, 0.4])
+    groups = group_into_batches([a, b])
+    assert len(groups) == 1
+    assert len(groups[0]) == 2
+
+
+def test_missing_lora_strengths_default_to_one():
+    a = make_item(lora_keys=["a.safetensors"], lora_strengths=[])
+    b = make_item(lora_keys=["a.safetensors"], lora_strengths=[1.0])
+    assert get_critical_params(a.params) == get_critical_params(b.params)
+
+

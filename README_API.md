@@ -207,6 +207,9 @@ Return generation metadata for an image.
   "scheduler": "dpmpp_2m",
   "prediction_type": "default",
   "null_conditioning": "trained",
+  "nag_scale": null,
+  "nag_tau": null,
+  "nag_alpha": null,
   "model_key": "model-key",
   "model_name": "Model Name",
   "starred": false,
@@ -350,6 +353,9 @@ Enqueue one or more generation jobs. Accepts both the native flat format and the
     "sampler": "dpmpp_2m",
     "prediction_type": "default",
     "null_conditioning": "trained",
+    "nag_scale": 3.0,
+    "nag_tau": 2.5,
+    "nag_alpha": 0.25,
     "model_key": "model-key",
     "board_id": "uuid",
     "count": 1,
@@ -381,6 +387,9 @@ Enqueue one or more generation jobs. Accepts both the native flat format and the
 | `steps` / `cfg` | int / float | `20` / `7.5` | |
 | `cfg_rescale_multiplier` | float | `0.0` | ignored on bases whose capability row says `cfgRescale: false` |
 | `null_conditioning` | str | `"trained"` | see below |
+| `nag_scale` | float | `3.0` | NAG strength; `1.0` = off. Must be `>= 1.0` (else 422). Only used on bases whose capability row says `nag: true` when the run is CFG-free with a non-blank negative |
+| `nag_tau` | float | `2.5` | NAG L1-norm clamp (must be `> 0`). Advanced / API-only in v1 |
+| `nag_alpha` | float | `0.25` | NAG blend back toward the unguided output (must be `0.0`–`1.0`, else 422). Advanced / API-only in v1 |
 | `count` | int | `1` | number of items to create |
 | `init_image`, `strength`, `source_width`, `source_height`, `crop_*` | | | img2img; rejected up front on bases with `img2img: false` |
 | `lora_keys`, `lora_strengths` | list | `[]` | parallel lists |
@@ -407,6 +416,21 @@ SANA's transformer `y_embedding` buffer, recovered from a sidecar in
 `capabilities.trainedNull`) — while `"empty"` uses the text encoder's embedding
 of `""`. A non-blank negative is always encoded as typed, so the field is inert
 then; bases without a trained null ignore it.
+
+**Normalized Attention Guidance (NAG).** Guidance-distilled bases such as
+Z-Image-Turbo bake CFG into their weights and run at `cfg = 0.0` (locked), so
+the pipeline never runs a negative/uncond branch and a `negative_prompt` would
+otherwise be ignored. On a base whose capability row says `nag: true`
+(currently only `zimage`; see `GET /api/v2/models/bases`), the worker restores
+negative prompting *inside* the transformer's attention features
+(`backend/pipeline/nag.py`) whenever **all** of: `cfg <= 1.0`, a non-blank
+`negative_prompt`, and `nag_scale > 1.0`. NAG is norm-bounded, so it runs safely
+across every denoising step without collapsing the distilled trajectory.
+Compel negative-prompt weights (e.g. `(blue:0.5)`) are honored. Batches are
+grouped so an item without NAG never shares a pipeline call with an active-NAG
+item, and the completed image records `nag_scale` / `nag_tau` / `nag_alpha`
+only when NAG actually drove the render (NULL otherwise — the metadata
+describes the render, not an inert request value).
 
 `batch.priority` is an ordering rank: higher numbers render/process earlier
 (within equal rank, submission order is kept). Default `1`. There is no
@@ -679,7 +703,7 @@ one-entry Python change — no frontend or HTML edits.
         "resolutionStep": 16, "preview": "taew21", "schedulerSwap": false,
         "stepCallback": true, "compel": false, "cfgRescale": false,
         "img2img": false, "loras": true, "merges": false, "quantization": true,
-        "trainedNull": false
+        "trainedNull": false, "nag": false
       }
     }
   ]
@@ -688,7 +712,9 @@ one-entry Python change — no frontend or HTML edits.
 Ordered newest / most-specific first. Loader internals (`loader_kind`,
 `dtype`, `custom_pipeline`, …) are deliberately not exposed. `trainedNull`
 (true only for `sana`) is what makes the Generate panel offer the per-generation
-`null_conditioning` switch. `allowed_samplers` lists the samplers that base can
+`null_conditioning` switch. `nag` (true only for `zimage`) is what makes the
+panel offer the Negative Prompt + NAG Strength controls at CFG-free settings —
+see [`POST /enqueue_batch`](#post-enqueue_batch). `allowed_samplers` lists the samplers that base can
 run, preference-ordered — index 0 is the default the panel selects and that
 `enqueue_batch` fills in when `sampler` is omitted (see
 [`POST /enqueue_batch`](#post-enqueue_batch)).
