@@ -152,6 +152,85 @@ def test_taef2_unpatchifies_without_denormalizing():
     assert preview._tiny_decoder_input(y, "taef2", None) is y
 
 
+# ── FLUX.2 Klein packed 3-D latents (diffusers-ui-2xi.4) ────────────────────
+
+class _KleinPipe:
+    """Flux2KleinPipeline-shaped stub: f8 VAE (vae_scale_factor 8), latents
+    sampled as (B, hh*ww, 128) packed token sequences."""
+    vae_scale_factor = 8
+
+
+def test_taef2_unpacks_flux2_packed_tokens():
+    """(B, S, 128) → (B,128,hh,ww) → unpatchified (B,32,2hh,2ww) — the exact
+    inverse of the pipeline's row-major _pack_latents, no ids needed. Output
+    dims: 256×256 with vsf 8 → grid 16×16."""
+    x = torch.randn(1, 16 * 16, 128)
+    got = preview._tiny_decoder_input(x, "taef2", _KleinPipe(),
+                                      height=256, width=256)
+    assert got.shape == (1, 32, 32, 32)
+    # equality against the hand-inverted pipeline math
+    grid = x.permute(0, 2, 1).reshape(1, 128, 16, 16)
+    want = grid.reshape(1, 32, 2, 2, 16, 16).permute(0, 1, 4, 2, 5, 3).reshape(1, 32, 32, 32)
+    assert torch.equal(got, want)
+
+
+def test_taef2_flux2_packed_non_square_grid():
+    """1024×512 → grids 64×32 — the sequence length only factorizes with BOTH
+    dims, proving the reshape uses the snapped output aspect, not a guess."""
+    x = torch.randn(1, 64 * 32, 128)
+    got = preview._tiny_decoder_input(x, "taef2", _KleinPipe(),
+                                      height=1024, width=512)
+    assert got.shape == (1, 32, 128, 64)
+
+
+def test_taef2_flux2_packed_square_fallback_without_dims():
+    """No height/width (worker edge case) — a perfect-square token count still
+    unpacks; the 4096=64×64 grid of a 1024² run."""
+    x = torch.randn(1, 64 * 64, 128)
+    got = preview._tiny_decoder_input(x, "taef2", _KleinPipe())
+    assert got.shape == (1, 32, 128, 128)
+
+
+def test_taef2_flux2_packed_unreconcilable_passes_through():
+    """Token count contradicts every grid → return unchanged; the decode then
+    fails and the caller falls back (never a silent scramble)."""
+    x = torch.randn(1, 33, 128)
+    got = preview._tiny_decoder_input(x, "taef2", _KleinPipe(),
+                                      height=256, width=256)
+    assert got is x
+
+
+def test_flux2_packed_unpack_for_full_vae_fallback():
+    """The full-VAE fallback path must see the same unpack: 128-ch grid feeds
+    the batch-norm inversion + pipeline-style unpatchify to 32 ch."""
+    class _Bn(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.running_mean = torch.zeros(128)
+            self.running_var = torch.ones(128)
+
+    class _Cfg:
+        batch_norm_eps = 1e-4
+        latent_channels = 32
+        scaling_factor = None
+        shift_factor = None
+        latents_mean = None
+        latents_std = None
+
+    class _BnVAE:
+        dtype = torch.float32
+        config = _Cfg()
+        bn = _Bn()
+
+    class _Pipe:
+        vae = _BnVAE()
+        vae_scale_factor = 8
+
+    x = torch.randn(1, 16 * 16, 128)
+    out = preview._latents_to_pre_vae(x, _Pipe(), height=256, width=256)
+    assert out.shape == (1, 32, 32, 32)
+
+
 def test_taew21_unpacks_packed_latents(monkeypatch):
     dec = _RecorderDecoder()
     _stub_decoder(monkeypatch, "taew21", dec)

@@ -228,9 +228,11 @@ class BaseSpec:
 BASE_SPECS: dict[str, BaseSpec] = {
     # flux2_klein — FLUX.2 [klein] (diffusers-ui-2xi.1). ``Flux2KleinPipeline``
     # ships native in diffusers 0.43, so this is another pure-declaration row
-    # like zimage: bf16 DiT + Qwen3 text encoder, the FLUX.2 VAE (f16, 32-ch →
-    # 2×2-patchified 128-ch tokens) whose latent space madebyollin's taef2
-    # tiny decoder was trained on, and the stock tuned flow-match scheduler.
+    # like zimage: bf16 DiT + Qwen3 text encoder, the FLUX.2 VAE (f8, 32-ch,
+    # 2×2-patchified to 128-ch tokens on an f16 grid — i.e. the ``multiple_of``
+    # 16 the pipeline floors image dims to) whose latent space madebyollin's
+    # taef2 tiny decoder was trained on, and the stock tuned flow-match
+    # scheduler.
     # img2img is the "reference_edit" mode (diffusers-ui-2xi.2): the pipeline
     # takes ``image=`` but NO ``strength``, so the worker passes the un-squashed
     # reference straight through and the UI hides the inert Strength slider.

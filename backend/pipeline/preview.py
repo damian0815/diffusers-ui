@@ -1,5 +1,6 @@
 import io
 import json
+import math
 import base64
 import asyncio
 import logging
@@ -291,6 +292,11 @@ def _latents_to_pre_vae(latents: torch.Tensor, pipeline, *,
     if x.ndim == 3 and hasattr(pipeline, "_unpack_latents"):
         # packed patch-token sequence (krea2) → spatial (usually 5-D) tensor
         x = pipeline._unpack_latents(x, height, width)
+    elif x.ndim == 3:
+        # FLUX.2 Klein packs with a plain row-major flatten (no _unpack_latents
+        # method) — reshape it back so the bn inversion below matches on the
+        # channel axis (diffusers-ui-2xi.4, the full-VAE fallback path).
+        x = _flux2_unpack_packed(x, pipeline, height, width)
     x = x.to(vae.dtype)
     cfg = vae.config
     bn = getattr(vae, "bn", None)
@@ -384,6 +390,45 @@ _TAEW21_MAX_EDGE_PX = 512
 _TINY_VARIANTS = tuple(sorted(_TINY_LATENT_CHANNELS))
 
 
+def _flux2_unpack_packed(x: torch.Tensor, pipeline,
+                         height: int | None,
+                         width: int | None) -> torch.Tensor:
+    """Inverse of ``Flux2KleinPipeline._pack_latents``: the 3-D sampling
+    latents ``(B, hh*ww, 128)`` → the 4-D patchified grid ``(B, 128, hh, ww)``
+    (diffusers-ui-2xi.4).
+
+    Klein's final decode uses ``_unpack_latents_with_ids`` — but step
+    callbacks never see the position ids. That is unnecessary here: the
+    packing is a plain row-major flatten of the grid, so a reshape inverts it
+    EXACTLY. The grid mirrors the pipeline's own math
+    (``prepare_latents``): ``dim → 2*(dim // (vae_scale_factor*2))`` latent
+    dims, then the 2×2 patchify halves them again.
+
+    Returns ``x`` unchanged when the shape cannot be reconciled (dims
+    unknown/contradictory) — the decode then fails and the caller falls back,
+    exactly like every other structural mismatch here.
+    """
+    if x.ndim != 3:
+        return x
+    b, seq, ch = x.shape
+    vsf = getattr(pipeline, "vae_scale_factor", None)
+    if not vsf:
+        blocks = getattr(getattr(pipeline, "vae", None), "config", None)
+        blocks = getattr(blocks, "block_out_channels", None) if blocks else None
+        vsf = 2 ** (len(blocks) - 1) if blocks else 8
+    if height and width:
+        hh = (2 * (int(height) // (vsf * 2))) // 2
+        ww = (2 * (int(width) // (vsf * 2))) // 2
+        if hh > 0 and ww > 0 and hh * ww == seq:
+            return x.permute(0, 2, 1).reshape(b, ch, hh, ww)
+        # snapped dims and the token count disagree (e.g. a non-16-multiple
+        # output) — only a square fallback below can save this frame
+    side = math.isqrt(seq)
+    if side * side == seq:
+        return x.permute(0, 2, 1).reshape(b, ch, side, side)
+    return x
+
+
 def _tiny_decoder_input(latents: torch.Tensor, variant: str, pipeline,
                         height: int | None = None,
                         width: int | None = None) -> torch.Tensor:
@@ -407,6 +452,9 @@ def _tiny_decoder_input(latents: torch.Tensor, variant: str, pipeline,
     * taef2 (openmoss): diffusion latents are 2×2-patchified (B, 128, h, w)
       → unpatchify to the VAE grid (B, 32, 2h, 2w) — the reshape/permute
       from ``pipeline_moss_image.py``, minus its bn denormalization.
+      FLUX.2 Klein also targets this space but samples packed 3-D
+      (B, h*w, 128) token sequences → those are reshaped to the 4-D patchified
+      grid FIRST via ``_flux2_unpack_packed`` (diffusers-ui-2xi.4).
     * taef1 (zimage): latents are already (B, 16, h, w).
     """
     x = latents
@@ -417,6 +465,9 @@ def _tiny_decoder_input(latents: torch.Tensor, variant: str, pipeline,
             x = x[:, :, 0]
     elif variant == "taef2":
         want = _TINY_LATENT_CHANNELS["taef2"]
+        if x.ndim == 3:
+            # FLUX.2 Klein: (B, S, 4·want) packed tokens → (B, 4·want, h, w)
+            x = _flux2_unpack_packed(x, pipeline, height, width)
         if x.ndim == 4 and x.shape[1] == 4 * want:
             b, c, h, w = x.shape
             x = x.reshape(b, c // 4, 2, 2, h, w).permute(
