@@ -1041,6 +1041,28 @@ function gallery() {
       } catch (_) {}
     },
 
+    // Multi-reference (diffusers-ui-2xi.5): append the selected image to the
+    // Generate panel's reference tray instead of replacing the primary source —
+    // app() listens for 'add-reference-image' and de-dupes.
+    async addAsReferenceImage() {
+      const name = this.selectedImageNames[0];
+      if (!name) return;
+      this.ctxMenu.open = false;
+      try {
+        const resp = await fetch(`/api/v1/images/i/${name}/metadata`);
+        if (!resp.ok) return;
+        const meta = await resp.json();
+        window.dispatchEvent(new CustomEvent('add-reference-image', {
+          detail: {
+            name,
+            url: `/api/v1/images/i/${name}/full`,
+            width: meta.width,
+            height: meta.height,
+          },
+        }));
+      } catch (_) {}
+    },
+
     // ── Drag-and-drop reordering ─────────────────────────────────────────
 
     onDragStart(idx, e) {

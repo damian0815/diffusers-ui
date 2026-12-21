@@ -677,6 +677,13 @@ class PipelineWorker:
         preflight_error = None
         if params.init_image and not caps.img2img:
             preflight_error = unsupported_feature_error(entry.base, "img2img")
+        elif params.reference_images and (
+                not caps.img2img or img2img_impl_for(entry.base) != "reference_edit"):
+            # Multi-reference (diffusers-ui-2xi.5) is a reference_edit concept:
+            # the FLUX.2 Klein __call__ reads image=[…] as multiple references for
+            # one generation. On native/precomputed_timesteps bases the list would
+            # be silently misread, so fail loud instead.
+            preflight_error = unsupported_feature_error(entry.base, "multiple reference images")
         elif params.lora_keys and not caps.loras:
             preflight_error = unsupported_feature_error(entry.base, "LoRAs")
         elif caps.scheduler_swap:
@@ -1091,12 +1098,21 @@ class PipelineWorker:
                                     del pipeline._img2img_timesteps
                                 pipeline.scheduler.set_timesteps = _orig_st
                         else:
-                            # A SINGLE PIL for the whole batch: Klein treats a list
-                            # of images as multiple references for ONE generation,
-                            # never one-per-batch-item (diffusers-ui-2xi.2). The
-                            # reference is shared across the batch — CriticalParams
-                            # groups on init_image so that is safe.
-                            call_kwargs['image'] = init_pil
+                            # Klein treats a LIST of images as multiple references
+                            # for ONE generation — never one-per-batch-item, so
+                            # the whole batch shares this list (CriticalParams
+                            # groups on init_image + reference_images to keep
+                            # that safe; diffusers-ui-2xi.2 / -2xi.5). A single
+                            # reference stays a plain PIL (the 2xi.2 contract).
+                            refs: list = [init_pil]
+                            for extra_name in params.reference_images:
+                                extra_path = settings.images_dir / extra_name
+                                if not extra_path.exists():
+                                    raise FileNotFoundError(
+                                        f"Reference image {extra_name!r} not found "
+                                        f"under {settings.images_dir}")
+                                refs.append(PILImage_.open(extra_path).convert("RGB"))
+                            call_kwargs['image'] = refs if len(refs) > 1 else refs[0]
                             if impl != "reference_edit":
                                 call_kwargs['strength'] = params.strength
                     if type(pipeline) is SanaPAGPipeline:
@@ -1387,6 +1403,7 @@ class PipelineWorker:
                     "model_name": model_name,
                     "lora_keys": item.params.lora_keys,
                     "lora_strengths": item.params.lora_strengths,
+                    "reference_images": item.params.reference_images,
                     "starred": False,
                     "request_serial_number": record.request_serial_number,
                     "created_at": created_at,

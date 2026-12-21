@@ -297,6 +297,21 @@ async def test_reference_edit_call_contract(tmp_path, monkeypatch, spec):
     assert kw["image"].size == (800, 600), "reference must not be squashed to the output dims"
     worker._queue.mark_completed.assert_awaited()
 
+    # ── multi-reference (diffusers-ui-2xi.5): primary + extras → ONE shared
+    # ordered list (never multiplied by batch size), extras un-squashed too.
+    pipe2 = ContractPipeline(spec)
+    worker._loader.load.return_value = pipe2
+    PILImage.new("RGB", (300, 700), "green").save(settings.images_dir / "ref2.png")
+    items = [_item(init_image="ref.png", reference_images=["ref2.png"],
+                   width=512, height=512) for _ in range(2)]
+    for it in items:
+        it.status = ItemStatus.PROCESSING
+    oom = await worker._run_batch(items)
+    assert oom is False
+    imgs = pipe2.last_kwargs["image"]
+    assert isinstance(imgs, list) and len(imgs) == 2      # 2 references, not batch×
+    assert [im.size for im in imgs] == [(800, 600), (300, 700)]  # order preserved
+
 
 @pytest.mark.parametrize("spec", MODERN_SPECS, ids=MODERN_IDS)
 async def test_typed_negative_omitted_and_recorded_away(tmp_path, monkeypatch, spec):
@@ -340,6 +355,9 @@ async def test_unsupported_features_fail_fast_before_load(tmp_path, monkeypatch,
     cases = []
     if not spec.capabilities.img2img:
         cases.append(({"init_image": "src.png"}, "img2img"))
+    if spec.img2img_impl != "reference_edit":
+        # multi-reference is reference_edit-only (diffusers-ui-2xi.5)
+        cases.append(({"reference_images": ["extra.png"]}, "reference"))
     if not spec.capabilities.loras:
         cases.append(({"lora_keys": ["a.safetensors"]}, "LoRA"))
     for kwargs, needle in cases:

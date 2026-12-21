@@ -59,6 +59,11 @@ def get_critical_params(params: ImageGenerationParams) -> CriticalParams:
         # the inactive NAG values below).
         init_image=params.init_image,
         strength=params.strength if params.init_image else 0.75,
+        # Extra references (diffusers-ui-2xi.5) are ORDER-sensitive conditioning
+        # for the one shared pipeline call; inert without a source image, so
+        # group on () there (the strength normalisation rule again).
+        reference_images=(
+            tuple(params.reference_images) if params.init_image else ()),
         lora_keys=tuple(k for k, _ in lora_pairs),
         lora_strengths=tuple(s for _, s in lora_pairs),
         # NAG state (diffusers-ui-cx3): one attention-processor config per

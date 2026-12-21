@@ -103,6 +103,36 @@ async def test_get_image(service):
     assert record.image_name == "img2.png"
 
 
+async def test_record_image_multi_reference_copies_and_serializes(service, tmp_path,
+                                                                   monkeypatch):
+    """diffusers-ui-2xi.5: extra references are copied into the img2img board
+    like the primary source, and their copied names persist (JSON) in render
+    order; the primary stays in source_image."""
+    import json
+    from PIL import Image
+    from backend.config import settings
+    monkeypatch.setattr(settings, "images_dir", tmp_path)
+    for n in ("primary.png", "ref_a.png", "ref_b.png"):
+        Image.new("RGB", (16, 16), "red").save(tmp_path / n)
+
+    g = await service.create_gallery("Board")
+    item = make_item(init_image="primary.png", reference_images=["ref_a.png", "ref_b.png"])
+    record = await service.record_image(item, "out.png", g.board_id, "klein")
+
+    assert record.source_image and record.source_image != "primary.png"
+    refs = json.loads(record.reference_images)
+    assert len(refs) == 2 and all(r.startswith("source_") for r in refs)
+    assert all((tmp_path / r).exists() for r in refs)
+
+
+async def test_record_image_no_references_stays_null(service, tmp_path, monkeypatch):
+    from backend.config import settings
+    monkeypatch.setattr(settings, "images_dir", tmp_path)
+    g = await service.create_gallery("Board")
+    record = await service.record_image(make_item(), "out2.png", g.board_id, "m")
+    assert record.reference_images is None
+
+
 async def test_get_nonexistent_image_returns_none(service):
     result = await service.get_image("nope.png")
     assert result is None

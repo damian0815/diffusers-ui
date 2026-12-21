@@ -392,6 +392,7 @@ Enqueue one or more generation jobs. Accepts both the native flat format and the
 | `nag_alpha` | float | `0.25` | NAG blend back toward the unguided output (must be `0.0`–`1.0`, else 422). Advanced / API-only in v1 |
 | `count` | int | `1` | number of items to create |
 | `init_image`, `strength`, `source_width`, `source_height`, `crop_*` | | | img2img; rejected up front on bases with `img2img: false`. On `img2imgImpl: "reference_edit"` (`flux2_klein`) the source is a conditioning **reference** — `strength` is inert and ignored there |
+| `reference_images` | list | `[]` | extra conditioning references, ordered after `init_image` (diffusers-ui-2xi.5). Legal only on `img2imgImpl: "reference_edit"` bases and only together with `init_image` — anything else is a 422. Recorded on the gallery row as copied `source_*` filenames in `reference_images` |
 | `lora_keys`, `lora_strengths` | list | `[]` | parallel lists |
 | `priority` | int | `1` | ordering rank, see below |
 

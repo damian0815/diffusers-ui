@@ -153,6 +153,11 @@ function app() {
     // ---- Img2img state ----
     sourceImage: null,          // null | {name, url, width, height}
     sourceStrength: 0.75,
+    // Extra reference images for multi-reference edits (diffusers-ui-2xi.5):
+    // [{name, url, width, height}, …] ordered after the primary. Meaningful
+    // only on reference_edit bases (FLUX.2 Klein) — kept across model switches
+    // (the backend 422s them elsewhere), cleared with the source image.
+    extraReferences: [],
 
     // ---- LoRA state ----
     loraEntries: [],            // all available LoRAs from GET /api/v1/loras/
@@ -237,6 +242,7 @@ function app() {
       }
       this.$watch('activeLoras', () => this._persistUiState());
       this.$watch('sourceImage', () => this._persistUiState());
+      this.$watch('extraReferences', () => this._persistUiState(), { deep: true });
       this.$watch('cropRect', () => this._persistUiState());
       this.$watch('hfInstall.repoId', () => this._persistUiState());
       this.$watch('hfInstall.name', () => this._persistUiState());
@@ -341,6 +347,12 @@ function app() {
         this._conformResolution('incoming', { width, height });
       });
 
+      // Multi-reference: gallery context menu "Add as reference image"
+      // (diffusers-ui-2xi.5) → append to the reference tray (primary stays).
+      window.addEventListener('add-reference-image', (e) => {
+        this.addReferenceFromGallery(e);
+      });
+
       // Reconcile any pending/processing items that were in flight before this
       // page session started (e.g. server restarted, client reconnected).
       await this._reconcileQueue();
@@ -386,6 +398,12 @@ function app() {
           };
         }
       }
+      // Extra references survive only with their primary (the backend needs
+      // init_image to send them) — a source-less blob drops them silently.
+      if (Array.isArray(saved.referenceImages) && this.sourceImage) {
+        this.extraReferences = saved.referenceImages.filter(
+          r => r && typeof r.name === 'string');
+      }
       if (saved.hfInstall && typeof saved.hfInstall === 'object') {
         if (typeof saved.hfInstall.repoId === 'string')        this.hfInstall.repoId = saved.hfInstall.repoId;
         if (typeof saved.hfInstall.name === 'string')          this.hfInstall.name = saved.hfInstall.name;
@@ -417,6 +435,7 @@ function app() {
         activeTab: this.activeTab, localScanPath: this.localScanPath,
         modelKey: this.modelKey, targetBoardId: this.targetBoardId,
         activeLoras: this.activeLoras, sourceImage: this.sourceImage,
+        referenceImages: this.extraReferences,
         cropRect: this.cropRect,
         hfInstall: {
           repoId: this.hfInstall.repoId,
@@ -661,6 +680,13 @@ function app() {
         batch.source_width = this.sourceImage.width;
         batch.source_height = this.sourceImage.height;
       }
+      // Multi-reference editing (diffusers-ui-2xi.5): the ordered extra
+      // reference filenames, sent only with a primary source (the backend
+      // 422s references without one, and only reference_edit bases accept
+      // them). Kept out of the payload when empty so t2i batches are unchanged.
+      if (this.extraReferences.length > 0 && this.sourceImage) {
+        batch.reference_images = this.extraReferences.map(r => r.name);
+      }
       if (this.sourceImage && this.cropRect) {
         const q = this._quantizedCropRect();
         if (q) {
@@ -771,10 +797,85 @@ function app() {
     clearSourceImage() {
       this.sourceImage = null;
       this.cropRect = null;
+      this.extraReferences = [];
       this.lockAspectRatio = false;
       this._aspectRatioValue = null;
       this.selectedAspectRatio = 'custom';
       this._setBothWidthAndHeight(512, 512);
+    },
+
+    // ----------------------------------------------------------------
+    // Multi-reference editing (diffusers-ui-2xi.5)
+    // ----------------------------------------------------------------
+    // A reference_edit base (FLUX.2 Klein) concatenates image=[primary, …extra]
+    // as multiple conditioning references for ONE generation. The tray holds the
+    // ordered extras after the primary (sourceImage). Controls are hidden for
+    // bases that don't use the mode, so these are guarded on genCaps().
+
+    // "Add reference…" — uploads a file, then appends it to the tray.
+    async addReferenceImage() {
+      return new Promise((resolve) => {
+        const input = document.createElement('input');
+        input.type = 'file';
+        input.accept = 'image/*';
+        input.onchange = async () => {
+          const file = input.files?.[0];
+          if (!file) return resolve();
+          try {
+            const formData = new FormData();
+            formData.append('file', file);
+            const resp = await fetch('/api/v1/images/upload-source', {
+              method: 'POST', body: formData,
+            });
+            if (!resp.ok) { this._setError('Reference upload failed'); return resolve(); }
+            const data = await resp.json();
+            this._pushReference({
+              name: data.image_name,
+              url: `/api/v1/images/i/${data.image_name}/full`,
+              width: data.width, height: data.height,
+            });
+          } catch (e) {
+            this._setError('Reference upload failed');
+          }
+          resolve();
+        };
+        input.click();
+      });
+    },
+
+    // From the gallery context menu ("Add as reference image"):
+    // {name, url, width, height} detail mirrors set-source-image.
+    addReferenceFromGallery(e) {
+      const { name, url, width, height } = e.detail || {};
+      if (!name) return;
+      if (this.genCaps().img2imgImpl !== 'reference_edit') {
+        this._setError('Multi-reference editing needs a reference_edit model (FLUX.2 Klein).');
+        return;
+      }
+      if (!this.sourceImage) {
+        this._setError('Set the primary img2img source first — references are ordered after it.');
+        return;
+      }
+      this._pushReference({ name, url, width, height });
+    },
+
+    _pushReference(ref) {
+      // De-dup: never the primary, never already in the tray (the first copy
+      // keeps its position — order is the conditioning order).
+      if (this.sourceImage && this.sourceImage.name === ref.name) return;
+      if (this.extraReferences.some(r => r.name === ref.name)) return;
+      this.extraReferences.push(ref);
+    },
+
+    removeReference(index) {
+      this.extraReferences.splice(index, 1);
+    },
+
+    // Move a reference one slot earlier in the conditioning order.
+    moveReferenceLeft(index) {
+      if (index <= 0) return;
+      const arr = this.extraReferences;
+      [arr[index - 1], arr[index]] = [arr[index], arr[index - 1]];
     },
 
     // ----------------------------------------------------------------
@@ -1184,9 +1285,17 @@ function app() {
             height: meta.source_height || 512,
           };
         }
+        // Extra references ride with the primary (diffusers-ui-2xi.5): adopt
+        // rebuilds the tray from the copied names recorded on the render.
+        this.extraReferences = (meta.reference_images || []).map(n => ({
+          name: n,
+          url: `/api/v1/images/i/${n}/full`,
+          width: null, height: null,
+        }));
       } else if (what === 'all') {
         this.sourceImage = null;
         this.cropRect = null;
+        this.extraReferences = [];
       }
     },
 

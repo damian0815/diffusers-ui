@@ -1291,6 +1291,35 @@ input.lora-strength-value {
   border: 1px solid var(--border);
 }
 
+/* Multi-reference tray (diffusers-ui-2xi.5, FLUX.2 Klein reference_edit) */
+.reference-tray {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 8px;
+}
+.reference-tray .ref-count { color: var(--text-dim); font-weight: 400; }
+.reference-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.reference-thumb {
+  width: 32px; height: 32px;
+  border-radius: var(--r-sm);
+  object-fit: cover;
+  flex-shrink: 0;
+  background: var(--surface);
+  border: 1px solid var(--border);
+}
+.reference-order {
+  min-width: 16px;
+  font-size: 11px;
+  color: var(--text-dim);
+  text-align: center;
+}
+.btn-secondary.sm { padding: 4px 10px; font-size: 12px; width: fit-content; }
+
 .img2img-controls {
   display: flex;
   flex-direction: column;

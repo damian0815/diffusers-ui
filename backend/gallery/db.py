@@ -76,6 +76,10 @@ def _apply_inline_migrations(conn) -> None:
         if "lora_keys" not in existing:
             conn.execute(text("ALTER TABLE images ADD COLUMN lora_keys TEXT"))
             conn.execute(text("ALTER TABLE images ADD COLUMN lora_strengths TEXT"))
+        # Extra reference images for multi-reference edits (diffusers-ui-2xi.5),
+        # JSON-encoded like lora_keys.
+        if "reference_images" not in existing:
+            conn.execute(text("ALTER TABLE images ADD COLUMN reference_images TEXT"))
         # Explicit bookmark flag (independent of starred)
         if "bookmarked" not in existing:
             conn.execute(text("ALTER TABLE images ADD COLUMN bookmarked BOOLEAN DEFAULT 0"))

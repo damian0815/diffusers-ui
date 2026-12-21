@@ -129,8 +129,29 @@
                  </div>
                </div>
              </div>
+           <!-- Multi-reference tray (diffusers-ui-2xi.5): reference_edit
+                bases (FLUX.2 Klein) concatenate image=[primary, …extra] as
+                conditioning references, so offer add / reorder / remove. -->
+           <div class="reference-tray" x-show="genCaps().img2imgImpl === 'reference_edit'">
+             <label class="field-label">Extra references
+               <span class="ref-count" x-show="extraReferences.length"
+                     x-text="`(${extraReferences.length})`"></span>
+             </label>
+             <template x-for="(ref, i) in extraReferences" :key="ref.name">
+               <div class="reference-item">
+                 <img class="reference-thumb" :src="ref.url" alt="">
+                 <span class="reference-order" x-text="i + 2"></span>
+                 <button class="icon-btn sm" @click="moveReferenceLeft(i)"
+                         :disabled="i === 0" title="Move earlier">◀</button>
+                 <button class="icon-btn sm" @click="removeReference(i)" title="Remove">✕</button>
+               </div>
+             </template>
+             <button class="btn-secondary sm" @click="addReferenceImage()">
+               ＋ Add reference…
+             </button>
            </div>
-           <div class="img2img-upload" x-show="!sourceImage && genCaps().img2img">
+         </div>
+         <div class="img2img-upload" x-show="!sourceImage && genCaps().img2img">
              <button class="btn-secondary" @click="uploadSourceImage()">
                📷 Set source image…
              </button>
@@ -894,6 +915,11 @@
                 x-text="selectedAllBookmarked() ? 'Remove bookmark' : 'Bookmark'"></button>
         <button class="ctx-item" @click="useAsImg2imgSource()">
           Use as img2img input
+        </button>
+        <!-- diffusers-ui-2xi.5: app() rejects this on non-reference_edit
+             models with a clear error, so the item stays visible. -->
+        <button class="ctx-item" @click="addAsReferenceImage()">
+          Add as reference image
         </button>
         <button class="ctx-item" @click="openRegenerateModal()">Regenerate with different model…</button>
         <div class="ctx-sep"></div>

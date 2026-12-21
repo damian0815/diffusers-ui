@@ -85,6 +85,12 @@ class ImageRecord(Base):
     lora_keys = Column(String, nullable=True)       # JSON-encoded list of filenames
     lora_strengths = Column(String, nullable=True)   # JSON-encoded list of strengths
 
+    # Multi-reference edits (diffusers-ui-2xi.5): JSON-encoded list of the
+    # EXTRA reference image_names (copies on the img2img board, like
+    # source_image — which stays the primary). Only reference_edit bases
+    # (FLUX.2 Klein) can render with more than one reference.
+    reference_images = Column(String, nullable=True)
+
     starred = Column(Boolean, default=False)
     bookmarked = Column(Boolean, default=False)
     created_at = Column(DateTime, default=datetime.utcnow)

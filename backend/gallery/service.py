@@ -170,6 +170,20 @@ class GalleryService:
                 logger.exception("Failed to copy source image %r for img2img metadata", p.init_image)
                 record.source_image = None
 
+        # Extra reference images (diffusers-ui-2xi.5): copy each into the same
+        # board so they survive cleanup, and persist the copied names in order.
+        # A reference that fails to copy is dropped (the render already used it,
+        # so the surviving list is the honest record — same rule as source_image
+        # becoming None rather than lying about a lost file).
+        if p.reference_images:
+            copied: list[str] = []
+            for ref_name in p.reference_images:
+                try:
+                    copied.append(await self._record_source_image(ref_name))
+                except Exception:
+                    logger.exception("Failed to copy reference image %r", ref_name)
+            record.reference_images = json.dumps(copied) if copied else None
+
         self._session.add(record)
         await self._session.flush()
         await self._session.refresh(record)

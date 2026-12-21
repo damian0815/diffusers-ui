@@ -129,3 +129,25 @@ def test_strength_is_inert_without_a_source_image():
     assert len(groups[0]) == 2
 
 
+# ── multi-reference grouping (diffusers-ui-2xi.5) ─────────────────────────
+
+def test_different_reference_images_separate_groups():
+    a = make_item(init_image="o.png", reference_images=["x.png"])
+    b = make_item(init_image="o.png", reference_images=["y.png"])
+    assert len(group_into_batches([a, b])) == 2
+
+
+def test_reference_order_matters_for_grouping():
+    """Klein concatenates references along the sequence — the ORDER is part of
+    the conditioning, so reordered sets never share a call."""
+    a = make_item(init_image="o.png", reference_images=["x.png", "y.png"])
+    b = make_item(init_image="o.png", reference_images=["y.png", "x.png"])
+    assert len(group_into_batches([a, b])) == 2
+
+
+def test_references_inert_without_primary_group_together():
+    a = make_item(reference_images=["x.png"])   # no init_image → inert
+    b = make_item()
+    assert len(group_into_batches([a, b])) == 1
+
+

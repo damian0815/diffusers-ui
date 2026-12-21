@@ -76,6 +76,12 @@ class ImageGenerationParams:
     board_id: str | None = None  # target
     prediction_type: str = 'default'  # 'default' = don't override; else e.g. 'epsilon', 'v_prediction', 'flow_prediction'
     init_image: str | None = None   # image_name from gallery, or uploaded filename
+    # Extra reference images beyond the primary (init_image), in prompt order
+    # (diffusers-ui-2xi.5). Only meaningful on bases whose img2img_impl is
+    # "reference_edit" (FLUX.2 Klein), whose __call__ reads
+    # ``image=[ref1, ref2, …]`` as multiple references for ONE generation —
+    # hence ONE shared list per pipeline call, never one-per-batch-item.
+    reference_images: list[str] = field(default_factory=list)
     strength: float = 0.75          # 0.0–1.0 how much noise to add
     source_width: int | None = None   # pixel dimensions of the init_image
     source_height: int | None = None
@@ -118,6 +124,13 @@ class CriticalParams:
     # read one) must never share a batch.
     init_image: str | None = None
     strength: float = 0.75
+    # Multi-reference (diffusers-ui-2xi.5): the worker concatenates Klein's
+    # references in ORDER along the token sequence, so the ordered list is part
+    # of the pipeline-call identity — items with different references (or the
+    # same references reordered) must not share a batch. Kept as a tuple so the
+    # frozen dataclass stays hashable; an empty tuple groups with the primary-
+    # only case (no references beyond init_image).
+    reference_images: tuple[str, ...] = ()
     lora_keys: tuple[str, ...] = ()
     lora_strengths: tuple[float, ...] = ()
     # NOTE: `null_conditioning` is deliberately absent. The trained-null swap is

@@ -391,6 +391,9 @@ def _image_record_to_dict(record) -> dict:
         "crop_height": record.crop_height,
         "lora_keys": json.loads(record.lora_keys) if record.lora_keys else [],
         "lora_strengths": json.loads(record.lora_strengths) if record.lora_strengths else [],
+        # Extra references (diffusers-ui-2xi.5): copied names, in render order.
+        "reference_images": (json.loads(record.reference_images)
+                             if getattr(record, 'reference_images', None) else []),
     }
 
 

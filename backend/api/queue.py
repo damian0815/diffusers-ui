@@ -15,6 +15,7 @@ from backend.model_registry.bases import (
     sampler_conflict_error,
     spec_for,
 )
+from backend.pipeline.capabilities import img2img_impl_for, unsupported_feature_error
 from backend.pipeline.mem_stats import _current_bytes, _total_bytes
 logger = logging.getLogger(__name__)
 
@@ -37,6 +38,11 @@ class BatchParams(BaseModel):
     board_id: str | None = None  # target gallery board; None = worker default
     count: int = 1  # number of items to enqueue; seed is auto-incremented for each
     init_image: str | None = None
+    # Extra reference images beyond init_image (diffusers-ui-2xi.5). Legal only
+    # on bases whose img2img mode is "reference_edit" (FLUX.2 Klein): its
+    # __call__ reads image=[…] as multiple references for ONE generation.
+    # Requires init_image as the primary reference; anything else is a 422.
+    reference_images: list[str] = []
     strength: float = 0.75
     source_width: int | None = None
     source_height: int | None = None
@@ -349,6 +355,24 @@ async def enqueue_batch(queue_id: str, request: Request, body: dict = Body(...))
         if cfg_conflict is not None:
             raise HTTPException(status_code=422, detail=cfg_conflict)
 
+    # Multi-reference editing (diffusers-ui-2xi.5). reference_images only means
+    # anything to a "reference_edit" base (FLUX.2 Klein), and the primary is
+    # always init_image — so an entry with references needs both a resolvable
+    # base that supports the mode AND an init_image. An unregistered key defers
+    # to the worker (which fails the batch on the missing model).
+    if batch.reference_images and model_entry is not None:
+        try:
+            mode = img2img_impl_for(model_entry.base)
+        except KeyError:
+            mode = None
+        if mode != "reference_edit":
+            raise HTTPException(status_code=422, detail=unsupported_feature_error(
+                model_entry.base, "multiple reference images"))
+        if not batch.init_image:
+            raise HTTPException(status_code=422, detail=(
+                "batch.reference_images needs batch.init_image as the primary "
+                "reference (Klein concatenates them after it)"))
+
     item_dicts: list[dict] = []
     broadcaster = request.app.state.broadcaster
 
@@ -368,6 +392,7 @@ async def enqueue_batch(queue_id: str, request: Request, body: dict = Body(...))
             model_key=batch.model_key,
             board_id=batch.board_id,
             init_image=batch.init_image,
+            reference_images=list(batch.reference_images),
             strength=batch.strength,
             source_width=batch.source_width,
             source_height=batch.source_height,
@@ -699,6 +724,9 @@ def _queue_item_to_image_dict(item: QueueItem, model_name: str | None) -> dict:
         "model_name": model_name,
         "board_id": p.board_id,
         "init_image": p.init_image,
+        # Extra references (diffusers-ui-2xi.5) — the request view; the gallery
+        # record's reference_images are the surviving copied names.
+        "reference_images": p.reference_images,
         "strength": p.strength,
         "source_width": p.source_width,
         "source_height": p.source_height,
