@@ -100,9 +100,26 @@ function samplingDefaultsForModel(model) {
 }
 
 // Default value for the per-model "No CFG (0)" checkbox when registering a
-// new model: true when "turbo" appears in the model name or source.
-function defaultCfgLockedForName(name, source = '') {
-  return /turbo/i.test(`${name || ''} ${source || ''}`);
+// new model: true when "turbo" appears in the model name or source, OR when
+// the base's cfg_locked variant_defaults match the name — the generic rule
+// that makes the non-turbo distilled FLUX.2 Klein -4b/-9b rows default to
+// locked (diffusers-ui-2xi.6).
+function defaultCfgLockedForName(name, source = '', base = null) {
+  if (/turbo/i.test(`${name || ''} ${source || ''}`)) return true;
+  return cfgLockedValueFor(base, name) !== 0 || _hasLockedRow(base, name);
+}
+
+// True when the base has a cfg_locked VariantDefault matching the name whose
+// locked value IS 0 (a name like "…4b" locked to 0 would otherwise fall
+// through the !== 0 check above). Kept separate so the two rules stay honest.
+function _hasLockedRow(base, name) {
+  const spec = baseSpec(base);
+  const n = (name || '').toLowerCase();
+  if (!spec || !n) return false;
+  for (const v of (spec.variant_defaults || [])) {
+    if (v && v.substring && n.includes(v.substring)) return !!v.cfg_locked;
+  }
+  return false;
 }
 
 // CFG value a model MUST run with, or null = user's choice. Mirrors backend
@@ -128,6 +145,32 @@ function cfgLockForModel(model) {
     return model.cfg_locked ? (variantCfg ?? 0) : null;
   }
   return variantCfg;
+}
+
+// Value an explicit cfg_locked pins for this base + model NAME — mirrors the
+// backend cfg_constraint_for fallback (matching locked row → its cfg, anything
+// else → 0). The locked CFG is not always 0: distilled FLUX.2 Klein rows bake
+// guidance at 1.0 (diffusers-ui-2xi.6).
+function cfgLockedValueFor(base, name) {
+  const spec = baseSpec(base);
+  const n = (name || '').toLowerCase();
+  if (spec && n) {
+    for (const v of (spec.variant_defaults || [])) {
+      if (v && v.substring && n.includes(v.substring)) {
+        return v.cfg_locked ? (v.cfg ?? 0) : 0;
+      }
+    }
+  }
+  return 0;
+}
+
+// Label for the per-model "No CFG (0)" checkbox, generalised to any locked
+// value (diffusers-ui-2xi.6): the classic turbo case keeps reading
+// "No CFG (0)"; a non-zero lock (Klein 4B/9B → 1) says "CFG locked (1)" so the
+// control never advertises a value the model will not run at.
+function cfgLockLabelFor(base, name) {
+  const v = cfgLockedValueFor(base, name);
+  return v === 0 ? 'No CFG (0)' : `CFG locked (${+v})`;
 }
 
 // Samplers a base can actually run, preference-ordered — index 0 is the default
@@ -169,6 +212,8 @@ window.guessBaseFromId = guessBaseFromId;
 window.samplingDefaultsForModel = samplingDefaultsForModel;
 window.defaultCfgLockedForName = defaultCfgLockedForName;
 window.cfgLockForModel = cfgLockForModel;
+window.cfgLockedValueFor = cfgLockedValueFor;
+window.cfgLockLabelFor = cfgLockLabelFor;
 window.samplersForBase = samplersForBase;
 window.defaultSamplerForBase = defaultSamplerForBase;
 window.FALLBACK_FLOW_MATCH_SAMPLERS = FALLBACK_FLOW_MATCH_SAMPLERS;

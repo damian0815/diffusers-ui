@@ -1899,7 +1899,7 @@ function app() {
           ...c,
           cfg_locked: typeof c.cfg_locked === 'boolean'
             ? c.cfg_locked
-            : defaultCfgLockedForName(c.name, c.source),
+            : defaultCfgLockedForName(c.name, c.source, c.base),
         }));
         this.scanDone = true;
       } catch (e) { this._setError(`Scan failed: ${e.message}`); }
@@ -1914,7 +1914,7 @@ function app() {
           ...c,
           cfg_locked: typeof c.cfg_locked === 'boolean'
             ? c.cfg_locked
-            : defaultCfgLockedForName(c.name, c.source),
+            : defaultCfgLockedForName(c.name, c.source, c.base),
         }));
         this.scanDone = true;
       } catch (e) { this._setError(`Scan failed: ${e.message}`); }
@@ -1985,15 +1985,27 @@ function app() {
       }
       this.hfInstall.base = this._guessBaseFromId(id);
       if (!this.hfInstall._cfgLockedManual) {
-        this.hfInstall.cfgLocked = defaultCfgLockedForName(this.hfInstall.name, id);
+        this.hfInstall.cfgLocked = defaultCfgLockedForName(this.hfInstall.name, id,
+                                   this.hfInstall.base);
       }
     },
 
     onHfNameInput() {
       this.hfInstall._nameAutoFilled = false;
       if (!this.hfInstall._cfgLockedManual) {
-        this.hfInstall.cfgLocked = defaultCfgLockedForName(this.hfInstall.name, this.hfInstall.repoId);
+        this.hfInstall.cfgLocked = defaultCfgLockedForName(this.hfInstall.name,
+                                   this.hfInstall.repoId, this.hfInstall.base);
       }
+    },
+
+    // Picking a base explicitly is a stronger signal than the name/repo
+    // auto-fill: re-derive the CFG-lock default from the base's variant rows
+    // (distilled Klein -4b/-9b lock to 1, turbo rows to 0) and drop a stale
+    // manual override for the previous base (diffusers-ui-2xi.6).
+    onHfBaseChange() {
+      this.hfInstall._cfgLockedManual = false;
+      this.hfInstall.cfgLocked = defaultCfgLockedForName(
+        this.hfInstall.name, this.hfInstall.repoId, this.hfInstall.base);
     },
 
     // Install-card notice for the selected base (license / remote-code warnings),

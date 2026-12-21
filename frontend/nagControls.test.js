@@ -135,7 +135,10 @@ describe('index.html NAG markup', () => {
   it('shows the negative-prompt block for nag bases even at CFG 0', () => {
     const at = html.indexOf('x-model="negativePrompt"');
     if (at === -1) throw new Error('negative prompt textarea not found');
-    const open = html.lastIndexOf('x-show="cfg !== 0 || nagControlsVisible()"', at);
+    // diffusers-ui-2xi.3 prepended a negativePrompt capability gate to this
+    // x-show — the nag-visibility clause must survive it.
+    const open = html.lastIndexOf(
+      'x-show="genCaps().negativePrompt && (cfg !== 0 || nagControlsVisible())"', at);
     expect(open).toBeGreaterThan(-1);
   });
 

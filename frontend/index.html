@@ -1547,7 +1547,8 @@
             </div>
             <div class="field" style="flex:1">
               <label class="field-label">Base</label>
-              <select x-model="hfInstall.base" :disabled="hfInstall.pending">
+              <select x-model="hfInstall.base" @change="onHfBaseChange()"
+                      :disabled="hfInstall.pending">
                 <template x-for="b in availableBases" :key="b.id">
                   <option :value="b.id" x-text="b.label"></option>
                 </template>
@@ -1573,11 +1574,12 @@
                 <input type="checkbox" x-model="hfInstall.useCompel" :disabled="hfInstall.pending">
                 <span>Compel</span>
               </label>
-              <label class="checkbox-label" title="Guidance-distilled checkpoint — locks CFG to 0">
+              <label class="checkbox-label"
+                     :title="'Guidance-distilled checkpoint — locks CFG to ' + (+cfgLockedValueFor(hfInstall.base, hfInstall.name))">
                 <input type="checkbox" x-model="hfInstall.cfgLocked"
                        @change="hfInstall._cfgLockedManual = true"
                        :disabled="hfInstall.pending">
-                <span>No CFG (0)</span>
+                <span x-text="cfgLockLabelFor(hfInstall.base, hfInstall.name)"></span>
               </label>
             </div>
           </div>
@@ -1781,9 +1783,9 @@
                   <span class="quant-chip" x-show="c.precision_locked" x-text="c.precision"></span>
                   <label class="checkbox-label"
                          x-show="!isInstalled(c) && c.kind !== 'lora'"
-                         title="Guidance-distilled checkpoint — locks CFG to 0">
+                         :title="'Guidance-distilled checkpoint — locks CFG to ' + (+cfgLockedValueFor(c.base, c.name))">
                     <input type="checkbox" x-model="c.cfg_locked">
-                    <span>No CFG (0)</span>
+                    <span x-text="cfgLockLabelFor(c.base, c.name)"></span>
                   </label>
                   <button class="btn-secondary"
                           :disabled="isInstalled(c)"
@@ -1889,11 +1891,12 @@
                 <span>Compel</span>
               </label>
               <span class="spinner" x-show="useCompelPendingKey === m.key" aria-label="Saving"></span>
-              <label class="checkbox-label" title="Guidance-distilled checkpoint — locks CFG to 0">
+              <label class="checkbox-label"
+                     :title="'Guidance-distilled checkpoint — locks CFG to ' + (+cfgLockedValueFor(m.base, m.name))">
                 <input type="checkbox" :checked="!!m.cfg_locked"
                        :disabled="cfgLockedPendingKey === m.key"
                        @change="setModelCfgLocked(m.key, $event.target.checked)">
-                <span>No CFG (0)</span>
+                <span x-text="cfgLockLabelFor(m.base, m.name)"></span>
               </label>
               <span class="spinner" x-show="cfgLockedPendingKey === m.key" aria-label="Saving"></span>
             </div>
