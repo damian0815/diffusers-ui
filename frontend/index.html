@@ -283,43 +283,63 @@
 
           <div class="field-group">
             <label class="field-label">Aspect Ratio</label>
-            <select x-model="selectedAspectRatio"
-                    @change="onAspectRatioSelect($event.target.value)"
-                    class="ar-select">
-              <option value="custom">── Custom ──</option>
-              <option value="1:1">1∶1  Square</option>
-              <option value="5:4">5∶4</option>
-              <option value="4:3">4∶3</option>
-              <option value="3:2">3∶2  Landscape</option>
-              <option value="16:9">16∶9  Wide</option>
-              <option value="4:5">4∶5</option>
-              <option value="3:4">3∶4</option>
-              <option value="2:3">2∶3  Portrait</option>
-              <option value="9:16">9∶16  Story</option>
-            </select>
+            <div class="ar-select-row">
+              <select x-model="selectedAspectRatio"
+                      @change="onAspectRatioSelect($event.target.value)"
+                      class="ar-select">
+                <option value="custom" x-text="customAspectRatioLabel()">Custom</option>
+                <option value="1:1">1∶1  Square</option>
+                <option value="5:4">5∶4</option>
+                <option value="4:3">4∶3</option>
+                <option value="3:2">3∶2  Landscape</option>
+                <option value="16:9">16∶9  Wide</option>
+                <option value="4:5">4∶5</option>
+                <option value="3:4">3∶4</option>
+                <option value="2:3">2∶3  Portrait</option>
+                <option value="9:16">9∶16  Story</option>
+              </select>
+              <button type="button" class="icon-btn sm ar-snap-btn"
+                      x-show="selectedAspectRatio === 'custom'"
+                      @click="snapToNearestAspectRatio()"
+                      :title="`Snap dimensions to nearest aspect ratio (${nearestAspectRatioLabel()})`">Snap</button>
+            </div>
           </div>
 
           <div class="row">
             <div class="field">
               <label class="field-label">Width</label>
               <input type="number" x-model.number="width" :step="resolutionStep" min="256"
-                     @input="onWidthInput()"
+                     @focus="onWidthFocus()"
                      @keydown.up.prevent="onWidthStep(1)"
                      @keydown.down.prevent="onWidthStep(-1)"
+                     @keydown.enter.prevent="onWidthCommit()"
                      @blur="onWidthBlur()">
             </div>
-            <button class="icon-btn swap-btn" @click="swapDimensions()" title="Swap width ↔ height">⇅</button>
+            <button type="button" class="icon-btn swap-btn" @click="swapDimensions()" title="Swap width ↔ height">⇅</button>
             <div class="field">
               <label class="field-label">Height</label>
               <input type="number" x-model.number="height" :step="resolutionStep" min="256"
-                     @input="onHeightInput()"
+                     @focus="onHeightFocus()"
                      @keydown.up.prevent="onHeightStep(1)"
                      @keydown.down.prevent="onHeightStep(-1)"
+                     @keydown.enter.prevent="onHeightCommit()"
                      @blur="onHeightBlur()">
             </div>
-            <button class="icon-btn ar-lock" :class="{active: lockAspectRatio}"
+            <button type="button" class="icon-btn ar-lock" :class="{active: lockAspectRatio}"
+                    :aria-pressed="lockAspectRatio"
                     @click="toggleLockAspectRatio()"
-                    :title="lockAspectRatio ? 'Unlock aspect ratio' : 'Lock aspect ratio'">🔒</button>
+                    :title="lockAspectRatio ? 'Unlink aspect ratio' : 'Link aspect ratio'">
+              <svg x-show="lockAspectRatio" class="ar-link-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M8.5 11.5l3-3"/>
+                <path d="M11 6.5l1.5-1.5a3 3 0 0 1 4.24 4.24L15.24 10.74a3 3 0 0 1-4.24 0"/>
+                <path d="M9 13.5l-1.5 1.5a3 3 0 0 1-4.24-4.24l1.5-1.5a3 3 0 0 1 4.24 0"/>
+              </svg>
+              <svg x-show="!lockAspectRatio" class="ar-link-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M11 6.5l1.5-1.5a3 3 0 0 1 4.24 4.24L15.24 10.74"/>
+                <path d="M9 13.5l-1.5 1.5a3 3 0 0 1-4.24-4.24l1.5-1.5"/>
+                <path d="M7.5 4.5l1 2.2M4.5 7.5l2.2 1M12.5 15.5l-1-2.2M15.5 12.5l-2.2-1"/>
+              </svg>
+            </button>
           </div>
 
           <div class="row">
@@ -388,8 +408,8 @@
                        placeholder="Type a LoRA name…"
                        @keydown.enter.prevent="addLora(_loraQuery)">
                 <datalist id="lora-files">
-                  <template x-for="lora in loraEntries" :key="lora.filename">
-                    <option :value="lora.filename" :label="lora.name"></option>
+                  <template x-for="lora in loraEntries" :key="lora.key">
+                    <option :value="lora.name" :label="lora.path"></option>
                   </template>
                 </datalist>
               </div>
@@ -397,10 +417,10 @@
                       :disabled="!_loraQuery.trim()">Add</button>
             </div>
 
-            <template x-for="(lora, idx) in activeLoras" :key="lora.filename">
+            <template x-for="(lora, idx) in activeLoras" :key="lora.key">
               <div class="lora-item" :class="{ 'is-off': loraStrengthIs(lora, 0) }">
                 <div class="lora-item-head">
-                  <span class="lora-item-name" x-text="lora.filename" :title="lora.filename"></span>
+                  <span class="lora-item-name" x-text="loraDisplayName(lora.key)" :title="loraDisplayPath(lora.key)"></span>
                   <button class="icon-btn sm" @click="removeLora(idx)" title="Remove">✕</button>
                 </div>
                 <div class="lora-item-row">
@@ -413,6 +433,7 @@
                          @input="updateLoraStrength(idx, $event.target.value)">
                   <input type="number" class="lora-strength-value" min="-1" max="2" step="0.05"
                          :value="lora.strength"
+                         :data-lora-index="idx"
                          @change="updateLoraStrength(idx, $event.target.value)">
                 </div>
               </div>
@@ -453,20 +474,34 @@
               <label class="field-label">Output size</label>
               <div class="crop-res-inputs">
                 <input type="number" x-model.number="width" :step="resolutionStep" min="64" max="4096"
-                       @input="onWidthInput()"
+                       @focus="onWidthFocus()"
                        @keydown.up.prevent="onWidthStep(1)"
                        @keydown.down.prevent="onWidthStep(-1)"
+                       @keydown.enter.prevent="onWidthCommit()"
                        @blur="onWidthBlur()">
                 <span class="crop-res-x">×</span>
                 <input type="number" x-model.number="height" :step="resolutionStep" min="64" max="4096"
-                       @input="onHeightInput()"
+                       @focus="onHeightFocus()"
                        @keydown.up.prevent="onHeightStep(1)"
                        @keydown.down.prevent="onHeightStep(-1)"
+                       @keydown.enter.prevent="onHeightCommit()"
                        @blur="onHeightBlur()">
-                <button class="icon-btn sm" @click="swapDimensions()" title="Swap">⇄</button>
-                <button class="icon-btn sm" @click="toggleLockAspectRatio()"
-                        :title="lockAspectRatio ? 'Unlock aspect ratio' : 'Lock aspect ratio'"
-                        x-text="lockAspectRatio ? 'Lock' : 'Unlock'"></button>
+                <button type="button" class="icon-btn sm" @click="swapDimensions()" title="Swap">⇄</button>
+                <button type="button" class="icon-btn sm ar-lock" :class="{active: lockAspectRatio}"
+                        :aria-pressed="lockAspectRatio"
+                        @click="toggleLockAspectRatio()"
+                        :title="lockAspectRatio ? 'Unlink aspect ratio' : 'Link aspect ratio'">
+                  <svg x-show="lockAspectRatio" class="ar-link-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M8.5 11.5l3-3"/>
+                    <path d="M11 6.5l1.5-1.5a3 3 0 0 1 4.24 4.24L15.24 10.74a3 3 0 0 1-4.24 0"/>
+                    <path d="M9 13.5l-1.5 1.5a3 3 0 0 1-4.24-4.24l1.5-1.5a3 3 0 0 1 4.24 0"/>
+                  </svg>
+                  <svg x-show="!lockAspectRatio" class="ar-link-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M11 6.5l1.5-1.5a3 3 0 0 1 4.24 4.24L15.24 10.74"/>
+                    <path d="M9 13.5l-1.5 1.5a3 3 0 0 1-4.24-4.24l1.5-1.5"/>
+                    <path d="M7.5 4.5l1 2.2M4.5 7.5l2.2 1M12.5 15.5l-1-2.2M15.5 12.5l-2.2-1"/>
+                  </svg>
+                </button>
               </div>
             </div>
             <div class="crop-modal-actions">
@@ -645,8 +680,9 @@
               <span class="info-label">LoRAs</span>
               <span class="info-value"
                     x-text="(selectedImageMeta?.lora_keys || []).map((k, i) => {
+                        const label = loraDisplayName(k);
                         const s = selectedImageMeta?.lora_strengths?.[i];
-                        return s !== undefined ? `${k} (${s.toFixed(2)})` : k;
+                        return s !== undefined ? `${label} (${s.toFixed(2)})` : label;
                     }).join(', ') || '—'">
               </span>
             </div>
@@ -1514,7 +1550,9 @@
       <div class="fs-header-left">
         <h1 class="fs-title">Models</h1>
         <span class="fs-subtitle"
-              x-text="models.length ? `${models.length} registered` : 'No models registered'"></span>
+              x-text="models.length || loraEntries.length
+                ? `${models.length} model${models.length === 1 ? '' : 's'}${loraEntries.length ? ` · ${loraEntries.length} LoRA${loraEntries.length === 1 ? '' : 's'}` : ''}`
+                : 'No models registered'"></span>
       </div>
     </div>
 
@@ -1984,6 +2022,54 @@
                   </button>
                 </div>
               </div>
+            </div>
+          </div>
+        </template>
+
+        <!-- ── Divider: Installed LoRAs ── -->
+        <div class="models-divider">
+          <span>Installed LoRAs</span>
+          <span x-show="loraEntries.length > 0" x-text="`(${loraEntries.length})`" class="models-divider-count"></span>
+        </div>
+
+        <p x-show="loraEntries.length === 0" class="hint" style="margin:4px 0">
+          No LoRAs registered. Use Discover Models above to scan a local directory.
+        </p>
+
+        <template x-for="lora in loraEntries" :key="lora.key">
+          <div class="model-row" :class="{'has-warning': lora.files_missing}">
+            <div class="model-row-header">
+              <span x-show="lora.files_missing" class="model-warning"
+                    title="LoRA file not found at the registered path">⚠</span>
+              <span x-show="loraEditingKey !== lora.key"
+                    class="model-row-name" x-text="lora.name"></span>
+              <input x-show="loraEditingKey === lora.key"
+                     class="model-name-input"
+                     x-model="loraEditName"
+                     @keydown.enter="commitLoraRename(lora.key)"
+                     @keydown.escape="loraEditingKey = null"
+                     @blur="commitLoraRename(lora.key)"
+                     :id="`lora-name-input-${lora.key}`">
+              <div class="model-row-actions">
+                <button class="icon-btn sm"
+                        x-show="loraEditingKey !== lora.key"
+                        @click="startLoraEdit(lora)"
+                        title="Rename LoRA">✎</button>
+                <button class="icon-btn sm"
+                        x-show="loraEditingKey === lora.key"
+                        @click="commitLoraRename(lora.key)"
+                        title="Save name">✓</button>
+                <button class="icon-btn sm danger"
+                        @click="deleteLora(lora.key)"
+                        title="Deregister LoRA (does not delete files on disk)">🗑</button>
+              </div>
+            </div>
+            <div class="model-row-meta">
+              <template x-for="b in (lora.base_models || [])" :key="b">
+                <span class="model-base-badge" x-text="baseLabel(b)"></span>
+              </template>
+              <span class="model-base-badge lora-badge">LoRA</span>
+              <span class="model-row-source" x-text="lora.path"></span>
             </div>
           </div>
         </template>

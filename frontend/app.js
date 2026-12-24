@@ -160,9 +160,11 @@ function app() {
     extraReferences: [],
 
     // ---- LoRA state ----
-    loraEntries: [],            // all available LoRAs from GET /api/v1/loras/
-    activeLoras: [],            // [{filename: "x.safetensors", strength: 1.0}, ...]
+    loraEntries: [],            // all registered LoRAs from GET /api/v1/loras/
+    activeLoras: [],            // [{key: "<uuid>", strength: 1.0}, ...]
     _loraQuery: '',             // editable picker text (typed, or picked from suggestions)
+    loraEditingKey: null,
+    loraEditName: '',
 
     // ---- Textual Inversion state ----
     embeddings: [],
@@ -179,11 +181,10 @@ function app() {
     showPreview: true,
     showInfoOverlay: false,
     lockAspectRatio: false,
-    selectedAspectRatio: 'custom',
-    _aspectRatioValue: null,
-    _settingBoth: false,
-    _widthTimer: null,
-    _heightTimer: null,
+    selectedAspectRatio: '1:1',
+    _aspectRatioValue: 1,
+    _editingDim: null,
+    _dimBeforeFocus: null,
 
     // Known aspect ratios for fuzzy matching
     _KNOWN_AR: [
@@ -343,8 +344,7 @@ function app() {
         this.sourceImage = { name, url, width, height };
         this.cropRect = { left: 0, top: 0, width, height };
         this.lockAspectRatio = true;
-        this._aspectRatioValue = width / height;
-        this._conformResolution('incoming', { width, height });
+        this._applyIncomingResolution(width, height);
       });
 
       // Multi-reference: gallery context menu "Add as reference image"
@@ -417,8 +417,12 @@ function app() {
 
       this.batchCount = Math.max(1, parseInt(this.batchCount) || 1);
       this.prependPriority = this._prependPriorityValue();
-      if (this.lockAspectRatio) this._aspectRatioValue = this.width / this.height;
-      this.selectedAspectRatio = this._detectAspectRatio(this.width, this.height);
+      if (typeof saved.aspectRatioValue === 'number' && Number.isFinite(saved.aspectRatioValue) && saved.aspectRatioValue > 0) {
+        this._aspectRatioValue = saved.aspectRatioValue;
+      } else {
+        this._aspectRatioValue = this._validDim(this.width, 512) / this._validDim(this.height, 512);
+      }
+      this._syncAspectRatioSelection(this.width, this.height);
     },
 
     _persistUiState(flush = false) {
@@ -431,7 +435,8 @@ function app() {
         nagScale: this.nagScale,
         autoSelectLatest: this.autoSelectLatest, showPreview: this.showPreview,
         showInfoOverlay: this.showInfoOverlay, lockAspectRatio: this.lockAspectRatio,
-        selectedAspectRatio: this.selectedAspectRatio, sourceStrength: this.sourceStrength,
+        selectedAspectRatio: this.selectedAspectRatio, aspectRatioValue: this._aspectRatioValue,
+        sourceStrength: this.sourceStrength,
         activeTab: this.activeTab, localScanPath: this.localScanPath,
         modelKey: this.modelKey, targetBoardId: this.targetBoardId,
         activeLoras: this.activeLoras, sourceImage: this.sourceImage,
@@ -464,8 +469,17 @@ function app() {
       }
       this._validateTargetBoard();
       if (this.loraEntries.length > 0) {
-        const names = new Set(this.loraEntries.map(l => l.filename));
-        this.activeLoras = this.activeLoras.filter(l => names.has(l.filename));
+        const byKey = new Set(this.loraEntries.map(l => l.key));
+        this.activeLoras = this.activeLoras
+          .map(l => {
+            if (l.key && byKey.has(l.key)) return l;
+            const legacy = l.key || l.filename;
+            const match = this.loraEntries.find(
+              e => e.filename === legacy || e.name === legacy
+            );
+            return match ? { key: match.key, strength: l.strength ?? 1.0 } : null;
+          })
+          .filter(Boolean);
       }
       this._updateResolutionStep();
       // A persisted sampler can predate the current base's policy (or be saved
@@ -475,8 +489,8 @@ function app() {
       // cfg_locked distilled variant (diffusers-ui-zqz).
       this._coerceCfgToModel();
       this.snapResolution();
-      this.selectedAspectRatio = this._detectAspectRatio(this.width, this.height);
-      if (this.lockAspectRatio) this._aspectRatioValue = this.width / this.height;
+      this._syncAspectRatioSelection(this.width, this.height);
+      this._effectiveAspectRatio();
     },
 
     _handleTabChange(tab) {
@@ -574,6 +588,7 @@ function app() {
     // Enqueue the current settings. `prepend` (the ⏫ button / shift+Enter)
     // enqueues at the bound prepend rank (min 2); plain Generate is rank 1.
     async generate(prepend = false) {
+      if (this._editingDim) this._commitDimension(this._editingDim);
       this.snapResolution();
       if (!this.modelKey) { this._setError('Please select a model first.'); return; }
       const effectiveBoardId = this.targetBoardId || this._currentBoardId;
@@ -697,7 +712,7 @@ function app() {
         }
       }
         if (this.activeLoras.length > 0) {
-          batch.lora_keys = this.activeLoras.map(l => l.filename);
+          batch.lora_keys = this.activeLoras.map(l => l.key);
           batch.lora_strengths = this.activeLoras.map(l => l.strength);
         }
       return { batch };
@@ -783,8 +798,7 @@ function app() {
             };
             this.cropRect = { left: 0, top: 0, width: data.width, height: data.height };
             this.lockAspectRatio = true;
-            this._aspectRatioValue = data.width / data.height;
-            this._conformResolution('incoming', { width: data.width, height: data.height });
+            this._applyIncomingResolution(data.width, data.height);
           } catch (e) {
             this._setError('Upload failed');
           }
@@ -799,9 +813,7 @@ function app() {
       this.cropRect = null;
       this.extraReferences = [];
       this.lockAspectRatio = false;
-      this._aspectRatioValue = null;
-      this.selectedAspectRatio = 'custom';
-      this._setBothWidthAndHeight(512, 512);
+      this._applyIncomingResolution(512, 512);
     },
 
     // ----------------------------------------------------------------
@@ -898,40 +910,92 @@ function app() {
       } catch (e) {}
     },
 
+    loraDisplayName(keyOrLegacy) {
+      const entry = this.loraEntries.find(
+        l => l.key === keyOrLegacy || l.filename === keyOrLegacy || l.name === keyOrLegacy
+      );
+      return entry ? entry.name : keyOrLegacy;
+    },
+
+    loraDisplayPath(keyOrLegacy) {
+      const entry = this.loraEntries.find(
+        l => l.key === keyOrLegacy || l.filename === keyOrLegacy || l.name === keyOrLegacy
+      );
+      return entry ? entry.path : keyOrLegacy;
+    },
+
     // The picker is an editable combobox, so whatever the user typed has to be
-    // mapped back onto a real file before it can be enqueued — the worker loads
-    // `settings.loras_dir / filename` verbatim. A full filename, the bare name
-    // (no extension), either in any case, or a substring that matches exactly
-    // one installed LoRA all resolve; anything else returns null.
-    resolveLoraFile(query) {
+    // mapped back onto a registered LoRA key before it can be enqueued. An exact
+    // key, display name, filename, stem (in any case), or a substring that
+    // matches exactly one registered LoRA all resolve; anything else returns null.
+    resolveLoraKey(query) {
       const q = (query || '').trim().toLowerCase();
       if (!q) return null;
       const stripExt = (f) => f.replace(/\.(safetensors|pt)$/i, '');
-      const files = this.loraEntries.map(l => (l.filename || '').toLowerCase());
-      const names = this.loraEntries.map(l => (l.name || '').toLowerCase());
-      let i = files.indexOf(q);
-      if (i === -1) i = names.indexOf(q);
-      if (i === -1) i = files.findIndex(f => stripExt(f) === q);
-      if (i !== -1) return this.loraEntries[i].filename;
-      const hits = this.loraEntries.filter((_, n) =>
-        files[n].includes(q) || names[n].includes(q));
-      return hits.length === 1 ? hits[0].filename : null;
+      const exact = this.loraEntries.find(l =>
+        (l.key || '').toLowerCase() === q
+        || (l.name || '').toLowerCase() === q
+        || (l.filename || '').toLowerCase() === q
+        || stripExt((l.filename || '').toLowerCase()) === q
+      );
+      if (exact) return exact.key;
+      const hits = this.loraEntries.filter(l =>
+        (l.name || '').toLowerCase().includes(q)
+        || (l.filename || '').toLowerCase().includes(q)
+        || (l.path || '').toLowerCase().includes(q)
+      );
+      return hits.length === 1 ? hits[0].key : null;
     },
 
     addLora(query) {
-      const filename = this.resolveLoraFile(query);
-      if (!filename) {
+      const key = this.resolveLoraKey(query);
+      if (!key) {
         const typed = (query || '').trim();
         if (typed) {
           this._setError(`LoRA "${typed}" is not installed ` +
-            `(${this.loraEntries.length} LoRA(s) in the LoRA directory)`);
+            `(${this.loraEntries.length} LoRA(s) registered)`);
         }
         return;
       }
       this._loraQuery = '';
-      if (this.activeLoras.some(l => l.filename === filename)) return;  // already listed
-      this.activeLoras.push({ filename, strength: 1.0 });
+      if (this.activeLoras.some(l => l.key === key)) return;  // already listed
+      this.activeLoras.push({ key, strength: 1.0 });
       this._persistUiState();
+    },
+
+    startLoraEdit(lora) {
+      this.loraEditingKey = lora.key;
+      this.loraEditName = lora.name;
+      this.$nextTick(() => {
+        document.getElementById(`lora-name-input-${lora.key}`)?.focus();
+      });
+    },
+
+    async commitLoraRename(key) {
+      const name = this.loraEditName.trim();
+      this.loraEditingKey = null;
+      if (!name) return;
+      const current = this.loraEntries.find(l => l.key === key);
+      if (current && current.name === name) return;
+      try {
+        const resp = await fetch(`/api/v1/loras/${key}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name }),
+        });
+        if (!resp.ok) throw new Error(await this._responseError(resp));
+        await this.fetchLoras();
+      } catch (e) { this._setError(`Rename LoRA failed: ${e.message}`); }
+    },
+
+    async deleteLora(key) {
+      if (!confirm('Deregister this LoRA? (Files on disk will not be deleted.)')) return;
+      try {
+        const resp = await fetch(`/api/v1/loras/${key}`, { method: 'DELETE' });
+        if (!resp.ok) throw new Error(await this._responseError(resp));
+        this.activeLoras = this.activeLoras.filter(l => l.key !== key);
+        await this.fetchLoras();
+      } catch (e) { this._setError(`Could not deregister LoRA: ${e.message}`); }
     },
 
     removeLora(index) {
@@ -946,6 +1010,21 @@ function app() {
       if (!Number.isFinite(strength)) return;
       this.activeLoras[index].strength = Math.min(2, Math.max(-1, strength));
       this._persistUiState();
+    },
+
+    // The strength field only writes state on 'change' (blur, or the browser's
+    // Enter commit) — but the Cmd+Enter shortcut preventDefaults its keydown,
+    // which cancels that commit, so a freshly typed weight would never reach
+    // the batch. Push the focused field's live value through
+    // updateLoraStrength (the single write path: ignores garbage, clamps)
+    // before generate() reads activeLoras. No-op unless the strength field
+    // itself has focus.
+    _commitFocusedLoraStrength() {
+      const el = document.activeElement;
+      if (!el?.classList?.contains('lora-strength-value')) return;
+      const idx = Number(el.dataset.loraIndex);
+      if (!Number.isInteger(idx) || !this.activeLoras[idx]) return;
+      this.updateLoraStrength(idx, el.value);
     },
 
     // True when the strength sits exactly on a preset — highlights the 0/1
@@ -1162,12 +1241,11 @@ function app() {
     _syncOutputToCropAspect() {
       if (!this.cropRect) return;
       const aspect = this.cropRect.width / this.cropRect.height;
-      const s = this.resolutionStep;
-      const totalPx = this.width * this.height;
-      let h = Math.round(Math.sqrt(totalPx / aspect) / s) * s;
-      let w = Math.round(h * aspect / s) * s;
-      this.height = Math.max(256, h);
-      this.width = Math.max(256, w);
+      const { width, height } = this._dimensionsForRatio(this.width * this.height, aspect);
+      this.width = width;
+      this.height = height;
+      this._aspectRatioValue = aspect;
+      this._syncAspectRatioSelection(width, height);
     },
 
     _computeResizeRect(r, handle, dx, dy) {
@@ -1245,9 +1323,14 @@ function app() {
       if (what === 'all' || what === 'loras')     {
         const keys = meta.lora_keys || [];
         const strengths = meta.lora_strengths || [];
-        this.activeLoras = keys.map((k, i) => ({ filename: k, strength: strengths[i] ?? 1.0 }));
+        this.activeLoras = keys.map((k, i) => {
+          const match = this.loraEntries.find(
+            l => l.key === k || l.filename === k || l.name === k
+          );
+          return { key: match ? match.key : k, strength: strengths[i] ?? 1.0 };
+        });
       }
-      if (what === 'all' || what === 'size')    { this._conformResolution('incoming', { width: meta.width, height: meta.height }); }
+      if (what === 'all' || what === 'size')    { this._applyIncomingResolution(meta.width, meta.height); }
       if (what === 'all' || what === 'model')   { this.modelKey = meta.model_key || this.modelKey; }
       if (what === 'all' || what === 'seed')    { this.seed = meta.seed; }
       if (what === 'all' || what === 'steps')   {
@@ -1922,7 +2005,7 @@ function app() {
 
     isInstalled(candidate) {
       if (candidate.kind === 'lora') {
-        return this.loraEntries.some(l => l.name === candidate.name);
+        return this.loraEntries.some(l => l.path === candidate.key || l.path === candidate.source);
       }
       return this.models.some(m => m.source === candidate.source);
     },
@@ -2306,91 +2389,204 @@ function app() {
     toggleInfoOverlay() { this.showInfoOverlay = !this.showInfoOverlay; },
 
     swapDimensions() {
-      this._setBothWidthAndHeight(this.height, this.width);
+      const nextW = this.height;
+      const nextH = this.width;
+      this.width = nextW;
+      this.height = nextH;
+      const ratio = this._effectiveAspectRatio();
+      this._aspectRatioValue = 1 / ratio;
+      this._syncAspectRatioSelection(nextW, nextH);
+      this._persistUiState();
     },
 
-    _setBothWidthAndHeight(w, h) {
-      this._settingBoth = true;
-      this.width = w;
-      this.height = h;
-      this._settingBoth = false;
-      this.selectedAspectRatio = this._detectAspectRatio(w, h);
+    onWidthFocus() {
+      this._editingDim = 'width';
+      this._dimBeforeFocus = this._validDim(this.width, 512);
     },
 
-    _conformResolution(source, dims) {
-      const s = this.resolutionStep;
-      switch (source) {
-        case 'width-typed': {
-          const w = Math.max(256, Math.round(dims.width / s) * s);
-          if (this.lockAspectRatio && this._aspectRatioValue) {
-            const h = Math.max(256, Math.round(w / this._aspectRatioValue / s) * s);
-            this._setBothWidthAndHeight(w, h);
-          } else {
-            this._setBothWidthAndHeight(w, this.height);
-          }
-          break;
-        }
-        case 'height-typed': {
-          const h = Math.max(256, Math.round(dims.height / s) * s);
-          if (this.lockAspectRatio && this._aspectRatioValue) {
-            const w = Math.max(256, Math.round(h * this._aspectRatioValue / s) * s);
-            this._setBothWidthAndHeight(w, h);
-          } else {
-            this._setBothWidthAndHeight(this.width, h);
-          }
-          break;
-        }
-        case 'aspect-ratio':
-        case 'incoming': {
-          const w = Math.max(256, Math.round(dims.width / s) * s);
-          const h = Math.max(256, Math.round(dims.height / s) * s);
-          this._setBothWidthAndHeight(w, h);
-          break;
-        }
-      }
-    },
-
-    onWidthInput() {
-      clearTimeout(this._widthTimer);
-      this._widthTimer = setTimeout(() => {
-        this._conformResolution('width-typed', { width: this.width });
-      }, 300);
+    onHeightFocus() {
+      this._editingDim = 'height';
+      this._dimBeforeFocus = this._validDim(this.height, 512);
     },
 
     onWidthStep(dir) {
-      this.width += dir * this.resolutionStep;
-      this._conformResolution('width-typed', { width: this.width });
-    },
-
-    onWidthBlur() {
-      clearTimeout(this._widthTimer);
-      this._conformResolution('width-typed', { width: this.width });
-    },
-
-    onHeightInput() {
-      clearTimeout(this._heightTimer);
-      this._heightTimer = setTimeout(() => {
-        this._conformResolution('height-typed', { height: this.height });
-      }, 300);
+      this._stepDimension('width', dir);
     },
 
     onHeightStep(dir) {
-      this.height += dir * this.resolutionStep;
-      this._conformResolution('height-typed', { height: this.height });
+      this._stepDimension('height', dir);
+    },
+
+    onWidthCommit() {
+      this._commitDimension('width');
+    },
+
+    onHeightCommit() {
+      this._commitDimension('height');
+    },
+
+    onWidthBlur() {
+      this._commitDimension('width');
+      if (this._editingDim === 'width') this._editingDim = null;
     },
 
     onHeightBlur() {
-      clearTimeout(this._heightTimer);
-      this._conformResolution('height-typed', { height: this.height });
+      this._commitDimension('height');
+      if (this._editingDim === 'height') this._editingDim = null;
     },
 
-    _detectAspectRatio(w, h) {
-      const TOL = 64;
-      for (const { v, rw, rh } of this._KNOWN_AR) {
-        if (Math.abs(h - Math.round(w * rh / rw)) <= TOL) return v;
-        if (Math.abs(w - Math.round(h * rw / rh)) <= TOL) return v;
+    toggleLockAspectRatio() {
+      this.lockAspectRatio = !this.lockAspectRatio;
+      if (this.lockAspectRatio) {
+        this._effectiveAspectRatio();
       }
-      return 'custom';
+    },
+
+    onAspectRatioSelect(ratio) {
+      if (ratio === 'custom') return;
+      const [rw, rh] = ratio.split(':').map(Number);
+      if (!rw || !rh) return;
+      const exactRatio = rw / rh;
+      const totalPx = this._validDim(this.width, 512) * this._validDim(this.height, 512);
+      const { width, height } = this._dimensionsForRatio(totalPx, exactRatio);
+      this._aspectRatioValue = exactRatio;
+      this.width = width;
+      this.height = height;
+      this.selectedAspectRatio = ratio;
+      this._persistUiState();
+    },
+
+    snapToNearestAspectRatio() {
+      const w = this._validDim(this.width, 512);
+      const h = this._validDim(this.height, 512);
+      this.onAspectRatioSelect(this._nearestAspectRatio(w, h));
+    },
+
+    customAspectRatioLabel() {
+      const w = Number(this.width);
+      const h = Number(this.height);
+      if (Number.isFinite(w) && w > 0 && Number.isFinite(h) && h > 0) {
+        return `Custom (~${this._nearestAspectRatio(w, h).replace(':', '∶')})`;
+      }
+      return 'Custom';
+    },
+
+    nearestAspectRatioLabel() {
+      const w = this._validDim(this.width, 512);
+      const h = this._validDim(this.height, 512);
+      return this._nearestAspectRatio(w, h).replace(':', '∶');
+    },
+
+    _stepDimension(axis, dir) {
+      const fallback = (this._editingDim === axis && this._dimBeforeFocus) ? this._dimBeforeFocus : 512;
+      const current = this._validDim(this[axis], fallback);
+      const next = this._snapDim(current + dir * this.resolutionStep);
+      if (this._editingDim === axis) this._dimBeforeFocus = next;
+      this._applyDimensionChange(axis, next);
+    },
+
+    _commitDimension(axis) {
+      const raw = Number(this[axis]);
+      const fallback = (this._editingDim === axis && this._dimBeforeFocus) ? this._dimBeforeFocus : 512;
+      if (!Number.isFinite(raw) || raw <= 0) {
+        this[axis] = this._snapDim(fallback);
+        return;
+      }
+      const snapped = this._snapDim(raw);
+      const unchanged = this._editingDim === axis && snapped === this._dimBeforeFocus;
+      if (this._editingDim === axis) this._dimBeforeFocus = snapped;
+      if (unchanged) {
+        this[axis] = snapped;
+        return;
+      }
+      this._applyDimensionChange(axis, snapped);
+    },
+
+    _applyDimensionChange(axis, snappedValue) {
+      const ratio = this._effectiveAspectRatio();
+      if (axis === 'width') {
+        this.width = snappedValue;
+        if (this.lockAspectRatio) {
+          this.height = this._snapDim(snappedValue / ratio);
+        } else {
+          this._aspectRatioValue = this.width / this.height;
+          this._syncAspectRatioSelection(this.width, this.height);
+          this._persistUiState();
+        }
+      } else {
+        this.height = snappedValue;
+        if (this.lockAspectRatio) {
+          this.width = this._snapDim(snappedValue * ratio);
+        } else {
+          this._aspectRatioValue = this.width / this.height;
+          this._syncAspectRatioSelection(this.width, this.height);
+          this._persistUiState();
+        }
+      }
+    },
+
+    _applyIncomingResolution(rawW, rawH) {
+      const w = this._snapDim(this._validDim(rawW, 512));
+      const h = this._snapDim(this._validDim(rawH, 512));
+      this.width = w;
+      this.height = h;
+      this._aspectRatioValue = (rawW > 0 && rawH > 0) ? (rawW / rawH) : (w / h);
+      this._syncAspectRatioSelection(w, h);
+    },
+
+    _effectiveAspectRatio() {
+      if (Number.isFinite(this._aspectRatioValue) && this._aspectRatioValue > 0) {
+        return this._aspectRatioValue;
+      }
+      const w = this._validDim(this.width, 512);
+      const h = this._validDim(this.height, 512);
+      this._aspectRatioValue = w / h;
+      return this._aspectRatioValue;
+    },
+
+    _dimensionsForRatio(totalPx, ratio) {
+      const area = Math.max(256 * 256, totalPx);
+      return {
+        width: this._snapDim(Math.sqrt(area * ratio)),
+        height: this._snapDim(Math.sqrt(area / ratio)),
+      };
+    },
+
+    _nearestAspectRatio(w, h) {
+      const actual = this._validDim(w, 512) / this._validDim(h, 512);
+      let best = this._KNOWN_AR[0];
+      let bestDist = Infinity;
+      for (const entry of this._KNOWN_AR) {
+        const dist = Math.abs(Math.log(actual / (entry.rw / entry.rh)));
+        if (dist < bestDist) {
+          bestDist = dist;
+          best = entry;
+        }
+      }
+      return best.v;
+    },
+
+    _matchesAspectRatioPreset(w, h, ratioKey) {
+      const entry = this._KNOWN_AR.find(e => e.v === ratioKey);
+      if (!entry) return false;
+      const target = this._dimensionsForRatio(w * h, entry.rw / entry.rh);
+      return target.width === w && target.height === h;
+    },
+
+    _syncAspectRatioSelection(w, h) {
+      const nearest = this._nearestAspectRatio(w, h);
+      this.selectedAspectRatio = this._matchesAspectRatioPreset(w, h, nearest)
+        ? nearest
+        : 'custom';
+    },
+
+    _validDim(val, fallback) {
+      const n = Number(val);
+      return Number.isFinite(n) && n > 0 ? n : fallback;
+    },
+
+    _snapDim(n) {
+      return Math.max(256, Math.round(n / this.resolutionStep) * this.resolutionStep);
     },
 
     adoptField(field) {
@@ -2401,7 +2597,7 @@ function app() {
         case 'negPrompt':     this.negativePrompt = meta.negative_prompt || ''; break;
         case 'model':         if (meta.model_key) this.modelKey = meta.model_key; break;
         case 'seed':          this.seed = meta.seed; break;
-        case 'size':          this._conformResolution('incoming', { width: meta.width, height: meta.height }); break;
+        case 'size':          this._applyIncomingResolution(meta.width, meta.height); break;
         case 'steps':         this.steps = meta.steps; break;
         case 'cfg':           this.cfg = meta.cfg; this._coerceCfgToModel(); break;
         case 'cfgRescale':    this.cfgRescale = meta.cfg_rescale_multiplier; break;
@@ -2414,21 +2610,6 @@ function app() {
           if (meta.nag_alpha != null) this.nagAlpha = meta.nag_alpha;
           break;
       }
-    },
-
-    toggleLockAspectRatio() {
-      this.lockAspectRatio = !this.lockAspectRatio;
-      if (this.lockAspectRatio) { this._aspectRatioValue = this.width / this.height; }
-      else { this.selectedAspectRatio = 'custom'; this._aspectRatioValue = null; }
-    },
-
-    onAspectRatioSelect(ratio) {
-      if (ratio === 'custom') { this.lockAspectRatio = false; this._aspectRatioValue = null; return; }
-      const [rw, rh] = ratio.split(':').map(Number);
-      this._aspectRatioValue = rw / rh;
-      this.lockAspectRatio = true;
-      const targetHeight = Math.round(this.width / this._aspectRatioValue);
-      this._conformResolution('aspect-ratio', { width: this.width, height: targetHeight });
     },
 
     _updateResolutionStep() {
@@ -2534,11 +2715,12 @@ function app() {
     },
 
     snapResolution() {
-      const s = this.resolutionStep;
-      const w = Math.max(256, Math.round(this.width  / s) * s);
-      const h = Math.max(256, Math.round(this.height / s) * s);
+      const w = this._snapDim(this._validDim(this.width, 512));
+      const h = this._snapDim(this._validDim(this.height, 512));
       if (w !== this.width || h !== this.height) {
-        this._setBothWidthAndHeight(w, h);
+        this.width = w;
+        this.height = h;
+        this._syncAspectRatioSelection(w, h);
       }
     },
 
@@ -2616,7 +2798,12 @@ function app() {
         const meta     = e.metaKey || e.ctrlKey;
         const isTyping = ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName);
 
-        if (meta && e.key === 'Enter') { e.preventDefault(); this.generate(e.shiftKey); return; }
+        if (meta && e.key === 'Enter') {
+          e.preventDefault();
+          this._commitFocusedLoraStrength();
+          this.generate(e.shiftKey);
+          return;
+        }
 
         if (!isTyping && !meta && !e.altKey && e.key === '*') { e.preventDefault(); this.toggleStar(); return; }
 

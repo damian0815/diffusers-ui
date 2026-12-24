@@ -207,6 +207,7 @@ class PipelineWorker:
         session_factory=None,
         default_board_id: str | None = None,
         embedding_service=None,
+        lora_registry=None,
     ):
         self._queue = queue
         self._registry = registry
@@ -215,6 +216,7 @@ class PipelineWorker:
         self._session_factory = session_factory
         self._default_board_id = default_board_id
         self._embedding_service = embedding_service
+        self._lora_registry = lora_registry
         self._running = False
         # _idle is SET when no generation is in flight; CLEARED while running one.
         self._idle = asyncio.Event()
@@ -435,6 +437,14 @@ class PipelineWorker:
         self._loaded_loras_token = token
         pipeline._loaded_loras_token = token
 
+    def _resolve_lora_location(self, lora_key: str) -> tuple[Path, str]:
+        """Resolve a LoRA key (UUID, filename, or name) to (directory, weight_name)."""
+        if self._lora_registry is not None:
+            resolved = self._lora_registry.resolve_path(lora_key)
+            if resolved is not None:
+                return resolved.parent, resolved.name
+        return settings.loras_dir, lora_key
+
     async def _load_loras(self, pipeline, batch: list[QueueItem], base: str) -> None:
         """Load and activate LoRAs for the current batch.
 
@@ -465,9 +475,10 @@ class PipelineWorker:
             return  # nothing to do — never touch pipeline LoRA state at all
 
         if spec_for(base).lora_target == "pipeline":
-            def load_one(filename: str, adapter_name: str) -> None:
+            def load_one(lora_key: str, adapter_name: str) -> None:
+                lora_dir, weight_name = self._resolve_lora_location(lora_key)
                 pipeline.load_lora_weights(
-                    settings.loras_dir, weight_name=filename, adapter_name=adapter_name
+                    lora_dir, weight_name=weight_name, adapter_name=adapter_name
                 )
             def enable() -> None:
                 pipeline.enable_lora()
@@ -478,15 +489,16 @@ class PipelineWorker:
         else:
             # Attribute lookups stay INSIDE the closures: a no-op batch must not
             # require pipeline.transformer to exist.
-            def load_one(filename: str, adapter_name: str) -> None:
+            def load_one(lora_key: str, adapter_name: str) -> None:
+                lora_dir, weight_name = self._resolve_lora_location(lora_key)
                 pipeline.transformer.load_lora_adapter(
-                    settings.loras_dir,
-                    weight_name=filename,
+                    lora_dir,
+                    weight_name=weight_name,
                     adapter_name=adapter_name,
                     # State dicts may be bare (transformer module names),
                     # ``transformer.``-prefixed, or ComfyUI-style with a
                     # ``diffusion_model.`` prefix — resolve from the file.
-                    prefix=self._adapter_key_prefix(settings.loras_dir / filename),
+                    prefix=self._adapter_key_prefix(lora_dir / weight_name),
                 )
             def enable() -> None:
                 pipeline.transformer.enable_lora()
@@ -1223,7 +1235,10 @@ class PipelineWorker:
                     {"item_id": item.item_id, "image_name": image_name},
                 )
                 await self._record_in_gallery(
-                    item, image_name, entry.name, nag_ran=nag_ran["value"],
+                    item, image_name, entry.name,
+                    nag_ran=nag_ran["value"],
+                    width=pil_image.width,
+                    height=pil_image.height,
                 )
 
             return False  # success — no OOM
@@ -1356,6 +1371,8 @@ class PipelineWorker:
     async def _record_in_gallery(
         self, item: QueueItem, image_name: str, model_name: str,
         *, nag_ran: bool = False,
+        width: int | None = None,
+        height: int | None = None,
     ) -> None:
         """Record a completed image in the gallery database and broadcast the event.
 
@@ -1363,6 +1380,10 @@ class PipelineWorker:
         render — then the item's NAG hyper-parameters are recorded; otherwise the
         columns stay NULL so gallery metadata describes the render, not an inert
         request value (the null_conditioning rule again).
+
+        ``width`` / ``height``: actual rendered pixel dimensions of the saved
+        image (e.g. after snapping to ``caps.resolution_step``), defaulting to
+        ``item.params.width`` / ``height`` when omitted.
         """
         board_id = item.params.board_id or self._default_board_id
         if self._session_factory is None or board_id is None:
@@ -1377,6 +1398,8 @@ class PipelineWorker:
                     nag_scale=item.params.nag_scale if nag_ran else None,
                     nag_tau=item.params.nag_tau if nag_ran else None,
                     nag_alpha=item.params.nag_alpha if nag_ran else None,
+                    width=width,
+                    height=height,
                 )
                 await session.commit()
                 # Build event payload (same shape as _image_record_to_dict / _image_record_to_dict)
@@ -1387,8 +1410,8 @@ class PipelineWorker:
                     "prompt": item.params.prompt,
                     "negative_prompt": item.params.negative_prompt,
                     "seed": item.params.seed,
-                    "width": item.params.width,
-                    "height": item.params.height,
+                    "width": record.width,
+                    "height": record.height,
                     "steps": item.params.steps,
                     "cfg": item.params.cfg,
                     "cfg_rescale_multiplier": item.params.cfg_rescale_multiplier,

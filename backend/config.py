@@ -25,6 +25,7 @@ class Settings:
     images_dir: Path = field(default_factory=lambda: Path("images"))
     thumbnails_dir: Path = field(default_factory=lambda: Path("images/thumbs"))
     models_json: Path = field(default_factory=lambda: Path("models.json"))
+    loras_json: Path = field(default_factory=lambda: Path("loras.json"))
     db_url: str = "sqlite+aiosqlite:///gallery.db"
     thumbnail_size: tuple[int, int] = (256, 256)
     # Output format for generated images: "jpg" (much smaller on disk, lossy)

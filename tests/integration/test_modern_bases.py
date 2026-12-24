@@ -713,3 +713,7 @@ async def test_generate_cancel_resubmit_flow(modern_client, spec):
     assert row["model_key"] == key
     # and the pipeline actually saw snapped 16-multiples (shared for moderns)
     assert pipe.last_kwargs["width"] % spec.capabilities.resolution_step == 0
+    # gallery metadata must record the actual rendered dimensions (496x608),
+    # not the un-snapped request params (500x600)
+    meta = (await client.get(f"/api/v1/images/i/{row['image_name']}/metadata")).json()
+    assert (meta["width"], meta["height"]) == (496, 608)

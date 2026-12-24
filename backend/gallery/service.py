@@ -112,6 +112,8 @@ class GalleryService:
         nag_scale: float | None = None,
         nag_tau: float | None = None,
         nag_alpha: float | None = None,
+        width: int | None = None,
+        height: int | None = None,
     ) -> ImageRecord:
         """Persist a generated image record in the given gallery.
 
@@ -123,6 +125,11 @@ class GalleryService:
         ran (diffusers-ui-cx3); ``None`` (the default) means NAG did not drive
         this image — the same "metadata describes the render" rule as
         null_conditioning.
+
+        ``width`` / ``height`` override ``item.params.width`` / ``height`` with
+        the actual rendered pixel dimensions (e.g. after snapping to the base's
+        ``resolution_step``), keeping gallery metadata faithful to the saved
+        image.
 
         If ``item.params.init_image`` is set (img2img), the source image file
         is copied into a dedicated "Image To Image Sources" board so it has a
@@ -136,8 +143,8 @@ class GalleryService:
             prompt=p.prompt,
             negative_prompt=p.negative_prompt,
             seed=p.seed,
-            width=p.width,
-            height=p.height,
+            width=width if width is not None else p.width,
+            height=height if height is not None else p.height,
             steps=p.steps,
             cfg=p.cfg,
             cfg_rescale_multiplier=p.cfg_rescale_multiplier,

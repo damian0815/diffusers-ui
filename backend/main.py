@@ -22,6 +22,7 @@ from backend.queue.manager import QueueManager
 from backend.queue.listing import sort_queue
 from backend.queue.store import QueueStore
 from backend.model_registry.registry import ModelRegistry
+from backend.model_registry.lora_registry import LoraRegistry
 from backend.model_registry.loader import PipelineLoader
 from backend.pipeline.preview import PreviewBroadcaster
 from backend.pipeline.worker import PipelineWorker
@@ -38,6 +39,7 @@ logger = logging.getLogger(__name__)
 queue_store   = QueueStore(session_factory=AsyncSessionLocal)
 queue_manager = QueueManager(store=queue_store)
 model_registry = ModelRegistry(settings.models_json)
+lora_registry = LoraRegistry(settings.loras_json, legacy_dir=settings.loras_dir)
 pipeline_loader = PipelineLoader(model_registry)
 broadcaster = PreviewBroadcaster()
 embedding_service = EmbeddingService()
@@ -51,6 +53,7 @@ worker = PipelineWorker(
     session_factory=AsyncSessionLocal,
     default_board_id=None,  # set during lifespan startup
     embedding_service=embedding_service,
+    lora_registry=lora_registry,
 )
 
 ti_trainer = TITrainer(pipeline_loader, model_registry, broadcaster,
@@ -236,6 +239,7 @@ app = FastAPI(title="diffusers-ui", lifespan=lifespan)
 
 app.state.queue = queue_manager
 app.state.registry = model_registry
+app.state.lora_registry = lora_registry
 app.state.broadcaster = broadcaster
 app.state.loader = pipeline_loader
 app.state.worker = worker

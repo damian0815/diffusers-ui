@@ -226,10 +226,11 @@ describe('app _validateRestoredUiState', () => {
       ],
     }));
     const c = window.app();
-    c.loraEntries = [{ filename: 'keep.safetensors', name: 'Keep' }];
+    c.loraEntries = [{ key: 'uuid-keep', filename: 'keep.safetensors', name: 'Keep' }];
     c._restoreUiState();
     c._validateRestoredUiState();
-    expect(c.activeLoras).toEqual([{ filename: 'keep.safetensors', strength: 1.0 }]);
+    // Legacy filename rows are migrated onto the registered key; unmatched ones drop.
+    expect(c.activeLoras).toEqual([{ key: 'uuid-keep', strength: 1.0 }]);
   });
 
   it('snaps resolution to the restored model step (sana → 32)', () => {

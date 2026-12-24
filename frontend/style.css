@@ -481,8 +481,11 @@ input.lora-strength-value {
   text-align: center;
   font-size: 12px;
 }
-.ar-select { font-size: 12px; padding: 5px 26px 5px 8px; color: var(--text-2); }
-.ar-lock { align-self: flex-end; }
+.ar-select-row { display: flex; gap: 6px; align-items: center; }
+.ar-select { flex: 1; min-width: 0; font-size: 12px; padding: 5px 26px 5px 8px; color: var(--text-2); }
+.ar-snap-btn { font-size: 11px; padding: 5px 8px; white-space: nowrap; }
+.ar-lock { align-self: flex-end; padding: 6px 8px; }
+.ar-link-icon { width: 16px; height: 16px; display: block; }
 .swap-btn { align-self: flex-end; font-size: 16px; padding: 5px 8px; }
 
 /* ── Queue status ───────────────────────────────────────── */

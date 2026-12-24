@@ -1,3 +1,15 @@
+## Install
+
+With system torch:
+
+```bash 
+mkdir /workspace/diffusers-ui
+cd /workspace/diffusers-ui
+uv venv --python "$(which python)" --system-site-packages
+source .venv/bin/activate
+python -m pip install diffusers-ui
+diffusers-ui
+```
 
 
 ## Run

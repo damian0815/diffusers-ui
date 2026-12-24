@@ -55,10 +55,11 @@ NullConditioning = Literal['trained', 'empty']
 
 @dataclass
 class LoRAEntry:
-    name: str              # display name (filename sans extension)
-    filename: str          # e.g. "add_detail.safetensors"
+    key: str               # stable UUID, generated on registration
+    name: str              # display name (independent of filename/folder on disk)
+    filename: str          # e.g. "add_detail.safetensors" or "pytorch_lora_weights.safetensors"
     path: str              # absolute path on disk
-    base_models: list[str] # detected compatibility ["sd-1", "sdxl", etc.]
+    base_models: list[str] = field(default_factory=list)  # detected compatibility ["sd-1", "sdxl", etc.]
 
 
 @dataclass

@@ -60,7 +60,7 @@ class BatchParams(BaseModel):
     # non-blank and nag_scale>1.0 — otherwise these are inert. nag_scale is the
     # user-facing strength knob; nag_tau / nag_alpha are fixed defaults in the
     # basic UI but exposed here for API/advanced callers.
-    nag_scale: float = 3.0
+    nag_scale: float = 2.0
     nag_tau: float = 2.5
     nag_alpha: float = 0.25
     priority: int | None = 1  # queue ordering rank: higher renders/processed earlier; serial breaks ties

@@ -11,9 +11,9 @@ import './app.js';
    datalist loop, the preset buttons' wiring). */
 
 const LORAS = [
-  { name: 'cartoon', filename: 'cartoon.safetensors' },
-  { name: 'extra_style', filename: 'extra_style.pt' },
-  { name: 'zzz_tokyo_nights', filename: 'zzz_tokyo_nights.safetensors' },
+  { key: 'uuid-cartoon', name: 'cartoon', filename: 'cartoon.safetensors' },
+  { key: 'uuid-extra', name: 'extra_style', filename: 'extra_style.pt' },
+  { key: 'uuid-tokyo', name: 'zzz_tokyo_nights', filename: 'zzz_tokyo_nights.safetensors' },
 ];
 
 function readIndexHtml() {
@@ -93,13 +93,13 @@ function pressEnter(el) {
 describe('LoRA block in index.html', () => {
   afterAll(() => window.Alpine?.stopObservingMutations?.());
 
-  it('uses an editable text input backed by a datalist of installed files', async () => {
+  it('uses an editable text input backed by a datalist of registered LoRAs', async () => {
     await mount();
     const input = pickEl();
     expect(input.getAttribute('type')).toBe('text');
     expect(input.getAttribute('list')).toBe('lora-files');
     const options = [...hostEl.querySelectorAll('#lora-files option')];
-    expect(options.map(o => o.value)).toEqual(LORAS.map(l => l.filename));
+    expect(options.map(o => o.value)).toEqual(LORAS.map(l => l.name));
     expect(hostEl.querySelector('select')).toBeNull();   // no leftover dropdown
   });
 
@@ -112,10 +112,10 @@ describe('LoRA block in index.html', () => {
     expect(addBtn().disabled).toBe(false);
     addBtn().click();
     await tick(30);
-    expect(state().activeLoras).toEqual([{ filename: 'cartoon.safetensors', strength: 1 }]);
+    expect(state().activeLoras).toEqual([{ key: 'uuid-cartoon', strength: 1 }]);
     expect(pickEl().value).toBe('');                     // picker resets
     expect(itemEls()).toHaveLength(1);
-    expect(itemEls()[0].querySelector('.lora-item-name').textContent).toBe('cartoon.safetensors');
+    expect(itemEls()[0].querySelector('.lora-item-name').textContent).toBe('cartoon');
     expect(numberEl(itemEls()[0]).value).toBe('1');
     expect(presetBtn(itemEls()[0], '1').classList.contains('active')).toBe(true);
     expect(presetBtn(itemEls()[0], '0').classList.contains('active')).toBe(false);
@@ -126,7 +126,7 @@ describe('LoRA block in index.html', () => {
     typeInto(pickEl(), 'tokyo');
     pressEnter(pickEl());
     await tick(30);
-    expect(state().activeLoras.map(l => l.filename)).toEqual(['zzz_tokyo_nights.safetensors']);
+    expect(state().activeLoras.map(l => l.key)).toEqual(['uuid-tokyo']);
     expect(itemEls()).toHaveLength(1);
   });
 
@@ -183,5 +183,31 @@ describe('LoRA block in index.html', () => {
     await tick(30);
     expect(state().activeLoras).toEqual([]);
     expect(itemEls()).toHaveLength(0);
+  });
+
+  it('Cmd+Enter commits a freshly typed strength before generating', async () => {
+    await mount();
+    state().addLora('cartoon');
+    await tick(30);
+    const num = numberEl(itemEls()[0]);
+    expect(num.getAttribute('data-lora-index')).toBe('0');   // markup binding
+
+    state().setupKeyboardShortcuts();                        // the real document handler
+    const calls = [];
+    state().generate = (prepend) => calls.push(prepend);
+
+    num.focus();
+    num.value = '0.7';                                       // dirty — no blur, no change
+    expect(state().activeLoras[0].strength).toBe(1);
+
+    num.dispatchEvent(new window.KeyboardEvent('keydown',
+      { key: 'Enter', metaKey: true, bubbles: true, cancelable: true }));
+    await tick(30);
+    expect(state().activeLoras[0].strength).toBeCloseTo(0.7); // committed before generate
+    expect(calls).toEqual([false]);                           // plain Cmd+Enter → no prepend
+
+    num.dispatchEvent(new window.KeyboardEvent('keydown',
+      { key: 'Enter', metaKey: true, shiftKey: true, bubbles: true, cancelable: true }));
+    expect(calls).toEqual([false, true]);                     // Cmd+Shift+Enter → prepend
   });
 });

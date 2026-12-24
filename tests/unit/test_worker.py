@@ -67,6 +67,30 @@ async def test_record_in_gallery_preserves_submission_serial(worker_ctx):
     assert data["request_serial_number"] == item.item_id
 
 
+@pytest.mark.asyncio
+async def test_record_in_gallery_records_rendered_dimensions(worker_ctx):
+    """Gallery DB and image_created event record the actual rendered width/height
+    when provided (e.g. after snapping 912 -> 896 for SANA's 32px step), rather
+    than the un-snapped request params."""
+    session_factory, board_id, broadcaster, worker = worker_ctx
+
+    item = QueueItem(params=make_params(width=912, height=1280))
+    await worker._record_in_gallery(
+        item, "snapped.jpg", "SANA 1.5", width=896, height=1280,
+    )
+
+    async with session_factory() as session:
+        svc = GalleryService(session)
+        records = await svc.list_images(board_id=board_id)
+        assert len(records) == 1
+        assert (records[0].width, records[0].height) == (896, 1280)
+
+    broadcaster.broadcast_event.assert_awaited_once()
+    event_type, data = broadcaster.broadcast_event.await_args.args
+    assert event_type == "image_created"
+    assert (data["width"], data["height"]) == (896, 1280)
+
+
 # ---------------------------------------------------------------------------
 # VAE slicing (queue-level OOM fallback)
 # ---------------------------------------------------------------------------

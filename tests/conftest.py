@@ -153,6 +153,7 @@ async def client(mock_pipeline, tmp_path, monkeypatch):
     monkeypatch.setattr(cfg_mod.settings, "images_dir", tmp_path / "images")
     monkeypatch.setattr(cfg_mod.settings, "thumbnails_dir", tmp_path / "images" / "thumbs")
     monkeypatch.setattr(cfg_mod.settings, "models_json", tmp_path / "models.json")
+    monkeypatch.setattr(cfg_mod.settings, "loras_json", tmp_path / "loras.json")
     monkeypatch.setattr(cfg_mod.settings, "loras_dir", tmp_path / "loras")
     monkeypatch.setattr(cfg_mod.settings, "bsf_dir", tmp_path / "bsf")
 
@@ -178,6 +179,7 @@ async def client(mock_pipeline, tmp_path, monkeypatch):
     from fastapi.staticfiles import StaticFiles
     from backend.queue.manager import QueueManager
     from backend.model_registry.registry import ModelRegistry
+    from backend.model_registry.lora_registry import LoraRegistry
     from backend.model_registry.loader import PipelineLoader
     from backend.pipeline.preview import PreviewBroadcaster
     from backend.pipeline.worker import PipelineWorker
@@ -188,6 +190,7 @@ async def client(mock_pipeline, tmp_path, monkeypatch):
 
     _queue = QueueManager()
     _registry = ModelRegistry(tmp_path / "models.json")
+    _lora_registry = LoraRegistry(tmp_path / "loras.json", legacy_dir=tmp_path / "loras")
     _loader = PipelineLoader()
     _broadcaster = PreviewBroadcaster()
     _worker = PipelineWorker(
@@ -197,6 +200,7 @@ async def client(mock_pipeline, tmp_path, monkeypatch):
         broadcaster=_broadcaster,
         session_factory=test_session_factory,
         default_board_id=None,
+        lora_registry=_lora_registry,
     )
 
     @asynccontextmanager
@@ -229,6 +233,7 @@ async def client(mock_pipeline, tmp_path, monkeypatch):
     test_app = FastAPI(title="diffusers-ui-test", lifespan=test_lifespan)
     test_app.state.queue = _queue
     test_app.state.registry = _registry
+    test_app.state.lora_registry = _lora_registry
     test_app.state.broadcaster = _broadcaster
     test_app.state.worker = _worker
     test_app.state.loader = _loader

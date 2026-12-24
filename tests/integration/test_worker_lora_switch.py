@@ -230,3 +230,48 @@ async def test_multi_lora_different_strengths_never_share_batch_and_apply_exact_
     assert pipe.unload_calls == 1
     assert pipe.adapters == set()
 
+
+@pytest.mark.asyncio
+async def test_worker_loads_registered_lora_in_place_by_uuid_after_rename(
+    tmp_path, monkeypatch
+):
+    """A LoRA registered from an arbitrary directory (never copied into
+    settings.loras_dir) must load from its original directory by UUID key even
+    after its display name is renamed."""
+    import torch
+    from safetensors.torch import save_file
+    from backend.model_registry.lora_registry import LoraRegistry
+    from backend.model_registry.scanner import LORA_WEIGHTS_FILENAME
+
+    worker, _loader, entry_a, _entry_b = _make_worker(tmp_path, monkeypatch)
+
+    external_dir = tmp_path / "elsewhere" / "trained_run_42"
+    external_dir.mkdir(parents=True)
+    save_file(
+        {"lora_te_text_model.encoder.layers.0.lora_A.weight": torch.zeros(2, 2)},
+        str(external_dir / LORA_WEIGHTS_FILENAME),
+    )
+
+    lora_registry = LoraRegistry(tmp_path / "loras.json")
+    lora_entry = lora_registry.register(external_dir)
+    lora_registry.rename(lora_entry.key, "My Custom LoRA Name")
+    worker._lora_registry = lora_registry
+
+    loaded_dirs: list[tuple] = []
+
+    class _RecordingPipeline(_StrictLoRAPipeline):
+        def load_lora_weights(self, loras_dir, weight_name, adapter_name):
+            loaded_dirs.append((loras_dir, weight_name, adapter_name))
+            super().load_lora_weights(loras_dir, weight_name, adapter_name)
+
+    pipe = _RecordingPipeline("org/model-a")
+    monkeypatch.setattr(worker, "_apply_scheduler", lambda *a, **k: None)
+
+    with patch("diffusers.DiffusionPipeline.from_pretrained", return_value=pipe):
+        oom = await worker._run_batch([_lora_item(entry_a.key, lora_entry.key, 0.75)])
+
+    assert oom is False
+    assert loaded_dirs == [(external_dir.resolve(), LORA_WEIGHTS_FILENAME, "lora_adapter_0")]
+    assert pipe.last_set_adapters == (["lora_adapter_0"], [0.75])
+
+
