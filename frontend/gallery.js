@@ -35,8 +35,10 @@ function gallery() {
     thumbsPerRow: 3,
     _dragSrcIdx: null,
 
-    // ── Comparison mode ──────────────────────────────────────────────────
-    mode: 'browse',                 // 'browse' | 'compare'
+    // ── Comparison & global search modes ─────────────────────────────────
+    mode: 'browse',                 // 'browse' | 'compare' | 'search'
+    globalSearchQuery: '',
+    _globalSearchToken: 0,
     compareModelsPersisted: false,  // set by _restoreGalleryUiState; true iff a saved selection
                                     //   exists — switches §3.2-A (first entry) vs §3.2-B (later)
     compareRef: null,               // image_name of the reference image
@@ -310,7 +312,7 @@ function gallery() {
     // ── Comparison mode (COMPARISON_GALLERY_MODE.md §5.1) ─────────────────
 
     async toggleCompareMode() {
-      if (this.mode === 'browse') {
+      if (this.mode !== 'compare') {
         // Reference = displayed image, else the first loaded image of the board (§2.2).
         const ref = this.selectedImageName || this.images[0]?.image_name;
         if (!ref) return;
@@ -437,6 +439,77 @@ function gallery() {
       }
     },
 
+    // ── Global prompt search mode ────────────────────────────────────────
+
+    toggleGlobalSearchMode() {
+      if (this.mode === 'search') {
+        this.exitGlobalSearchMode();
+        return;
+      }
+      this.mode = 'search';
+      this._globalSearchToken += 1;
+      this.images = [];
+      this.offset = 0;
+      this.total = 0;
+      this.hasMore = false;
+      this.$nextTick(() => this.$refs.globalSearchInput?.focus());
+      if (this.globalSearchQuery.trim()) {
+        this.resetAndLoad();
+      }
+    },
+
+    exitGlobalSearchMode() {
+      if (this.mode !== 'search') return;
+      this.mode = 'browse';
+      this._globalSearchToken += 1;
+      this.resetAndLoad();
+    },
+
+    onGlobalSearchInput() {
+      this._globalSearchToken += 1;
+      if (!this.globalSearchQuery.trim()) {
+        this.images = [];
+        this.offset = 0;
+        this.total = 0;
+        this.hasMore = false;
+        this.loading = false;
+        return;
+      }
+      this.resetAndLoad();
+    },
+
+    async loadGlobalSearchPage() {
+      const q = this.globalSearchQuery.trim();
+      if (!q) {
+        this.hasMore = false;
+        return;
+      }
+      const token = this._globalSearchToken;
+      this.loading = true;
+      try {
+        const params = new URLSearchParams({
+          q,
+          offset: this.offset,
+          limit: this.limit,
+          sort_by: this.sortBy,
+          sort_dir: this.sortDir,
+        });
+        if (this.starredFirst) params.set('starred_first', 'true');
+        const resp = await fetch(`/api/v1/images/search?${params}`);
+        if (!resp.ok) throw new Error(resp.statusText);
+        const data = await resp.json();
+        if (token !== this._globalSearchToken || this.mode !== 'search') return;
+        const batch = data.items;
+        this.total = data.total;
+        this.images.push(...batch);
+        this.offset += batch.length;
+        this.hasMore = batch.length === this.limit;
+      } catch (e) {
+      } finally {
+        if (token === this._globalSearchToken) this.loading = false;
+      }
+    },
+
     // ── Gallery position navigation ──────────────────────────────────────
 
     // Load pages from offset 0 until imageName is found, then select it and
@@ -553,8 +626,9 @@ function gallery() {
 
     async loadMore() {
       if (this.loading || !this.hasMore || this._isNavigating) return;
-      // Compare mode has no board; it queries the compare endpoint instead (§5.1).
+      // Compare and global-search modes span all boards via dedicated endpoints.
       if (this.mode === 'compare') { await this.loadComparePage(); return; }
+      if (this.mode === 'search')  { await this.loadGlobalSearchPage(); return; }
       if (!this.selectedBoardId) return;
       this.loading = true;
       try {
@@ -613,7 +687,7 @@ function gallery() {
     },
 
     async prependImage(imageName) {
-      if (this.mode === 'compare') return;  // may not match the hash — WS branch reloads instead
+      if (this.mode !== 'browse') return;  // compare/search results are query-driven
       if (this.images.some(i => i.image_name === imageName)) return;
       try {
         const resp = await fetch(`/api/v1/images/i/${imageName}/metadata`);
@@ -639,6 +713,7 @@ function gallery() {
     setupArrowNav() {
       document.addEventListener('keydown', (e) => {
         if (['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName)) return;
+        if (e.altKey || e.metaKey || e.ctrlKey) return;
         if (!['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(e.key)) return;
         e.preventDefault();
 
@@ -677,7 +752,7 @@ function gallery() {
     // are not recorded (compare results span boards). Null is ignored, so the
     // "clear selection on board switch" flow can never wipe a restore point.
     _scheduleLastViewedSave(imageName) {
-      if (!imageName || this.mode === 'compare') return;
+      if (!imageName || this.mode !== 'browse') return;
       if (this._lastViewedSaveTimer) clearTimeout(this._lastViewedSaveTimer);
       this._lastViewedSaveTimer = setTimeout(async () => {
         this._lastViewedSaveTimer = null;
@@ -1125,7 +1200,7 @@ function gallery() {
           // The new image may not match the current identity hash — re-query
           // (debounced) instead of inserting (§2.8).
           this._debouncedCompareReload();
-        } else if (data.board_id === this.selectedBoardId &&
+        } else if (this.mode === 'browse' && data.board_id === this.selectedBoardId &&
             !this.images.some(i => i.image_name === data.image_name)) {
           this._insertImageInOrder(data);
           this.offset += 1;

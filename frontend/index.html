@@ -78,11 +78,11 @@
 
         <div class="row generate-row">
           <button class="btn-primary"
-                  @click="generate(false)"
+                  @click="generate()"
                   :disabled="isEnqueuing || !modelKey"
-                  :class="{'is-loading': isEnqueuing && !enqueuingPrepend}"
-                  title="Generate  ·  ⌘↩">
-            <span x-text="isEnqueuing && !enqueuingPrepend ? '· · ·' : '▶ Generate'"></span>
+                  :class="{'is-loading': isEnqueuing}"
+                  title="Generate at stated priority  ·  ⌘↩  (⌘⇧↩ for priority + 1)">
+            <span x-text="isEnqueuing ? '· · ·' : '▶ Generate'"></span>
           </button>
           <!-- Always visible; greyed out and unclickable when nothing is generating -->
           <button class="icon-btn sm danger"
@@ -90,19 +90,10 @@
                   :disabled="!isGenerating"
                   title="Cancel current generation">✕</button>
           <!-- pause/resume button is in the Queue view header -->
-          <!-- ⏫ Prepend = enqueue at the rank shown in the bound input
-               directly below (min 2 → always ahead of plain rank-1 work).
-               The plain Generate button always enqueues at rank 1. -->
-          <div class="prepend-stack">
-            <button class="icon-btn generate-priority" @click="generate(true)"
-                    :disabled="isEnqueuing"
-                    :class="{'is-loading': enqueuingPrepend}"
-                    title="Prepend — enqueue at the priority shown below (min 2)  ·  ⌘⇧↩">⏫</button>
-            <input class="prepend-priority" type="number" x-model.number="prependPriority"
-                   @change="prependPriority = _prependPriorityValue()"
-                   min="2" step="1"
-                   title="⏫ prepend priority: this generation's rank when enqueued with the button above (minimum 2)">
-          </div>
+          <input class="priority-input" type="number" x-model.number="priority"
+                 @change="priority = _priorityValue()"
+                 min="1" step="1"
+                 title="Queue priority (min 1; higher runs earlier)  ·  ⌘↩ uses this, ⌘⇧↩ uses +1">
           <span class="batch-hint-pill"
                 x-show="_totalGenCount() > 1"
                 x-text="`${_totalGenCount()} gens`"
@@ -520,20 +511,31 @@
     <!-- ── MIDDLE: Image ── -->
     <main id="image-panel">
 
-      <div id="adopt-bar" x-show="selectedImageMeta">
-        <span class="adopt-label">Adopt:</span>
-        <button class="adopt-btn" @click="adoptSettings('positive')" title="Positive · P">💬➕ Positive</button>
-        <button class="adopt-btn" @click="adoptSettings('negative')" title="Negative · N">💬➖ Negative</button>
-        <button class="adopt-btn" @click="adoptSettings('size')"   title="Size · D">⤢ Size</button>
-        <button class="adopt-btn" @click="adoptSettings('model')"  title="Model · M">🗄️ Model</button>
-        <button class="adopt-btn" @click="adoptSettings('seed')"   title="Seed · S">🌳 Seed</button>
-        <button class="adopt-btn" @click="adoptSettings('steps')"  title="Steps · R">🔢 Steps</button>
-        <button class="adopt-btn" @click="adoptSettings('loras')"  title="LoRAs · L">🧩 LoRAs</button>
-        <button class="adopt-btn" @click="adoptSettings('all')"    title="All · A">💥 All</button>
-        <button class="icon-btn star-btn" @click="toggleStar()"
-                :title="selectedImageMeta?.starred ? 'Unstar  ·  F' : 'Star  ·  F'">
-          <span x-text="selectedImageMeta?.starred ? '⭐' : '☆'"></span>
-        </button>
+      <div id="adopt-bar" x-show="selectedImageMeta || canGoBack() || canGoForward()">
+        <div class="history-nav">
+          <button class="icon-btn sm history-nav-btn" @click="goBack()"
+                  :disabled="!canGoBack()"
+                  title="Previous viewed image  ·  [  or  ⌥←">◀</button>
+          <button class="icon-btn sm history-nav-btn" @click="goForward()"
+                  :disabled="!canGoForward()"
+                  title="Next viewed image  ·  ]  or  ⌥→">▶</button>
+        </div>
+        <div class="adopt-actions" x-show="selectedImageMeta">
+          <span class="adopt-sep"></span>
+          <span class="adopt-label">Adopt:</span>
+          <button class="adopt-btn" @click="adoptSettings('positive')" title="Positive · P">💬➕ Positive</button>
+          <button class="adopt-btn" @click="adoptSettings('negative')" title="Negative · N">💬➖ Negative</button>
+          <button class="adopt-btn" @click="adoptSettings('size')"   title="Size · D">⤢ Size</button>
+          <button class="adopt-btn" @click="adoptSettings('model')"  title="Model · M">🗄️ Model</button>
+          <button class="adopt-btn" @click="adoptSettings('seed')"   title="Seed · S">🌳 Seed</button>
+          <button class="adopt-btn" @click="adoptSettings('steps')"  title="Steps · R">🔢 Steps</button>
+          <button class="adopt-btn" @click="adoptSettings('loras')"  title="LoRAs · L">🧩 LoRAs</button>
+          <button class="adopt-btn" @click="adoptSettings('all')"    title="All · A">💥 All</button>
+          <button class="icon-btn star-btn" @click="toggleStar()"
+                  :title="selectedImageMeta?.starred ? 'Unstar  ·  F' : 'Star  ·  F'">
+            <span x-text="selectedImageMeta?.starred ? '⭐' : '☆'"></span>
+          </button>
+        </div>
       </div>
 
       <div id="image-display">
@@ -754,6 +756,7 @@
               </div>
             </div>
             <span class="compare-mode-label" x-show="mode === 'compare'">Compare across models</span>
+            <span class="compare-mode-label" x-show="mode === 'search'">Global prompt search</span>
             <button class="icon-btn" title="New gallery" x-show="mode === 'browse'" @click="createGallery()">+</button>
             <div class="bookmark-dropdown" x-show="mode === 'browse'"
                  @click.outside="closeMenu()"
@@ -792,6 +795,9 @@
             </div>
             <button class="icon-btn" title="Gallery options"
                     @click="showOptions = !showOptions">⚙</button>
+            <button class="icon-btn" title="Global prompt search"
+                    :class="{active: mode==='search'}"
+                    @click="toggleGlobalSearchMode()">🔍</button>
             <button class="icon-btn" title="Compare across models"
                     :disabled="!selectedImageName && images.length === 0"
                     :class="{active: mode==='compare'}"
@@ -886,6 +892,22 @@
           <p class="compare-hint" x-text="loading ? 'Loading…' : `${total} matching images`"></p>
         </div>
 
+        <!-- ── Global prompt search config ── -->
+        <div class="compare-config global-search-config" x-show="mode === 'search'">
+          <div class="row">
+            <input type="text" x-ref="globalSearchInput" x-model="globalSearchQuery"
+                   placeholder="Search prompts across all galleries…"
+                   @input.debounce.300ms="onGlobalSearchInput()"
+                   @keydown.enter.prevent="onGlobalSearchInput()"
+                   @keydown.escape.stop="exitGlobalSearchMode()">
+            <button class="icon-btn sm" x-show="globalSearchQuery"
+                    @click="globalSearchQuery = ''; onGlobalSearchInput()"
+                    title="Clear search">✕</button>
+          </div>
+          <p class="compare-hint"
+             x-text="loading ? 'Searching…' : (globalSearchQuery.trim() ? `${total} matching images` : 'Enter a prompt to search all galleries')"></p>
+        </div>
+
         <!-- Selection action bar — appears when ≥2 images are selected -->
         <div class="selection-bar" x-show="selectedImageNames.length > 1" x-transition>
           <span x-text="`${selectedImageNames.length} selected`"></span>
@@ -916,6 +938,9 @@
                 <span class="bookmark-badge" x-show="img.bookmarked">🔖</span>
                 <span class="thumb-model-badge" x-show="mode === 'compare'"
                       :title="img.model_name" x-text="img.model_name"></span>
+                <span class="thumb-model-badge" x-show="mode === 'search' && img.board_name"
+                      :title="`${img.board_name}${img.model_name ? ' · ' + img.model_name : ''}`"
+                      x-text="img.board_name"></span>
                 <div class="thumb-actions">
                   <button class="thumb-action-btn danger"
                           @click.stop="deleteImage(img.image_name)"
@@ -934,7 +959,9 @@
           </div>
           <div id="gallery-sentinel"></div>
           <p x-show="loading" class="hint">Loading…</p>
-          <p x-show="!hasMore && images.length === 0" class="hint">No images yet.</p>
+          <p x-show="!hasMore && images.length === 0 && (mode !== 'search' || globalSearchQuery.trim())"
+             class="hint"
+             x-text="mode === 'search' ? 'No matching images.' : 'No images yet.'"></p>
         </div>
       </div>
 
@@ -1810,6 +1837,14 @@
                   </div>
                 </div>
                 <div class="model-discover-actions">
+                  <select class="quant-select"
+                          x-show="!isInstalled(c) && c.kind === 'lora'"
+                          x-model="c.base"
+                          title="Target model base for this LoRA">
+                    <template x-for="b in availableBases" :key="b.id">
+                      <option :value="b.id" x-text="b.label"></option>
+                    </template>
+                  </select>
                   <select class="quant-select"
                           x-show="!isInstalled(c) && c.kind !== 'lora' && baseCapabilities(c.base).quantization && !c.precision_locked"
                           @change="c.quantization = $event.target.value"

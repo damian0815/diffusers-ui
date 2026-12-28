@@ -138,6 +138,38 @@ async def compare_images(
     }
 
 
+@router.get("/search")
+async def search_images(
+    q: str = "",
+    offset: int = 0,
+    limit: int = 50,
+    sort_by: str = "request_serial_number",
+    sort_dir: str = "desc",
+    starred_first: bool = False,
+    session=Depends(get_session),
+):
+    """Global prompt search across all boards.
+
+    Response mirrors GET /api/v1/images/compare (paginated items carrying
+    board_id and board_name) so the gallery sidebar reuses the same grid.
+    """
+    service = GalleryService(session)
+    items, total = await service.search_images_by_prompt(
+        query_text=q,
+        offset=offset,
+        limit=limit,
+        sort_by=sort_by,
+        sort_dir=sort_dir,
+        starred_first=starred_first,
+    )
+    return {
+        "total": total,
+        "offset": offset,
+        "limit": limit,
+        "items": [_comparison_item_to_dict(r) for r in items],
+    }
+
+
 def _media_type_for(path: Path) -> str:
     """Map a stored image file's extension to a response MIME type."""
     if path.suffix.lower() in (".jpg", ".jpeg"):

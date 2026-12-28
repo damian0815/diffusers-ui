@@ -194,7 +194,7 @@ describe('LoRA block in index.html', () => {
 
     state().setupKeyboardShortcuts();                        // the real document handler
     const calls = [];
-    state().generate = (prepend) => calls.push(prepend);
+    state().generate = (priorityOffset) => calls.push(priorityOffset);
 
     num.focus();
     num.value = '0.7';                                       // dirty — no blur, no change
@@ -204,10 +204,10 @@ describe('LoRA block in index.html', () => {
       { key: 'Enter', metaKey: true, bubbles: true, cancelable: true }));
     await tick(30);
     expect(state().activeLoras[0].strength).toBeCloseTo(0.7); // committed before generate
-    expect(calls).toEqual([false]);                           // plain Cmd+Enter → no prepend
+    expect(calls).toEqual([0]);                               // plain Cmd+Enter → stated priority (+0)
 
     num.dispatchEvent(new window.KeyboardEvent('keydown',
       { key: 'Enter', metaKey: true, shiftKey: true, bubbles: true, cancelable: true }));
-    expect(calls).toEqual([false, true]);                     // Cmd+Shift+Enter → prepend
+    expect(calls).toEqual([0, 1]);                            // Cmd+Shift+Enter → stated priority + 1
   });
 });

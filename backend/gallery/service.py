@@ -287,6 +287,22 @@ class GalleryService:
         result = await self._session.execute(query)
         return result.scalar_one()
 
+    @staticmethod
+    def _image_order_clauses(sort_by: str, sort_dir: str, starred_first: bool) -> list:
+        """Build SQLAlchemy ORDER BY clauses shared by board listing and global search."""
+        # "gen_seq" kept as a legacy alias for clients that haven't migrated.
+        sort_column = {
+            "request_serial_number": ImageRecord.request_serial_number,
+            "gen_seq": ImageRecord.request_serial_number,
+            "created_at": ImageRecord.created_at,
+        }.get(sort_by, ImageRecord.request_serial_number)
+        order_col = (
+            sort_column.desc().nullslast()
+            if sort_dir == "desc"
+            else sort_column.asc().nullslast()
+        )
+        return [ImageRecord.starred.desc(), order_col] if starred_first else [order_col]
+
     async def list_images(
         self,
         board_id: str,
@@ -305,19 +321,11 @@ class GalleryService:
         gallery = await self.get_gallery(board_id)
         gallery_id = gallery.id if gallery else None
 
-        # "gen_seq" kept as a legacy alias for clients that haven't migrated.
-        sort_column = {
-            "request_serial_number": ImageRecord.request_serial_number,
-            "gen_seq": ImageRecord.request_serial_number,
-            "created_at": ImageRecord.created_at,
-        }.get(sort_by, ImageRecord.request_serial_number)
-
-        order_col = sort_column.desc().nullslast() if sort_dir == "desc" else sort_column.asc().nullslast()
-
-        if starred_first:
-            query = select(ImageRecord).options(selectinload(ImageRecord.tags)).order_by(ImageRecord.starred.desc(), order_col)
-        else:
-            query = select(ImageRecord).options(selectinload(ImageRecord.tags)).order_by(order_col)
+        query = (
+            select(ImageRecord)
+            .options(selectinload(ImageRecord.tags))
+            .order_by(*self._image_order_clauses(sort_by, sort_dir, starred_first))
+        )
 
         if gallery_id is not None:
             query = query.where(ImageRecord.gallery_id == gallery_id)
@@ -335,6 +343,44 @@ class GalleryService:
         query = query.offset(offset).limit(limit)
         result = await self._session.execute(query)
         return list(result.scalars().all())
+
+    async def search_images_by_prompt(
+        self,
+        query_text: str,
+        offset: int = 0,
+        limit: int = 50,
+        sort_by: str = "request_serial_number",
+        sort_dir: str = "desc",
+        starred_first: bool = False,
+    ) -> tuple[list[ImageRecord], int]:
+        """Case-insensitive substring search on ``prompt`` across ALL boards.
+
+        Eager-loads tags and gallery so the API can serialize ``board_id`` and
+        ``board_name`` on every item (matching compare-mode results).
+        """
+        q = (query_text or "").strip()
+        if not q:
+            return [], 0
+
+        pattern = f"%{q}%"
+        predicate = ImageRecord.prompt.ilike(pattern)
+
+        count_res = await self._session.execute(
+            select(func.count()).select_from(ImageRecord).where(predicate)
+        )
+        total = count_res.scalar_one()
+        if total == 0:
+            return [], 0
+
+        rows_res = await self._session.execute(
+            select(ImageRecord)
+            .options(selectinload(ImageRecord.tags), selectinload(ImageRecord.gallery))
+            .where(predicate)
+            .order_by(*self._image_order_clauses(sort_by, sort_dir, starred_first))
+            .offset(offset)
+            .limit(limit)
+        )
+        return list(rows_res.scalars().all()), total
 
     async def list_image_names(self, board_id: str) -> list[str]:
         gallery = await self.get_gallery(board_id)

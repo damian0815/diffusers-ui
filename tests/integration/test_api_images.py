@@ -79,3 +79,64 @@ async def test_media_type_matches_extension(client):
     resp = await client.get("/api/v1/images/i/new.jpg/full")
     assert resp.headers["content-type"] == "image/jpeg"
 
+
+async def _seed_image(board_id: str, image_name: str, **cols) -> None:
+    import backend.gallery.db as gallery_db
+    from backend.gallery.models import Gallery, ImageRecord
+
+    async with gallery_db.AsyncSessionLocal() as session:
+        gallery_id = (
+            await session.execute(
+                Gallery.__table__.select().where(Gallery.board_id == board_id)
+            )
+        ).first().id
+        session.add(ImageRecord(image_name=image_name, gallery_id=gallery_id, **cols))
+        await session.commit()
+
+
+@pytest.mark.asyncio
+async def test_global_prompt_search_spans_boards_and_returns_board_metadata(client):
+    """GET /api/v1/images/search searches prompts across all boards and includes board_id/board_name."""
+    b1 = await create_board(client, "Landscapes")
+    b2 = await create_board(client, "Portraits")
+    await _seed_image(b1, "sun1.png", prompt="Golden sunset over ocean", negative_prompt="blur",
+                      request_serial_number=10, model_name="Model A")
+    await _seed_image(b2, "sun2.png", prompt="Portrait in SUNSET light", negative_prompt="",
+                      request_serial_number=20, model_name="Model B", starred=True)
+    await _seed_image(b1, "neg_only.png", prompt="Snowy mountain", negative_prompt="sunset",
+                      request_serial_number=30, model_name="Model A")
+
+    resp = await client.get("/api/v1/images/search?q=sunset")
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["total"] == 2
+    assert [i["image_name"] for i in data["items"]] == ["sun2.png", "sun1.png"]
+    assert data["items"][0]["board_id"] == b2
+    assert data["items"][0]["board_name"] == "Portraits"
+    assert data["items"][1]["board_id"] == b1
+    assert data["items"][1]["board_name"] == "Landscapes"
+
+
+@pytest.mark.asyncio
+async def test_global_prompt_search_blank_and_pagination(client):
+    """Blank query returns empty; offset/limit paginate matching results."""
+    b1 = await create_board(client, "Alpha")
+    await _seed_image(b1, "c1.png", prompt="tabby cat", request_serial_number=1)
+    await _seed_image(b1, "c2.png", prompt="black cat", request_serial_number=2)
+    await _seed_image(b1, "c3.png", prompt="calico cat", request_serial_number=3)
+
+    blank = await client.get("/api/v1/images/search?q=%20%20")
+    assert blank.status_code == 200
+    assert blank.json() == {"total": 0, "offset": 0, "limit": 50, "items": []}
+
+    page1 = await client.get("/api/v1/images/search?q=cat&offset=0&limit=2")
+    assert page1.status_code == 200
+    assert page1.json()["total"] == 3
+    assert [i["image_name"] for i in page1.json()["items"]] == ["c3.png", "c2.png"]
+
+    page2 = await client.get("/api/v1/images/search?q=cat&offset=2&limit=2")
+    assert page2.status_code == 200
+    assert page2.json()["total"] == 3
+    assert [i["image_name"] for i in page2.json()["items"]] == ["c1.png"]
+
+

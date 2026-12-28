@@ -448,38 +448,16 @@ input.lora-strength-value {
   border-color: var(--border);
 }
 
-.generate-priority { padding: 6px 10px; font-size: 15px; }
-/* Same shimmer treatment as .btn-primary.is-loading, for the prepend button */
-.generate-priority.is-loading {
-  background: linear-gradient(90deg,
-    var(--accent-dim) 0%, #818cf8 35%, var(--accent-hi) 50%, #818cf8 65%, var(--accent-dim) 100%);
-  background-size: 300% 100%;
-  animation: btn-shimmer 1.4s linear infinite;
-  cursor: wait;
-  color: #fff;
-}
-
-/* Fixed-size action buttons so the row doesn't reflow when state changes
+/* Fixed-size action controls so the row doesn't reflow when state changes
    (placed after .icon-btn.sm so the padding/width overrides win) */
-.generate-row > .btn-primary { flex: 0 0 140px; }
-.generate-row > .icon-btn    { width: 38px; padding: 6px 0; }
-
-/* ⏫ prepend button with its bound priority-rank input stacked below it.
-   The input value is the rank the ⏫ enqueue uses (min 2; see
-   app._prependPriorityValue). */
-.prepend-stack {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 4px;
+.generate-row > .btn-primary    { flex: 0 0 140px; }
+.generate-row > .icon-btn       { width: 38px; padding: 6px 0; }
+.generate-row > .priority-input {
   flex: 0 0 38px;
-}
-.prepend-stack .generate-priority { width: 38px; padding: 6px 0; }
-.prepend-priority {
   width: 38px;
-  padding: 2px 0;
+  padding: 4px 0;
   text-align: center;
-  font-size: 12px;
+  font-size: 13px;
 }
 .ar-select-row { display: flex; gap: 6px; align-items: center; }
 .ar-select { flex: 1; min-width: 0; font-size: 12px; padding: 5px 26px 5px 8px; color: var(--text-2); }
@@ -581,6 +559,24 @@ input.lora-strength-value {
   border-bottom: 1px solid var(--border);
   flex-wrap: wrap;
   flex-shrink: 0;
+}
+.history-nav {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+.history-nav-btn { font-size: 11px; padding: 3px 6px; }
+.adopt-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+.adopt-sep {
+  width: 1px;
+  height: 16px;
+  background: var(--border);
+  margin: 0 4px;
 }
 .adopt-label {
   font-size: 10px; font-weight: 600;

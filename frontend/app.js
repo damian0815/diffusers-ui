@@ -3,7 +3,7 @@
 const UI_STATE_KEY = 'diffusers-ui:app-state';
 const UI_STATE_SCALARS = [
   'prompt', 'negativePrompt', 'seed', 'width', 'height', 'steps', 'cfg',
-  'cfgRescale', 'sampler', 'predictionType', 'batchCount', 'prependPriority',
+  'cfgRescale', 'sampler', 'predictionType', 'batchCount', 'priority',
   'nullConditioning', 'nagScale', 'autoSelectLatest',
   'showPreview', 'showInfoOverlay', 'lockAspectRatio', 'selectedAspectRatio',
   'sourceStrength', 'activeTab', 'localScanPath', 'modelKey', 'targetBoardId',
@@ -58,7 +58,7 @@ function app() {
     nagScale: 3.0,
     nagTau: 2.5,
     nagAlpha: 0.25,
-    prependPriority: 2,         // rank sent by the ⏫ prepend button (min 2; higher = earlier)
+    priority: 1,                // queue rank sent by Generate / ⌘↩ (min 1; ⌘⇧↩ adds 1)
     targetBoardId: null,
     _galleries: [],
 
@@ -74,6 +74,8 @@ function app() {
     availableBases: getBaseSpecs(),
     selectedImageName: null,
     selectedImageMeta: null,
+    _viewHistory: [],           // ordered list of viewed image_names (back/forward nav)
+    _viewHistoryIdx: -1,        // index of current image in _viewHistory
     displaySrc: null,
     imageLoading: false,
     previewProgress: 0,
@@ -89,7 +91,6 @@ function app() {
     vramTotal: 0,              // total device memory (bytes)
     imagesPerSec: 0,           // rolling-window avg images/sec over last 20 gens
     isEnqueuing: false,        // true during the enqueue network request
-    enqueuingPrepend: false,   // true when the in-flight enqueue is a prepend (juice on the prepend button)
     _previewDataUrl: null,     // latest live-preview data URL (null = no current frame)
     _currentDisplayName: null, // image_name currently shown (null when showing preview/nothing)
     _galleryFirstImage: null,  // first image_name in the current gallery (null = empty gallery)
@@ -321,6 +322,8 @@ function app() {
           this.isPaused = true;
         } else if (event === 'worker_resumed') {
           this.isPaused = false;
+        } else if (event === 'image_deleted') {
+          this._removeFromViewHistory(data.image_name);
         }
       });
 
@@ -416,7 +419,7 @@ function app() {
       }
 
       this.batchCount = Math.max(1, parseInt(this.batchCount) || 1);
-      this.prependPriority = this._prependPriorityValue();
+      this.priority = this._priorityValue();
       if (typeof saved.aspectRatioValue === 'number' && Number.isFinite(saved.aspectRatioValue) && saved.aspectRatioValue > 0) {
         this._aspectRatioValue = saved.aspectRatioValue;
       } else {
@@ -431,7 +434,7 @@ function app() {
         width: this.width, height: this.height, steps: this.steps, cfg: this.cfg,
         cfgRescale: this.cfgRescale, sampler: this.sampler,
         predictionType: this.predictionType, batchCount: this.batchCount,
-        prependPriority: this.prependPriority, nullConditioning: this.nullConditioning,
+        priority: this.priority, nullConditioning: this.nullConditioning,
         nagScale: this.nagScale,
         autoSelectLatest: this.autoSelectLatest, showPreview: this.showPreview,
         showInfoOverlay: this.showInfoOverlay, lockAspectRatio: this.lockAspectRatio,
@@ -585,9 +588,9 @@ function app() {
       return text;
     },
 
-    // Enqueue the current settings. `prepend` (the ⏫ button / shift+Enter)
-    // enqueues at the bound prepend rank (min 2); plain Generate is rank 1.
-    async generate(prepend = false) {
+    // Enqueue the current settings at the stated priority plus `priorityOffset`
+    // (0 for Generate / ⌘↩, 1 for ⌘⇧↩).
+    async generate(priorityOffset = 0) {
       if (this._editingDim) this._commitDimension(this._editingDim);
       this.snapResolution();
       if (!this.modelKey) { this._setError('Please select a model first.'); return; }
@@ -596,7 +599,6 @@ function app() {
       if (this.isEnqueuing) return;
 
       this.isEnqueuing = true;
-      this.enqueuingPrepend = prepend;
 
       // Expand {a|b|c} brace syntax into prompt variants. The negative prompt
       // expands independently; the cartesian product of both is enqueued.
@@ -616,7 +618,7 @@ function app() {
             const resp = await fetch('/api/v1/queue/default/enqueue_batch', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify(this._buildEnqueueBody(prepend, variant, negVariant)),
+              body: JSON.stringify(this._buildEnqueueBody(priorityOffset, variant, negVariant)),
             });
             if (!resp.ok) throw new Error(await this._responseError(resp));
             const data = await resp.json();
@@ -638,7 +640,6 @@ function app() {
         this._setError(`Generation failed: ${err.message}`);
       } finally {
         this.isEnqueuing = false;
-        this.enqueuingPrepend = false;
       }
     },
 
@@ -665,11 +666,10 @@ function app() {
            * this.batchCount;
     },
 
-    // Build the enqueue_batch request body.  `prepend` selects the rank the
-    // ⏫ button uses (its bound input, min 2); the plain Generate button
-    // always enqueues at rank 1.  Ordering is driven by `batch.priority` —
-    // there is no separate prepend flag in the API anymore.
-    _buildEnqueueBody(prepend, promptOverride = null, negOverride = null) {
+    // Build the enqueue_batch request body. Ordering is driven by
+    // `batch.priority`: the stated priority plus `priorityOffset` (0 for
+    // Generate / ⌘↩, 1 for ⌘⇧↩).
+    _buildEnqueueBody(priorityOffset = 0, promptOverride = null, negOverride = null) {
       const batch = {
         prompt: promptOverride ?? this.prompt,
         negative_prompt: negOverride ?? this.negativePrompt,
@@ -687,7 +687,7 @@ function app() {
         model_key: this.modelKey,
         board_id: this.targetBoardId || this._currentBoardId,
         count: this.batchCount,
-        priority: prepend ? this._prependPriorityValue() : 1,
+        priority: this._priorityValue() + (Number(priorityOffset) || 0),
       };
       if (this.sourceImage) {
         batch.init_image = this.sourceImage.name;
@@ -718,11 +718,10 @@ function app() {
       return { batch };
     },
 
-    // The rank behind the ⏫ button: an integer, never lower than 2 so a
-    // prepend always outranks plain (rank 1) work.
-    _prependPriorityValue() {
-      const n = parseInt(this.prependPriority, 10);
-      return Number.isFinite(n) ? Math.max(2, n) : 2;
+    // The stated queue rank: an integer >= 1 (higher runs earlier).
+    _priorityValue() {
+      const n = parseInt(this.priority, 10);
+      return Number.isFinite(n) ? Math.max(1, n) : 1;
     },
 
     async _pollItem(itemId) {
@@ -742,6 +741,7 @@ function app() {
     _onItemCompleted(itemId, imageName) {
       if (this.autoSelectLatest && imageName) {
         this.selectedImageName = imageName;
+        this._recordViewHistory(imageName);
         this._loadImageMeta(imageName);
       }
       this._onItemFinished(itemId);
@@ -1383,15 +1383,90 @@ function app() {
     },
 
     selectImageFromEvent(event) {
-      const { imageName } = event.detail;
+      const { imageName, fromHistory } = event.detail;
       this.selectedImageName = imageName || null;
       if (imageName) {
+        if (!fromHistory) this._recordViewHistory(imageName);
         this._loadImageMeta(imageName);
       } else {
         this.selectedImageMeta = null;
         this.imageLoading = false;
       }
       this._refreshDisplay();
+    },
+
+    // ----------------------------------------------------------------
+    // Image view history (forward / backward navigation)
+    // ----------------------------------------------------------------
+
+    canGoBack() {
+      return this._viewHistoryIdx > 0;
+    },
+
+    canGoForward() {
+      return this._viewHistoryIdx >= 0 && this._viewHistoryIdx < this._viewHistory.length - 1;
+    },
+
+    goBack() {
+      this._navigateHistory(-1);
+    },
+
+    goForward() {
+      this._navigateHistory(1);
+    },
+
+    _navigateHistory(delta) {
+      const nextIdx = this._viewHistoryIdx + delta;
+      if (nextIdx < 0 || nextIdx >= this._viewHistory.length) return;
+      this._viewHistoryIdx = nextIdx;
+      const imageName = this._viewHistory[nextIdx];
+      this.selectedImageName = imageName;
+      this._loadImageMeta(imageName);
+      this._refreshDisplay();
+      window.dispatchEvent(new CustomEvent('select-image', {
+        detail: { imageName, fromHistory: true },
+      }));
+    },
+
+    _recordViewHistory(imageName) {
+      if (!imageName) return;
+      if (this._viewHistoryIdx >= 0 && this._viewHistory[this._viewHistoryIdx] === imageName) {
+        return;
+      }
+      const next = this._viewHistory.slice(0, this._viewHistoryIdx + 1);
+      next.push(imageName);
+      const MAX_HISTORY = 200;
+      if (next.length > MAX_HISTORY) {
+        next.splice(0, next.length - MAX_HISTORY);
+      }
+      this._viewHistory = next;
+      this._viewHistoryIdx = next.length - 1;
+    },
+
+    _removeFromViewHistory(imageName) {
+      if (!imageName || this._viewHistory.length === 0) return;
+      const next = [];
+      let nextIdx = -1;
+      for (let i = 0; i < this._viewHistory.length; i++) {
+        const name = this._viewHistory[i];
+        if (name === imageName) {
+          if (i <= this._viewHistoryIdx && next.length > 0) {
+            nextIdx = next.length - 1;
+          }
+          continue;
+        }
+        if (next.length > 0 && next[next.length - 1] === name) {
+          if (i === this._viewHistoryIdx) nextIdx = next.length - 1;
+          continue;
+        }
+        next.push(name);
+        if (i === this._viewHistoryIdx) nextIdx = next.length - 1;
+      }
+      if (nextIdx === -1 && next.length > 0 && this._viewHistoryIdx >= 0) {
+        nextIdx = 0;
+      }
+      this._viewHistory = next;
+      this._viewHistoryIdx = nextIdx;
     },
 
     // ----------------------------------------------------------------
@@ -1425,6 +1500,7 @@ function app() {
 
     _loadAndShowImage(imageName) {
       this._currentDisplayName = imageName;
+      if (this._viewHistory.length === 0) this._recordViewHistory(imageName);
       this.imageLoading = true;
       // Show thumbnail immediately for responsive feel
       this.displaySrc = `/api/v1/images/i/${imageName}/thumbnail`;
@@ -2035,6 +2111,7 @@ function app() {
     async installLoraCandidate(candidate) {
       try {
         const body = { source: candidate.source, name: candidate.name };
+        if (candidate.base) body.base = candidate.base;
         const resp = await fetch('/api/v1/loras/install', {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(body),
@@ -2801,14 +2878,21 @@ function app() {
         if (meta && e.key === 'Enter') {
           e.preventDefault();
           this._commitFocusedLoraStrength();
-          this.generate(e.shiftKey);
+          this.generate(e.shiftKey ? 1 : 0);
           return;
+        }
+
+        if (!isTyping && e.altKey && !meta && !e.shiftKey) {
+          if (e.key === 'ArrowLeft')  { e.preventDefault(); this.goBack();    return; }
+          if (e.key === 'ArrowRight') { e.preventDefault(); this.goForward(); return; }
         }
 
         if (!isTyping && !meta && !e.altKey && e.key === '*') { e.preventDefault(); this.toggleStar(); return; }
 
         if (!isTyping && !meta && !e.altKey && !e.shiftKey) {
           switch (e.key.toUpperCase()) {
+            case '[': e.preventDefault(); this.goBack();               break;
+            case ']': e.preventDefault(); this.goForward();            break;
             case '1': e.preventDefault(); this.activeTab = 'generate'; break;
             case '2': e.preventDefault(); this.activeTab = 'queue';    break;
             case '3': e.preventDefault(); this.activeTab = 'errors';   break;
