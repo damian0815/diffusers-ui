@@ -201,4 +201,42 @@ describe('global prompt search integration (real index.html gallery sidebar)', (
     await tick(30);
     expect(data.mode).toBe('browse');
   });
+
+  it('renders all 4 sidebar tabs and displays deduplicated newest-first history in the History tab', async () => {
+    globalThis.fetch = vi.fn(async () => ({
+      ok: true,
+      json: async () => ({ total: 0, offset: 0, limit: 50, items: [] }),
+    }));
+
+    await mount();
+    const data = window.Alpine.$data(hostEl);
+
+    const tabLabels = [...hostEl.querySelectorAll('#gallery-tabs .gallery-tab-btn')]
+      .map(b => b.textContent.trim());
+    expect(tabLabels).toEqual(['Gallery', 'Search', 'History', 'Compare']);
+
+    // Populate view history with a repeat of a.png (most recent)
+    data.historyNames = ['a.png', 'b.png', 'c.png', 'a.png'];
+
+    const historyTab = hostEl.querySelector('button[title="Recently viewed images"]');
+    historyTab.click();
+    await tick(30);
+
+    expect(data.mode).toBe('history');
+    expect(historyTab.classList.contains('active')).toBe(true);
+    expect(data.images.map(i => i.image_name)).toEqual(['a.png', 'c.png', 'b.png']);
+    expect(hostEl.querySelectorAll('.thumb-wrapper')).toHaveLength(3);
+
+    // Clear button dispatches clear-view-history
+    const cleared = vi.fn();
+    window.addEventListener('clear-view-history', cleared, { once: true });
+    hostEl.querySelector('.history-config .link-btn').click();
+    await tick(20);
+    expect(cleared).toHaveBeenCalledTimes(1);
+
+    // Switching back to Gallery tab restores browse mode
+    hostEl.querySelector('button[title="Browse gallery"]').click();
+    await tick(30);
+    expect(data.mode).toBe('browse');
+  });
 });

@@ -1,6 +1,7 @@
 /* frontend/gallery.js — Gallery panel Alpine.js component */
 
 const GALLERY_STATE_KEY = 'diffusers-ui:gallery-state';
+const GALLERY_VIEW_HISTORY_KEY = 'diffusers-ui:view-history';
 
 // The seven "Match by" checkboxes of comparison mode (COMPARISON_GALLERY_MODE.md §3.4).
 // `id` doubles as the canonical API field name; `model` maps to model_key server-side.
@@ -35,10 +36,12 @@ function gallery() {
     thumbsPerRow: 3,
     _dragSrcIdx: null,
 
-    // ── Comparison & global search modes ─────────────────────────────────
-    mode: 'browse',                 // 'browse' | 'compare' | 'search'
+    // ── Sidebar modes ('browse' | 'search' | 'history' | 'compare') ──────
+    mode: 'browse',
     globalSearchQuery: '',
     _globalSearchToken: 0,
+    historyNames: [],               // raw chronological view history from app()
+    _historyMetaCache: {},          // image_name → lightweight metadata seen in session
     compareModelsPersisted: false,  // set by _restoreGalleryUiState; true iff a saved selection
                                     //   exists — switches §3.2-A (first entry) vs §3.2-B (later)
     compareRef: null,               // image_name of the reference image
@@ -143,6 +146,12 @@ function gallery() {
       // Receive models list from app component
       window.addEventListener('receive-models-list', (e) => {
         this.availableModels = e.detail.models;
+      });
+
+      // Keep the History tab in sync with app()'s view history
+      window.addEventListener('view-history-updated', (e) => {
+        this.historyNames = Array.isArray(e.detail?.items) ? e.detail.items : [];
+        if (this.mode === 'history') this._renderHistoryGrid();
       });
 
       // Close context menu on any outside click; Escape closes both menu + modal
@@ -276,6 +285,10 @@ function gallery() {
         if (typeof groups.matchOpen === 'boolean')  this.compareConfig.matchOpen = groups.matchOpen;
         if (typeof groups.modelsOpen === 'boolean') this.compareConfig.modelsOpen = groups.modelsOpen;
       }
+      const savedHistory = Persist.get(GALLERY_VIEW_HISTORY_KEY, null);
+      if (savedHistory && Array.isArray(savedHistory.items)) {
+        this.historyNames = savedHistory.items.filter(n => typeof n === 'string' && n.length > 0);
+      }
     },
 
     _persistGalleryUiState(flush = false) {
@@ -309,10 +322,11 @@ function gallery() {
       this._lastClickIdx = null;
     },
 
-    // ── Comparison mode (COMPARISON_GALLERY_MODE.md §5.1) ─────────────────
+    // ── Sidebar tab switching ────────────────────────────────────────────
 
-    async toggleCompareMode() {
-      if (this.mode !== 'compare') {
+    async setMode(nextMode) {
+      if (nextMode === this.mode) return;
+      if (nextMode === 'compare') {
         // Reference = displayed image, else the first loaded image of the board (§2.2).
         const ref = this.selectedImageName || this.images[0]?.image_name;
         if (!ref) return;
@@ -326,10 +340,37 @@ function gallery() {
         // Persist so the updated selection/known-keys land even if the user
         // touches no checkbox before exiting.
         this._persistGalleryUiState();
-      } else {
-        this.mode = 'browse';
-        this.resetAndLoad();  // browse fetch path unchanged (§2.7)
+        return;
       }
+      if (nextMode === 'search') {
+        this.mode = 'search';
+        this._globalSearchToken += 1;
+        this.images = [];
+        this.offset = 0;
+        this.total = 0;
+        this.hasMore = false;
+        this.$nextTick(() => this.$refs.globalSearchInput?.focus());
+        if (this.globalSearchQuery.trim()) {
+          this.resetAndLoad();
+        }
+        return;
+      }
+      if (nextMode === 'history') {
+        this.mode = 'history';
+        this._globalSearchToken += 1;
+        this._renderHistoryGrid();
+        return;
+      }
+      // Default: 'browse'
+      this.mode = 'browse';
+      this._globalSearchToken += 1;
+      this.resetAndLoad();
+    },
+
+    // ── Comparison mode (COMPARISON_GALLERY_MODE.md §5.1) ─────────────────
+
+    async toggleCompareMode() {
+      await this.setMode(this.mode === 'compare' ? 'browse' : 'compare');
     },
 
     async _loadComparisonModels() {
@@ -422,6 +463,7 @@ function gallery() {
         if (!resp.ok) throw new Error(resp.statusText);
         const data = await resp.json();
         const batch = data.items;
+        this._cacheImageMeta(batch);
         this.total = data.total;
         this.images.push(...batch);
         this.offset += batch.length;
@@ -442,27 +484,42 @@ function gallery() {
     // ── Global prompt search mode ────────────────────────────────────────
 
     toggleGlobalSearchMode() {
-      if (this.mode === 'search') {
-        this.exitGlobalSearchMode();
-        return;
-      }
-      this.mode = 'search';
-      this._globalSearchToken += 1;
-      this.images = [];
-      this.offset = 0;
-      this.total = 0;
-      this.hasMore = false;
-      this.$nextTick(() => this.$refs.globalSearchInput?.focus());
-      if (this.globalSearchQuery.trim()) {
-        this.resetAndLoad();
-      }
+      this.setMode(this.mode === 'search' ? 'browse' : 'search');
     },
 
     exitGlobalSearchMode() {
       if (this.mode !== 'search') return;
-      this.mode = 'browse';
-      this._globalSearchToken += 1;
-      this.resetAndLoad();
+      this.setMode('browse');
+    },
+
+    // ── Recently viewed history mode ─────────────────────────────────────
+
+    _cacheImageMeta(items) {
+      for (const img of items || []) {
+        if (img?.image_name) this._historyMetaCache[img.image_name] = img;
+      }
+    },
+
+    _renderHistoryGrid() {
+      // Deduplicate newest-first so each thumbnail has a unique Alpine :key.
+      const seen = new Set();
+      const rows = [];
+      for (let i = this.historyNames.length - 1; i >= 0; i--) {
+        const name = this.historyNames[i];
+        if (!name || seen.has(name)) continue;
+        seen.add(name);
+        const cached = this._historyMetaCache[name];
+        rows.push(cached ? { ...cached } : { image_name: name, prompt: '', starred: false, bookmarked: false });
+      }
+      this.images = rows;
+      this.total = rows.length;
+      this.offset = rows.length;
+      this.hasMore = false;
+      this.loading = false;
+    },
+
+    clearHistory() {
+      window.dispatchEvent(new CustomEvent('clear-view-history'));
     },
 
     onGlobalSearchInput() {
@@ -500,6 +557,7 @@ function gallery() {
         const data = await resp.json();
         if (token !== this._globalSearchToken || this.mode !== 'search') return;
         const batch = data.items;
+        this._cacheImageMeta(batch);
         this.total = data.total;
         this.images.push(...batch);
         this.offset += batch.length;
@@ -626,9 +684,10 @@ function gallery() {
 
     async loadMore() {
       if (this.loading || !this.hasMore || this._isNavigating) return;
-      // Compare and global-search modes span all boards via dedicated endpoints.
+      // Non-browse modes use their own data sources.
       if (this.mode === 'compare') { await this.loadComparePage(); return; }
       if (this.mode === 'search')  { await this.loadGlobalSearchPage(); return; }
+      if (this.mode === 'history') { this._renderHistoryGrid(); return; }
       if (!this.selectedBoardId) return;
       this.loading = true;
       try {
@@ -643,6 +702,7 @@ function gallery() {
         if (!resp.ok) throw new Error(resp.statusText);
         const data = await resp.json();
         const batch = data.items;
+        this._cacheImageMeta(batch);
         this.total = data.total;
         this.images.push(...batch);
         this.offset += batch.length;

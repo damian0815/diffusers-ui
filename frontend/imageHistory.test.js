@@ -104,6 +104,29 @@ describe('image view history unit tests', () => {
     expect(c._viewHistory).toEqual(['a.png']);
     expect(c._viewHistoryIdx).toBe(0);
   });
+
+  it('persists view history to localStorage, restores it across reloads, and clears it', () => {
+    c.selectImageFromEvent({ detail: { imageName: 'a.png' } });
+    c.selectImageFromEvent({ detail: { imageName: 'b.png' } });
+    c.goBack(); // index 0
+    c._persistViewHistory(true);
+
+    const c2 = window.app();
+    c2._restoreUiState();
+    expect(c2._viewHistory).toEqual(['a.png', 'b.png']);
+    expect(c2._viewHistoryIdx).toBe(0);
+    expect(c2.canGoBack()).toBe(false);
+    expect(c2.canGoForward()).toBe(true);
+
+    c2.clearViewHistory();
+    expect(c2._viewHistory).toEqual([]);
+    expect(c2._viewHistoryIdx).toBe(-1);
+
+    const c3 = window.app();
+    c3._restoreUiState();
+    expect(c3._viewHistory).toEqual([]);
+    expect(c3._viewHistoryIdx).toBe(-1);
+  });
 });
 
 const tick = (ms = 30) => new Promise(r => setTimeout(r, ms));

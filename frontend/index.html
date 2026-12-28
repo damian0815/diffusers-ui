@@ -721,9 +721,49 @@
       </div>
 
       <div class="panel-inner">
-        <div id="gallery-header">
-          <div class="row">
-            <div id="board-select" class="board-dropdown" x-show="mode === 'browse'"
+        <div id="gallery-tabs">
+          <button type="button" class="gallery-tab-btn" :class="{active: mode === 'browse'}"
+                  @click="setMode('browse')" title="Browse gallery">Gallery</button>
+          <button type="button" class="gallery-tab-btn" :class="{active: mode === 'search'}"
+                  @click="setMode('search')" title="Global prompt search">Search</button>
+          <button type="button" class="gallery-tab-btn" :class="{active: mode === 'history'}"
+                  @click="setMode('history')" title="Recently viewed images">History</button>
+          <button type="button" class="gallery-tab-btn" :class="{active: mode === 'compare'}"
+                  :disabled="mode !== 'compare' && !selectedImageName && images.length === 0"
+                  @click="setMode('compare')" title="Compare across models">Compare</button>
+          <button type="button" class="gallery-tab-icon" title="Gallery options"
+                  :class="{active: showOptions}"
+                  @click="showOptions = !showOptions">⚙</button>
+          <button type="button" class="tab-collapse-btn" onclick="Layout.toggleRight()" title="Collapse gallery  ·  G">◀</button>
+
+          <!-- Gallery options popup -->
+          <div class="gallery-options-popup" x-show="showOptions"
+               @click.outside="showOptions = false" x-transition>
+            <div class="option-row">
+              <span class="option-label">Sort</span>
+              <button :class="{active: sortBy === 'request_serial_number'}"
+                      @click="sortBy='request_serial_number'; resetAndLoad(); showOptions=false">Submission</button>
+              <button :class="{active: sortBy === 'created_at'}"
+                      @click="sortBy='created_at'; resetAndLoad(); showOptions=false">Gen</button>
+            </div>
+            <div class="option-row">
+              <label class="checkbox-label" style="margin:0">
+                <input type="checkbox" x-model="starredFirst"
+                       @change="resetAndLoad()"> Starred first
+              </label>
+            </div>
+            <div class="option-row">
+              <span class="option-label">Cols</span>
+              <button class="icon-btn sm" @click="thumbsPerRow = Math.max(1, thumbsPerRow - 1)">−</button>
+              <span class="cols-value" x-text="thumbsPerRow"></span>
+              <button class="icon-btn sm" @click="thumbsPerRow = Math.min(8, thumbsPerRow + 1)">+</button>
+            </div>
+          </div>
+        </div>
+
+        <div id="gallery-header" x-show="mode === 'browse' || (total > 0 && mode !== 'history')">
+          <div class="row" x-show="mode === 'browse'">
+            <div id="board-select" class="board-dropdown"
                  @click.outside="closeMenu()"
                  x-data="boardDropdown({
                    items: () => galleries,
@@ -755,10 +795,8 @@
                 <p class="board-dropdown-empty" x-show="visibleOptions().length === 0">No matching galleries</p>
               </div>
             </div>
-            <span class="compare-mode-label" x-show="mode === 'compare'">Compare across models</span>
-            <span class="compare-mode-label" x-show="mode === 'search'">Global prompt search</span>
-            <button class="icon-btn" title="New gallery" x-show="mode === 'browse'" @click="createGallery()">+</button>
-            <div class="bookmark-dropdown" x-show="mode === 'browse'"
+            <button class="icon-btn" title="New gallery" @click="createGallery()">+</button>
+            <div class="bookmark-dropdown"
                  @click.outside="closeMenu()"
                  x-data="boardDropdown({
                    items: () => bookmarkRows(),
@@ -793,16 +831,6 @@
                    x-text="filter ? 'No matching bookmarks' : 'No bookmarks yet'"></p>
               </div>
             </div>
-            <button class="icon-btn" title="Gallery options"
-                    @click="showOptions = !showOptions">⚙</button>
-            <button class="icon-btn" title="Global prompt search"
-                    :class="{active: mode==='search'}"
-                    @click="toggleGlobalSearchMode()">🔍</button>
-            <button class="icon-btn" title="Compare across models"
-                    :disabled="!selectedImageName && images.length === 0"
-                    :class="{active: mode==='compare'}"
-                    @click="toggleCompareMode()">⇄</button>
-            <button class="icon-btn" onclick="Layout.toggleRight()" title="Collapse gallery  ·  G">◀</button>
           </div>
 
           <div class="row" style="margin-top:6px" x-show="mode === 'browse'">
@@ -811,31 +839,7 @@
             <span class="gallery-total" x-show="total > 0" x-text="`${total} images`"></span>
           </div>
 
-          <!-- Gallery options popup -->
-          <div class="gallery-options-popup" x-show="showOptions"
-               @click.outside="showOptions = false" x-transition>
-            <div class="option-row">
-              <span class="option-label">Sort</span>
-              <button :class="{active: sortBy === 'request_serial_number'}"
-                      @click="sortBy='request_serial_number'; resetAndLoad(); showOptions=false">Submission</button>
-              <button :class="{active: sortBy === 'created_at'}"
-                      @click="sortBy='created_at'; resetAndLoad(); showOptions=false">Gen</button>
-            </div>
-            <div class="option-row">
-              <label class="checkbox-label" style="margin:0">
-                <input type="checkbox" x-model="starredFirst"
-                       @change="resetAndLoad()"> Starred first
-              </label>
-            </div>
-            <div class="option-row">
-              <span class="option-label">Cols</span>
-              <button class="icon-btn sm" @click="thumbsPerRow = Math.max(1, thumbsPerRow - 1)">−</button>
-              <span class="cols-value" x-text="thumbsPerRow"></span>
-              <button class="icon-btn sm" @click="thumbsPerRow = Math.min(8, thumbsPerRow + 1)">+</button>
-            </div>
-          </div>
-
-          <div class="gallery-nav-row" x-show="total > 0">
+          <div class="gallery-nav-row" x-show="total > 0 && mode !== 'history'">
             <button class="gallery-nav-btn" @click="jumpToStart()" title="Start">⏮</button>
             <button class="gallery-nav-btn" @click="jumpBy(-500)" title="-500 images">−500</button>
             <button class="gallery-nav-btn" @click="jumpBy(-100)" title="-100 images">−100</button>
@@ -908,6 +912,16 @@
              x-text="loading ? 'Searching…' : (globalSearchQuery.trim() ? `${total} matching images` : 'Enter a prompt to search all galleries')"></p>
         </div>
 
+        <!-- ── Recently viewed history header ── -->
+        <div class="compare-config history-config" x-show="mode === 'history'">
+          <div class="history-config-row">
+            <span class="compare-hint"
+                  x-text="total === 0 ? 'No viewed images yet' : `${total} recently viewed`"></span>
+            <button type="button" class="link-btn" x-show="total > 0"
+                    @click="clearHistory()">Clear</button>
+          </div>
+        </div>
+
         <!-- Selection action bar — appears when ≥2 images are selected -->
         <div class="selection-bar" x-show="selectedImageNames.length > 1" x-transition>
           <span x-text="`${selectedImageNames.length} selected`"></span>
@@ -959,7 +973,7 @@
           </div>
           <div id="gallery-sentinel"></div>
           <p x-show="loading" class="hint">Loading…</p>
-          <p x-show="!hasMore && images.length === 0 && (mode !== 'search' || globalSearchQuery.trim())"
+          <p x-show="!hasMore && images.length === 0 && (mode !== 'search' || globalSearchQuery.trim()) && mode !== 'history'"
              class="hint"
              x-text="mode === 'search' ? 'No matching images.' : 'No images yet.'"></p>
         </div>

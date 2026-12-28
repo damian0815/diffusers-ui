@@ -1,6 +1,7 @@
 /* frontend/app.js — Control panel Alpine.js component */
 
 const UI_STATE_KEY = 'diffusers-ui:app-state';
+const VIEW_HISTORY_KEY = 'diffusers-ui:view-history';
 const UI_STATE_SCALARS = [
   'prompt', 'negativePrompt', 'seed', 'width', 'height', 'steps', 'cfg',
   'cfgRescale', 'sampler', 'predictionType', 'batchCount', 'priority',
@@ -250,7 +251,11 @@ function app() {
       this.$watch('hfInstall.name', () => this._persistUiState());
       this.$watch('hfInstall.base', () => this._persistUiState());
       this.$watch('hfInstall.quantization', () => this._persistUiState());
-      window.addEventListener('pagehide', () => this._persistUiState(true));
+      window.addEventListener('pagehide', () => {
+        this._persistUiState(true);
+        this._persistViewHistory(true);
+      });
+      window.addEventListener('clear-view-history', () => this.clearViewHistory());
 
       // Keep the browser tab title in sync with pending job count.
       this.$watch('queueItems', (items) => {
@@ -426,6 +431,7 @@ function app() {
         this._aspectRatioValue = this._validDim(this.width, 512) / this._validDim(this.height, 512);
       }
       this._syncAspectRatioSelection(this.width, this.height);
+      this._restoreViewHistory();
     },
 
     _persistUiState(flush = false) {
@@ -1419,12 +1425,45 @@ function app() {
       const nextIdx = this._viewHistoryIdx + delta;
       if (nextIdx < 0 || nextIdx >= this._viewHistory.length) return;
       this._viewHistoryIdx = nextIdx;
+      this._persistViewHistory();
       const imageName = this._viewHistory[nextIdx];
       this.selectedImageName = imageName;
       this._loadImageMeta(imageName);
       this._refreshDisplay();
       window.dispatchEvent(new CustomEvent('select-image', {
         detail: { imageName, fromHistory: true },
+      }));
+    },
+
+    clearViewHistory() {
+      this._viewHistory = [];
+      this._viewHistoryIdx = -1;
+      this._persistViewHistory(true);
+    },
+
+    _restoreViewHistory() {
+      const saved = Persist.get(VIEW_HISTORY_KEY, null);
+      if (!saved || !Array.isArray(saved.items)) return;
+      const items = saved.items.filter(n => typeof n === 'string' && n.length > 0).slice(-200);
+      const rawIdx = parseInt(saved.index, 10);
+      const idx = items.length === 0
+        ? -1
+        : (Number.isFinite(rawIdx) ? Math.max(0, Math.min(rawIdx, items.length - 1)) : items.length - 1);
+      this._viewHistory = items;
+      this._viewHistoryIdx = idx;
+      this._notifyViewHistoryUpdated();
+    },
+
+    _persistViewHistory(flush = false) {
+      const payload = { items: this._viewHistory, index: this._viewHistoryIdx };
+      if (flush) Persist.flush(VIEW_HISTORY_KEY, payload);
+      else Persist.setDebounced(VIEW_HISTORY_KEY, payload);
+      this._notifyViewHistoryUpdated();
+    },
+
+    _notifyViewHistoryUpdated() {
+      window.dispatchEvent(new CustomEvent('view-history-updated', {
+        detail: { items: [...this._viewHistory], index: this._viewHistoryIdx },
       }));
     },
 
@@ -1441,6 +1480,7 @@ function app() {
       }
       this._viewHistory = next;
       this._viewHistoryIdx = next.length - 1;
+      this._persistViewHistory();
     },
 
     _removeFromViewHistory(imageName) {
@@ -1467,6 +1507,7 @@ function app() {
       }
       this._viewHistory = next;
       this._viewHistoryIdx = nextIdx;
+      this._persistViewHistory();
     },
 
     // ----------------------------------------------------------------
