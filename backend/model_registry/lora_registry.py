@@ -14,6 +14,7 @@ from dataclasses import asdict
 from pathlib import Path
 
 from backend.domain import LoRAEntry
+from backend.model_registry.bases import BASE_SPECS
 from backend.model_registry.scanner import LORA_WEIGHTS_FILENAME, detect_lora_base
 
 LORA_EXTENSIONS = {".safetensors", ".pt"}
@@ -66,18 +67,31 @@ class LoraRegistry:
             return direct
         return None
 
-    def register(self, source: Path | str, name: str | None = None) -> LoRAEntry:
+    def register(
+        self,
+        source: Path | str,
+        name: str | None = None,
+        base: str | None = None,
+    ) -> LoRAEntry:
         """Register a LoRA weight file or folder in-place (no copy).
 
         Accepts either a weight file or a folder containing
         ``pytorch_lora_weights.safetensors``. If the resolved file is already
         registered, returns the existing entry unchanged (idempotent).
+        When *base* is provided, it overrides automatic base detection.
         """
         source_path = Path(source)
         if source_path.is_dir():
             source_path = source_path / LORA_WEIGHTS_FILENAME
         if not source_path.is_file():
             raise FileNotFoundError(f"LoRA weights not found at {source}")
+
+        cleaned_base = (base or "").strip() or None
+        if cleaned_base is not None and cleaned_base not in BASE_SPECS:
+            raise ValueError(
+                f"Unknown model base {cleaned_base!r} "
+                f"(known: {', '.join(BASE_SPECS)})"
+            )
 
         source_resolved = source_path.resolve()
         existing = self.find_by_path(source_resolved)
@@ -89,13 +103,14 @@ class LoraRegistry:
             source_resolved.parent.name if is_marker_file else source_resolved.stem
         )
         display_name = (name or "").strip() or default_name
+        resolved_base = cleaned_base or detect_lora_base(source_resolved)
 
         entry = LoRAEntry(
             key=str(uuid.uuid4()),
             name=display_name,
             filename=source_resolved.name,
             path=str(source_resolved),
-            base_models=[detect_lora_base(source_resolved)],
+            base_models=[resolved_base],
         )
         self._entries[entry.key] = entry
         self._save()

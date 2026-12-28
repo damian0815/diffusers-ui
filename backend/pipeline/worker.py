@@ -53,6 +53,13 @@ _BATCH_STATE_FILENAME = "batch_state.json"
 
 _WINDOW_SIZE = 20  # generations used for images/sec calculation
 
+_DIFFUSERS_TO_PEFT_SUFFIXES: tuple[tuple[str, str], ...] = (
+    (".lora.down.weight", ".lora_A.weight"),
+    (".lora.up.weight", ".lora_B.weight"),
+    (".lora_linear_layer.down.weight", ".lora_A.weight"),
+    (".lora_linear_layer.up.weight", ".lora_B.weight"),
+)
+
 
 class _GenerationTimingTracker:
     """Rolling-window tracker for generation speed (images/sec)."""
@@ -73,6 +80,7 @@ class _GenerationTimingTracker:
         return total_images / total_seconds if total_seconds > 0 else 0.0
 
 if TYPE_CHECKING:
+    import torch
     from backend.queue.manager import QueueManager
     from backend.model_registry.loader import PipelineLoader
     from backend.model_registry.registry import ModelRegistry
@@ -477,9 +485,15 @@ class PipelineWorker:
         if spec_for(base).lora_target == "pipeline":
             def load_one(lora_key: str, adapter_name: str) -> None:
                 lora_dir, weight_name = self._resolve_lora_location(lora_key)
-                pipeline.load_lora_weights(
-                    lora_dir, weight_name=weight_name, adapter_name=adapter_name
+                normalized_sd = self._maybe_normalize_mixed_lora_state_dict(
+                    lora_dir / weight_name
                 )
+                if normalized_sd is not None:
+                    pipeline.load_lora_weights(normalized_sd, adapter_name=adapter_name)
+                else:
+                    pipeline.load_lora_weights(
+                        lora_dir, weight_name=weight_name, adapter_name=adapter_name
+                    )
             def enable() -> None:
                 pipeline.enable_lora()
             def set_weights(names: list[str], weights: list[float]) -> None:
@@ -491,15 +505,23 @@ class PipelineWorker:
             # require pipeline.transformer to exist.
             def load_one(lora_key: str, adapter_name: str) -> None:
                 lora_dir, weight_name = self._resolve_lora_location(lora_key)
-                pipeline.transformer.load_lora_adapter(
-                    lora_dir,
-                    weight_name=weight_name,
-                    adapter_name=adapter_name,
-                    # State dicts may be bare (transformer module names),
-                    # ``transformer.``-prefixed, or ComfyUI-style with a
-                    # ``diffusion_model.`` prefix — resolve from the file.
-                    prefix=self._adapter_key_prefix(lora_dir / weight_name),
-                )
+                weights_file = lora_dir / weight_name
+                # State dicts may be bare (transformer module names),
+                # ``transformer.``-prefixed, or ComfyUI-style with a
+                # ``diffusion_model.`` prefix — resolve from the file.
+                prefix = self._adapter_key_prefix(weights_file)
+                normalized_sd = self._maybe_normalize_mixed_lora_state_dict(weights_file)
+                if normalized_sd is not None:
+                    pipeline.transformer.load_lora_adapter(
+                        normalized_sd, adapter_name=adapter_name, prefix=prefix
+                    )
+                else:
+                    pipeline.transformer.load_lora_adapter(
+                        lora_dir,
+                        weight_name=weight_name,
+                        adapter_name=adapter_name,
+                        prefix=prefix,
+                    )
             def enable() -> None:
                 pipeline.transformer.enable_lora()
             def set_weights(names: list[str], weights: list[float]) -> None:
@@ -581,6 +603,56 @@ class PipelineWorker:
         if any(k.startswith("diffusion_model.") for k in keys):
             return "diffusion_model"
         return None
+
+    @staticmethod
+    def _maybe_normalize_mixed_lora_state_dict(
+        weights_file: Path,
+    ) -> dict[str, torch.Tensor] | None:
+        """Normalize mixed PEFT/diffusers LoRA checkpoints to pure PEFT keys.
+
+        Diffusers' ``convert_state_dict_to_diffusers()`` renames attention keys
+        to ``.lora.down``/``.lora.up`` (or ``.lora_linear_layer.down``/``.up``)
+        while leaving non-attention linear layers as ``.lora_A``/``.lora_B``.
+        Because ``PeftAdapterMixin.load_lora_adapter`` inspects only the first
+        sorted key, a mixed file causes diffusers to skip conversion and PEFT
+        to silently drop all attention adapters.
+
+        Inspects only the safetensors header on the common (non-mixed) path and
+        returns ``None`` so pure PEFT, pure diffusers, and non-safetensors files
+        keep the existing path-based load unchanged.
+        """
+        try:
+            from safetensors import safe_open
+            with safe_open(str(weights_file), framework="pt") as f:
+                keys = list(f.keys())
+        except Exception:
+            return None
+
+        diffusers_suffixes = tuple(old for old, _ in _DIFFUSERS_TO_PEFT_SUFFIXES)
+        has_peft = any(".lora_A." in k or ".lora_B." in k for k in keys)
+        has_diffusers = any(k.endswith(diffusers_suffixes) for k in keys)
+        if not (has_peft and has_diffusers):
+            return None
+
+        from safetensors.torch import load_file
+        state_dict = load_file(str(weights_file), device="cpu")
+        normalized: dict[str, torch.Tensor] = {}
+        rewritten = 0
+        for key, tensor in state_dict.items():
+            new_key = key
+            for old_suffix, new_suffix in _DIFFUSERS_TO_PEFT_SUFFIXES:
+                if key.endswith(old_suffix):
+                    new_key = key[: -len(old_suffix)] + new_suffix
+                    rewritten += 1
+                    break
+            normalized[new_key] = tensor
+
+        logger.info(
+            "Normalized %d mixed diffusers/PEFT LoRA keys in %s",
+            rewritten,
+            Path(weights_file).name,
+        )
+        return normalized
 
     async def _apply_embedding(self, pipeline, embedding_path: str, name: str) -> None:
         """Load a .safetensors TI and inject its weights into the text encoder.

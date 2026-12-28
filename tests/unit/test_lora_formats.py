@@ -115,6 +115,35 @@ def test_zimage_kohya_format_converts_then_injects():
     assert_injected(model)
 
 
+def test_zimage_ai_toolkit_bare_file_converts_and_injects(tmp_path):
+    """AI-Toolkit bare Z-Image LoRA: ``diffusion_model.layers.<N>.*`` with
+    PEFT ``.lora_A/.lora_B`` weights and no refiner keys (the exact layout of
+    bare internet-downloaded Z-Image LoRAs). ``ZImagePipeline.lora_state_dict``
+    renames ``diffusion_model.`` -> ``transformer.`` and injects cleanly."""
+    from diffusers import ZImagePipeline
+
+    model = tiny_zimage()
+    target_modules = [
+        "layers.0.adaLN_modulation.0",
+        "layers.0.attention.to_q",
+        "layers.0.attention.to_out.0",
+        "layers.0.feed_forward.w1",
+    ]
+    raw = {}
+    for mod in target_modules:
+        for k, v in peft_pair(mod, model).items():
+            raw[f"diffusion_model.{k}"] = v
+
+    bare_path = tmp_path / "tpz_v2.safetensors"
+    save_file(raw, str(bare_path), metadata={"ss_base_model_version": "zimage"})
+
+    converted = ZImagePipeline.lora_state_dict(tmp_path, weight_name="tpz_v2.safetensors")
+    assert all(k.startswith("transformer.layers.0.") for k in converted)
+    assert len(converted) == len(raw)
+    model.load_lora_adapter(converted, adapter_name="style", prefix="transformer")
+    assert_injected(model)
+
+
 # ── transformer route (openmoss): prefix layouts resolve + load ────────────
 
 LAYOUTS = {
@@ -193,3 +222,85 @@ def test_detect_lora_base_modern_signatures(tmp_path):
         "text_fusion.layerwise_blocks.0.attn.to_q.lora_A.weight": (4, 16),
         "time_mod_proj.weight": (16, 16)})
     assert detect_lora_base(f) == "krea2"
+
+
+# ── mixed PEFT/diffusers LoRA checkpoints ────────────────────────────────
+
+
+def tiny_sana():
+    from diffusers import SanaTransformer2DModel
+
+    return SanaTransformer2DModel(
+        in_channels=4,
+        out_channels=4,
+        num_attention_heads=2,
+        attention_head_dim=8,
+        num_layers=1,
+        num_cross_attention_heads=2,
+        cross_attention_head_dim=8,
+        cross_attention_dim=16,
+        caption_channels=16,
+        sample_size=8,
+        patch_size=1,
+    )
+
+
+def test_mixed_peft_diffusers_lora_normalizes_and_attaches_all_linear_layers(tmp_path):
+    """Older training scripts run ``convert_state_dict_to_diffusers`` on an
+    all-linear PEFT adapter, which renames attention layers to ``.lora.down``/
+    ``.lora.up`` while leaving non-attention linear layers as ``.lora_A``/
+    ``.lora_B``. Normalizing the mixed file ensures every linear module
+    (attention and non-attention alike) receives the adapter on load."""
+    from diffusers.utils import convert_state_dict_to_diffusers
+    from peft import LoraConfig, get_peft_model_state_dict
+    from peft.tuners.tuners_utils import BaseTunerLayer
+    from safetensors import safe_open
+
+    src_model = tiny_sana()
+    expected_linear_names = {
+        name for name, mod in src_model.named_modules() if isinstance(mod, torch.nn.Linear)
+    }
+    assert any("to_q" in n for n in expected_linear_names)
+    assert any("caption_projection" in n for n in expected_linear_names)
+
+    src_model.add_adapter(
+        LoraConfig(r=RANK, lora_alpha=RANK, target_modules="all-linear"),
+        adapter_name="style",
+    )
+    mixed_sd = convert_state_dict_to_diffusers(
+        get_peft_model_state_dict(src_model, adapter_name="style")
+    )
+    lora_path = tmp_path / "mixed_sana_lora.safetensors"
+    save_file(mixed_sd, str(lora_path))
+
+    with safe_open(str(lora_path), framework="pt") as f:
+        saved_keys = list(f.keys())
+    assert any(".lora_A." in k for k in saved_keys)
+    assert any(".lora.down." in k for k in saved_keys)
+
+    normalized = PipelineWorker._maybe_normalize_mixed_lora_state_dict(lora_path)
+    assert normalized is not None
+    assert not any(k.endswith((".lora.down.weight", ".lora.up.weight")) for k in normalized)
+
+    fresh_model = tiny_sana()
+    fresh_model.load_lora_adapter(normalized, adapter_name="style", prefix=None)
+    assert_injected(fresh_model)
+
+    adapted_names = {
+        name for name, mod in fresh_model.named_modules() if isinstance(mod, BaseTunerLayer)
+    }
+    assert adapted_names == expected_linear_names
+
+
+def test_maybe_normalize_returns_none_for_non_mixed_files(tmp_path):
+    pure_peft = _write(tmp_path, "pure_peft.safetensors", {
+        "layers.0.attn.to_q.lora_A.weight": (2, 8),
+        "layers.0.attn.to_q.lora_B.weight": (8, 2),
+    })
+    pure_diffusers = _write(tmp_path, "pure_diffusers.safetensors", {
+        "layers.0.attn.to_q.lora.down.weight": (2, 8),
+        "layers.0.attn.to_q.lora.up.weight": (8, 2),
+    })
+    assert PipelineWorker._maybe_normalize_mixed_lora_state_dict(pure_peft) is None
+    assert PipelineWorker._maybe_normalize_mixed_lora_state_dict(pure_diffusers) is None
+    assert PipelineWorker._maybe_normalize_mixed_lora_state_dict(tmp_path / "missing.safetensors") is None

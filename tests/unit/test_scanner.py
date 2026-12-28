@@ -124,6 +124,84 @@ def test_detect_lora_base_falls_back_to_name(tmp_path):
     assert detect_lora_base(f) == "sdxl"
 
 
+def test_scan_local_dir_detects_bare_lora_and_skips_checkpoints(tmp_path):
+    """Bare LoRA .safetensors files are detected while full checkpoints are ignored."""
+    import torch
+    from safetensors.torch import save_file
+
+    bare_lora = tmp_path / "tpz_v2.safetensors"
+    save_file(
+        {
+            "diffusion_model.layers.0.adaLN_modulation.0.lora_A.weight": torch.zeros(2, 4),
+            "diffusion_model.layers.0.adaLN_modulation.0.lora_B.weight": torch.zeros(4, 2),
+            "diffusion_model.layers.0.feed_forward.w1.lora_A.weight": torch.zeros(2, 4),
+            "diffusion_model.layers.0.feed_forward.w1.lora_B.weight": torch.zeros(4, 2),
+        },
+        str(bare_lora),
+        metadata={"ss_base_model_version": "zimage"},
+    )
+    # Full transformer checkpoint in the same directory — must NOT be reported as a LoRA
+    save_file(
+        {
+            "caption_norm.weight": torch.zeros(4),
+            "transformer_blocks.0.attn1.to_q.weight": torch.zeros(4, 4),
+        },
+        str(tmp_path / "sana-144-ckpt.safetensors"),
+    )
+    # Corrupt/unreadable .safetensors — must be skipped quietly
+    (tmp_path / "corrupt.safetensors").write_bytes(b"not a safetensors")
+
+    results = scan_local_dir(tmp_path)
+    assert len(results) == 1
+    cand = results[0]
+    assert cand.kind == "lora"
+    assert cand.name == "tpz_v2"
+    assert cand.base == "zimage"
+    assert cand.source == str(bare_lora.resolve())
+    assert cand.key == str(bare_lora.resolve())
+    assert cand.source_type == "local_path"
+
+
+def test_detect_lora_base_zimage_main_layers_without_metadata(tmp_path):
+    """AI-Toolkit/ComfyUI Z-Image LoRAs targeting only main layers still detect as zimage."""
+    import torch
+    from safetensors.torch import save_file
+
+    f = tmp_path / "tpz_v2.safetensors"
+    save_file(
+        {
+            "diffusion_model.layers.0.adaLN_modulation.0.lora_A.weight": torch.zeros(2, 4),
+            "diffusion_model.layers.0.feed_forward.w1.lora_A.weight": torch.zeros(2, 4),
+        },
+        str(f),
+    )
+    assert detect_lora_base(f) == "zimage"
+
+
+def test_detect_lora_base_uses_metadata_when_keys_generic(tmp_path):
+    import torch
+    from safetensors.torch import save_file
+
+    f = tmp_path / "mystery.safetensors"
+    save_file(
+        {"layers.0.linear.lora_A.weight": torch.zeros(2, 4)},
+        str(f),
+        metadata={"ss_base_model_version": "zimage"},
+    )
+    assert detect_lora_base(f) == "zimage"
+
+
+def test_detect_lora_base_bare_file_falls_back_to_stem_before_parent(tmp_path):
+    import torch
+    from safetensors.torch import save_file
+
+    models_dir = tmp_path / "models"
+    models_dir.mkdir()
+    f = models_dir / "my_krea_style.safetensors"
+    save_file({"layers.0.linear.lora_A.weight": torch.zeros(2, 4)}, str(f))
+    assert detect_lora_base(f) == "krea2"
+
+
 def test_scan_local_dir_sets_correct_source(tmp_path):
     d = tmp_path / "mymodel"
     d.mkdir()

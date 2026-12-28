@@ -97,10 +97,12 @@ def scan_hf_cache() -> list[ModelEntry]:
 
 def scan_local_dir(directory: Path) -> list[ModelEntry]:
     """
-    Recursively walk ``directory`` for two kinds of candidates:
+    Recursively walk ``directory`` for three kinds of candidates:
 
     - diffusers pipelines, marked by a ``model_index.json`` file
     - LoRA folders, marked by a ``pytorch_lora_weights.safetensors`` file
+    - standalone (bare) LoRA ``.safetensors`` files, identified by LoRA adapter
+      tensor keys in the safetensors header (full checkpoints are skipped)
 
     Returns ModelEntry candidates. Does NOT write to the registry.
     """
@@ -108,7 +110,7 @@ def scan_local_dir(directory: Path) -> list[ModelEntry]:
         return []
 
     candidates: list[ModelEntry] = []
-    for root, dirs, _files in os.walk(directory):
+    for root, dirs, files in os.walk(directory):
         root_path = Path(root)
         if _looks_like_pipeline(root_path):
             candidates.append(_pipeline_entry(root_path))
@@ -121,6 +123,13 @@ def scan_local_dir(directory: Path) -> list[ModelEntry]:
             # Don't descend into the LoRA folder's internals
             dirs[:] = []
             continue
+        for fname in sorted(files):
+            if not fname.lower().endswith(".safetensors"):
+                continue
+            weights_file = root_path / fname
+            header = _read_safetensors_header(weights_file)
+            if header is not None and _looks_like_lora_keys(header[0]):
+                candidates.append(_bare_lora_entry(weights_file, header=header))
     return candidates
 
 
@@ -147,28 +156,73 @@ def _lora_entry(lora_dir: Path, weights_file: Path) -> ModelEntry:
     )
 
 
-def detect_lora_base(weights_file: Path) -> str:
-    """
-    Best-effort LoRA base detection from the safetensors key prefixes.
-    Falls back to a name-based guess when the header can't be read.
+def _bare_lora_entry(
+    weights_file: Path,
+    *,
+    header: tuple[list[str], dict[str, str]] | None = None,
+) -> ModelEntry:
+    """Build a ModelEntry candidate for a standalone LoRA ``.safetensors`` file."""
+    resolved = weights_file.resolve()
+    return ModelEntry(
+        key=str(resolved),
+        name=resolved.stem,
+        base=detect_lora_base(resolved, _header=header),
+        source=str(resolved),
+        source_type="local_path",
+        kind="lora",
+    )
 
-    Modern-base tokens (diffusers-ui-pg6) cover BOTH the raw diffusers key
-    layout (module paths of the transformer class) and the community layouts
-    handled by diffusers' converters — krea2 community files (ComfyUI
-    ``diffusion_model.`` / AI-Toolkit ``base_model.model.``) rename
-    ``text_fusion`` to ``txtfusion`` and ``time_mod_proj`` to ``tproj``, and
-    use ``attn.wq`` where the diffusers model says ``attn.to_q``. Order is
-    distinctive-token-first; zimage/openmoss/krea2 signatures cannot collide
-    with the sana kohya prefix.
-    """
+
+_LORA_KEY_MARKERS = (
+    ".lora_A.",
+    ".lora_B.",
+    ".lora_down.",
+    ".lora_up.",
+    ".lora.down.",
+    ".lora.up.",
+    ".lora_linear_layer.down.",
+    ".lora_linear_layer.up.",
+    ".lokr_w1",
+    ".hada_w1_a",
+)
+
+
+def _read_safetensors_header(
+    weights_file: Path,
+) -> tuple[list[str], dict[str, str]] | None:
+    """Return ``(keys, metadata)`` from a safetensors header, or ``None``."""
     try:
         from safetensors import safe_open
         with safe_open(str(weights_file), framework="pt") as f:
-            keys = list(f.keys())
+            return list(f.keys()), dict(f.metadata() or {})
     except Exception:
-        return _guess_base_from_name(weights_file.parent.name)
+        return None
 
+
+def _looks_like_lora_keys(keys: list[str]) -> bool:
+    """Return True if *keys* contains LoRA/LoKr/LoHa adapter weight names."""
+    if not keys:
+        return False
+    return any(
+        ("lora" in k or "lokr" in k or "hada" in k)
+        and any(marker in k for marker in _LORA_KEY_MARKERS)
+        for k in keys
+    )
+
+
+def _base_from_lora_keys(keys: list[str]) -> str | None:
+    """Infer model base from LoRA tensor key signatures, or ``None``."""
     if any("noise_refiner" in k or "context_refiner" in k for k in keys):
+        return "zimage"
+    # Z-Image main-layer LoRAs (e.g. AI-Toolkit / ComfyUI ``diffusion_model.layers.*``)
+    # may target only the main transformer blocks without touching refiner layers.
+    if (
+        any("feed_forward.w1" in k or "feed_forward_w1" in k for k in keys)
+        and any(
+            "adaLN_modulation" in k or "attention.to_q" in k or "attention_to_q" in k
+            for k in keys
+        )
+    ):
         return "zimage"
     if any("ffn_up_gate" in k or "video_embedder" in k or "shared_block_modulation" in k
            for k in keys):
@@ -182,7 +236,65 @@ def detect_lora_base(weights_file: Path) -> str:
         return "sdxl"
     if any("lora_te_text_model" in k for k in keys):
         return "sd-1"
+    return None
+
+
+def _base_from_lora_metadata(metadata: dict[str, str]) -> str | None:
+    """Infer model base from safetensors ``__metadata__`` tags, or ``None``."""
+    for field in ("ss_base_model_version", "modelspec.architecture"):
+        raw = (metadata.get(field) or "").strip().lower()
+        if not raw:
+            continue
+        if raw in BASE_SPECS:
+            return raw
+        for spec in BASE_SPECS.values():
+            if any(pat in raw for pat in spec.name_patterns):
+                return spec.id
+        if any(tok in raw for tok in ("sd_v1", "sd1", "sd-1", "stable-diffusion-v1")):
+            return "sd-1"
+    return None
+
+
+def _guess_lora_base_from_path(weights_file: Path) -> str:
+    """Fallback base guess from the LoRA's filename stem (bare files) or parent dir."""
+    if weights_file.name == LORA_WEIGHTS_FILENAME:
+        return _guess_base_from_name(weights_file.parent.name)
+    stem_lower = weights_file.stem.lower()
+    for spec in BASE_SPECS.values():
+        if any(pat in stem_lower for pat in spec.name_patterns):
+            return spec.id
     return _guess_base_from_name(weights_file.parent.name)
+
+
+def detect_lora_base(
+    weights_file: Path,
+    *,
+    _header: tuple[list[str], dict[str, str]] | None = None,
+) -> str:
+    """
+    Best-effort LoRA base detection from safetensors key prefixes and metadata.
+    Falls back to a name-based guess when the header can't be read or has no
+    recognised signature.
+
+    Modern-base tokens (diffusers-ui-pg6) cover BOTH the raw diffusers key
+    layout (module paths of the transformer class) and the community layouts
+    handled by diffusers' converters — krea2 community files (ComfyUI
+    ``diffusion_model.`` / AI-Toolkit ``base_model.model.``) rename
+    ``text_fusion`` to ``txtfusion`` and ``time_mod_proj`` to ``tproj``, and
+    use ``attn.wq`` where the diffusers model says ``attn.to_q``. Order is
+    distinctive-token-first; zimage/openmoss/krea2 signatures cannot collide
+    with the sana kohya prefix.
+    """
+    header = _header if _header is not None else _read_safetensors_header(weights_file)
+    if header is None:
+        return _guess_lora_base_from_path(weights_file)
+
+    keys, metadata = header
+    return (
+        _base_from_lora_keys(keys)
+        or _base_from_lora_metadata(metadata)
+        or _guess_lora_base_from_path(weights_file)
+    )
 
 
 def _looks_like_pipeline(path: Path) -> bool:

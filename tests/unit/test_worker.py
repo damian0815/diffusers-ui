@@ -472,3 +472,114 @@ async def test_load_loras_unloads_residue_after_partial_single_load_failure(work
     assert pipe.adapters == set()
 
 
+@pytest.mark.asyncio
+async def test_load_loras_normalizes_mixed_file_for_pipeline_route(worker_ctx, tmp_path, monkeypatch):
+    """A mixed PEFT/diffusers safetensors file is normalized and passed as a
+    pure-PEFT state dict to ``load_lora_weights``; non-mixed files keep the
+    existing ``(lora_dir, weight_name=...)`` path-based call."""
+    import torch
+    from safetensors.torch import save_file
+
+    _, _, _, worker = worker_ctx
+    monkeypatch.setattr(settings, "loras_dir", tmp_path)
+
+    mixed_name = "mixed_style.safetensors"
+    save_file(
+        {
+            "transformer.caption_projection.linear_1.lora_A.weight": torch.zeros(2, 4),
+            "transformer.caption_projection.linear_1.lora_B.weight": torch.zeros(4, 2),
+            "transformer.blocks.0.attn1.to_q.lora.down.weight": torch.zeros(2, 4),
+            "transformer.blocks.0.attn1.to_q.lora.up.weight": torch.zeros(4, 2),
+        },
+        str(tmp_path / mixed_name),
+    )
+    pure_name = "pure_style.safetensors"
+    save_file(
+        {
+            "transformer.blocks.0.attn1.to_q.lora_A.weight": torch.zeros(2, 4),
+            "transformer.blocks.0.attn1.to_q.lora_B.weight": torch.zeros(4, 2),
+        },
+        str(tmp_path / pure_name),
+    )
+
+    pipeline = FakePipeline()
+    await worker._load_loras(pipeline, [_item_with_lora(mixed_name, 0.8)], "sana")
+
+    pipeline.load_lora_weights.assert_called_once()
+    call = pipeline.load_lora_weights.call_args
+    assert isinstance(call.args[0], dict)
+    assert "weight_name" not in call.kwargs
+    assert call.kwargs["adapter_name"] == "lora_adapter_0"
+    assert set(call.args[0].keys()) == {
+        "transformer.caption_projection.linear_1.lora_A.weight",
+        "transformer.caption_projection.linear_1.lora_B.weight",
+        "transformer.blocks.0.attn1.to_q.lora_A.weight",
+        "transformer.blocks.0.attn1.to_q.lora_B.weight",
+    }
+
+    pipeline.load_lora_weights.reset_mock()
+    await worker._load_loras(pipeline, [_item_with_lora(pure_name, 0.8)], "sana")
+
+    pipeline.load_lora_weights.assert_called_once_with(
+        tmp_path, weight_name=pure_name, adapter_name="lora_adapter_0"
+    )
+
+
+@pytest.mark.asyncio
+async def test_load_loras_normalizes_mixed_file_for_transformer_route(worker_ctx, tmp_path, monkeypatch):
+    """Transformer-route bases (openmoss) also normalize mixed PEFT/diffusers
+    checkpoints to a state dict while preserving the resolved key prefix, and
+    keep path-based calls for non-mixed files."""
+    import torch
+    from safetensors.torch import save_file
+
+    _, _, _, worker = worker_ctx
+    monkeypatch.setattr(settings, "loras_dir", tmp_path)
+
+    mixed_name = "mixed_moss.safetensors"
+    save_file(
+        {
+            "transformer.ffn.linear.lora_A.weight": torch.zeros(2, 4),
+            "transformer.ffn.linear.lora_B.weight": torch.zeros(4, 2),
+            "transformer.attn.to_q.lora_linear_layer.down.weight": torch.zeros(2, 4),
+            "transformer.attn.to_q.lora_linear_layer.up.weight": torch.zeros(4, 2),
+        },
+        str(tmp_path / mixed_name),
+    )
+    pure_name = "pure_moss.safetensors"
+    save_file(
+        {
+            "transformer.attn.to_q.lora_A.weight": torch.zeros(2, 4),
+            "transformer.attn.to_q.lora_B.weight": torch.zeros(4, 2),
+        },
+        str(tmp_path / pure_name),
+    )
+
+    transformer = FakeTransformer()
+    pipeline = SimpleNamespace(transformer=transformer)
+    await worker._load_loras(pipeline, [_item_with_lora(mixed_name, 0.7)], "openmoss")
+
+    transformer.load_lora_adapter.assert_called_once()
+    call = transformer.load_lora_adapter.call_args
+    assert isinstance(call.args[0], dict)
+    assert "weight_name" not in call.kwargs
+    assert call.kwargs["adapter_name"] == "lora_adapter_0"
+    assert call.kwargs["prefix"] == "transformer"
+    assert set(call.args[0].keys()) == {
+        "transformer.ffn.linear.lora_A.weight",
+        "transformer.ffn.linear.lora_B.weight",
+        "transformer.attn.to_q.lora_A.weight",
+        "transformer.attn.to_q.lora_B.weight",
+    }
+
+    transformer.load_lora_adapter.reset_mock()
+    await worker._load_loras(pipeline, [_item_with_lora(pure_name, 0.7)], "openmoss")
+
+    transformer.load_lora_adapter.assert_called_once_with(
+        tmp_path,
+        weight_name=pure_name,
+        adapter_name="lora_adapter_0",
+        prefix="transformer",
+    )
+
+

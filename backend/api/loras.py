@@ -18,6 +18,7 @@ logger = logging.getLogger(__name__)
 class InstallLoraBody(BaseModel):
     source: str          # absolute path to a LoRA weight file or its folder
     name: str | None = None
+    base: str | None = None
 
 
 class UpdateLoraBody(BaseModel):
@@ -51,9 +52,11 @@ async def install_lora(body: InstallLoraBody, request: Request) -> dict:
     """
     registry = request.app.state.lora_registry
     try:
-        entry = registry.register(body.source, name=body.name)
+        entry = registry.register(body.source, name=body.name, base=body.base)
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
     return _entry_to_dict(entry)
 
 

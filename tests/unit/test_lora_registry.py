@@ -119,3 +119,18 @@ def test_resolve_path_supports_uuid_filename_and_name(tmp_path):
     assert reg.resolve_path("file_a.safetensors") == weights.resolve()
     assert reg.resolve_path("Friendly A") == weights.resolve()
     assert reg.resolve_path("unknown") is None
+
+
+def test_register_with_explicit_base_override_and_validation(tmp_path):
+    weights = _make_lora_file(
+        tmp_path / "external" / "generic.safetensors",
+        key="layers.0.linear.lora_A.weight",
+    )
+    reg = LoraRegistry(tmp_path / "loras.json")
+
+    with pytest.raises(ValueError):
+        reg.register(weights, base="not_a_real_base")
+
+    entry = reg.register(weights, base="zimage")
+    assert entry.base_models == ["zimage"]
+    assert entry.name == "generic"

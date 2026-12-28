@@ -133,3 +133,50 @@ async def test_scan_local_dir_returns_lora_candidates(client, tmp_path):
     candidate = data["candidates"][0]
     assert candidate["kind"] == "lora"
     assert candidate["name"] == "style_lora"
+
+
+@pytest.mark.asyncio
+async def test_scan_and_install_bare_lora_safetensors(client, tmp_path):
+    """Bare LoRA .safetensors files are discovered on scan, checkpoints are skipped,
+    and /api/v1/loras/install registers the file in-place (with optional base override)."""
+    bare_lora = tmp_path / "tpz_v2.safetensors"
+    save_file(
+        {
+            "diffusion_model.layers.0.adaLN_modulation.0.lora_A.weight": torch.zeros(2, 4),
+            "diffusion_model.layers.0.feed_forward.w1.lora_A.weight": torch.zeros(2, 4),
+        },
+        str(bare_lora),
+        metadata={"ss_base_model_version": "zimage"},
+    )
+    # Non-LoRA checkpoint in the same directory must be ignored by scan
+    save_file({"caption_norm.weight": torch.zeros(4)}, str(tmp_path / "ckpt.safetensors"))
+
+    scan_resp = await client.get(f"/api/v2/models/scan_local_dir?path={tmp_path}")
+    assert scan_resp.status_code == 200
+    candidates = scan_resp.json()["candidates"]
+    assert len(candidates) == 1
+    cand = candidates[0]
+    assert cand["kind"] == "lora"
+    assert cand["name"] == "tpz_v2"
+    assert cand["base"] == "zimage"
+    assert cand["source"] == str(bare_lora.resolve())
+
+    install_resp = await client.post(
+        "/api/v1/loras/install",
+        json={"source": cand["source"], "name": cand["name"], "base": cand["base"]},
+    )
+    assert install_resp.status_code == 200
+    installed = install_resp.json()
+    assert installed["name"] == "tpz_v2"
+    assert installed["filename"] == "tpz_v2.safetensors"
+    assert installed["path"] == str(bare_lora.resolve())
+    assert installed["base_models"] == ["zimage"]
+
+    # Unknown base override returns 400
+    other = tmp_path / "other_lora.safetensors"
+    save_file({"layers.0.linear.lora_A.weight": torch.zeros(2, 4)}, str(other))
+    bad_resp = await client.post(
+        "/api/v1/loras/install",
+        json={"source": str(other), "base": "nonexistent_base"},
+    )
+    assert bad_resp.status_code == 400
