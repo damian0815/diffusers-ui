@@ -13,7 +13,7 @@ logging.basicConfig(
 from fastapi import FastAPI
 from fastapi.staticfiles import StaticFiles
 
-from backend.config import settings
+from backend.config import resolve_runtime_mode, settings
 from backend import resources
 from backend.domain import _init_counter
 from backend.gallery.db import init_db, AsyncSessionLocal
@@ -23,12 +23,9 @@ from backend.queue.listing import sort_queue
 from backend.queue.store import QueueStore
 from backend.model_registry.registry import ModelRegistry
 from backend.model_registry.lora_registry import LoraRegistry
-from backend.model_registry.loader import PipelineLoader
 from backend.pipeline.preview import PreviewBroadcaster
 from backend.pipeline.worker import PipelineWorker
-from backend.training.trainer import TITrainer
 from backend.training.embeddings import EmbeddingService
-from backend.bsf.service import BSFService
 from backend.api import queue, images, boards, models, websocket, loras, training, bsf
 
 logger = logging.getLogger(__name__)
@@ -36,32 +33,64 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 # Application-level singletons (shared across requests via app.state)
 # ---------------------------------------------------------------------------
+runtime_mode = resolve_runtime_mode(settings.mode)
 queue_store   = QueueStore(session_factory=AsyncSessionLocal)
 queue_manager = QueueManager(store=queue_store)
 model_registry = ModelRegistry(settings.models_json)
 lora_registry = LoraRegistry(settings.loras_json, legacy_dir=settings.loras_dir)
-pipeline_loader = PipelineLoader(model_registry)
 broadcaster = PreviewBroadcaster()
 embedding_service = EmbeddingService()
 embedding_service.scan()
 
-worker = PipelineWorker(
-    queue=queue_manager,
-    registry=model_registry,
-    loader=pipeline_loader,
-    broadcaster=broadcaster,
-    session_factory=AsyncSessionLocal,
-    default_board_id=None,  # set during lifespan startup
-    embedding_service=embedding_service,
-    lora_registry=lora_registry,
-)
+if runtime_mode == "local":
+    from backend.model_registry.loader import PipelineLoader
+    from backend.render_backend.local import LocalRenderBackend
+    from backend.training.trainer import TITrainer
+    from backend.bsf.service import BSFService
 
-ti_trainer = TITrainer(pipeline_loader, model_registry, broadcaster,
-                       embedding_service=embedding_service)
+    pipeline_loader = PipelineLoader(model_registry)
+    render_backend = LocalRenderBackend(
+        loader=pipeline_loader,
+        embedding_service=embedding_service,
+        lora_registry=lora_registry,
+    )
+    worker = PipelineWorker(
+        queue=queue_manager,
+        registry=model_registry,
+        loader=pipeline_loader,
+        broadcaster=broadcaster,
+        session_factory=AsyncSessionLocal,
+        default_board_id=None,  # set during lifespan startup
+        embedding_service=embedding_service,
+        lora_registry=lora_registry,
+        render_backend=render_backend,
+    )
+    ti_trainer = TITrainer(
+        pipeline_loader, model_registry, broadcaster,
+        embedding_service=embedding_service,
+    )
+    bsf_service = BSFService(
+        pipeline_loader, model_registry, queue_manager, worker, broadcaster
+    )
+else:
+    from backend.render_backend.protocol import UnconfiguredRemoteBackend
 
-# BSF explorer (diffusers-ui-fmq.5) — reads settings.bsf_dir, guards the GPU
-# against the queue worker, serialized internally.
-bsf_service = BSFService(pipeline_loader, model_registry, queue_manager, worker, broadcaster)
+    logger.info("Starting in thin-client (remote) mode (DIFFUSERS_UI_MODE=%s).", settings.mode)
+    pipeline_loader = None
+    render_backend = UnconfiguredRemoteBackend()
+    worker = PipelineWorker(
+        queue=queue_manager,
+        registry=model_registry,
+        loader=None,
+        broadcaster=broadcaster,
+        session_factory=AsyncSessionLocal,
+        default_board_id=None,  # set during lifespan startup
+        embedding_service=embedding_service,
+        lora_registry=lora_registry,
+        render_backend=render_backend,
+    )
+    ti_trainer = None
+    bsf_service = None
 
 
 @asynccontextmanager
@@ -237,11 +266,13 @@ async def _cleanup_broken_images():
 # ---------------------------------------------------------------------------
 app = FastAPI(title="diffusers-ui", lifespan=lifespan)
 
+app.state.mode = runtime_mode
 app.state.queue = queue_manager
 app.state.registry = model_registry
 app.state.lora_registry = lora_registry
 app.state.broadcaster = broadcaster
 app.state.loader = pipeline_loader
+app.state.render_backend = render_backend
 app.state.worker = worker
 app.state.ti_trainer = ti_trainer
 app.state.embeddings = embedding_service

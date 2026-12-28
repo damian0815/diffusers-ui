@@ -19,7 +19,6 @@ from backend.model_registry.registry import (
     ModelMergeError,
     QuantizationNotSupportedError,
 )
-from backend.model_registry.loader import validate_merge_components, validate_transformer_override
 from backend.model_registry.precision import detect_precision
 from backend.model_registry.scanner import (
     find_safetensors_files,
@@ -199,6 +198,7 @@ async def create_merge(body: MergeBody, request: Request):
         raise HTTPException(status_code=400, detail=str(exc))
 
     try:
+        from backend.model_registry.loader import validate_merge_components
         await asyncio.to_thread(validate_merge_components, entries)
     except ModelMergeError as exc:
         if exc.incompatible:
@@ -229,6 +229,7 @@ async def create_override(body: OverrideBody, request: Request):
         raise HTTPException(status_code=400, detail=f"No model with key {body.base_key!r}.")
     try:
         registry.validate_override_base(base)
+        from backend.model_registry.loader import validate_transformer_override
         await asyncio.to_thread(validate_transformer_override, base, body.transformer_path)
     except ModelMergeError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
@@ -368,8 +369,11 @@ async def scan_local_dir_endpoint(path: str, request: Request):
 @router.get("/loaded")
 async def get_loaded_model(request: Request):
     """Return the key of the currently loaded model pipeline (null if none)."""
-    loader = request.app.state.loader
-    return {"loaded_key": loader.loaded_key}
+    worker = getattr(request.app.state, "worker", None)
+    if worker is not None:
+        return {"loaded_key": worker.loaded_model_key}
+    loader = getattr(request.app.state, "loader", None)
+    return {"loaded_key": loader.loaded_key if loader is not None else None}
 
 
 @router.post("/unload_cache")
@@ -387,10 +391,9 @@ async def unload_model_cache(request: Request):
             detail="Generation in progress — cannot unload model now. "
                    "Wait for the current job to finish.",
         )
-    loader = request.app.state.loader
-    if loader.loaded_key is None:
+    unloaded = await worker.unload_model()
+    if not unloaded:
         return {"unloaded": False, "message": "No model was loaded."}
-    await asyncio.to_thread(loader.unload)
     return {"unloaded": True}
 
 

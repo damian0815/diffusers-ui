@@ -503,15 +503,18 @@ async def cancel_current_generation(queue_id: str, request: Request):
 async def worker_status(queue_id: str, request: Request):
     """Return worker status (paused, max_batch_size, VRAM stats)."""
     worker = request.app.state.worker
+    mode = getattr(request.app.state, "mode", "local")
     return {
         "queue_id": queue_id,
         "paused": worker.is_paused,
         "max_batch_size": worker.max_batch_size,
-        "probe_batch_size": worker._mem_advisor._probe_batch_size,
+        "probe_batch_size": worker.probe_batch_size,
         "vae_slicing": worker.vae_slicing,
         "vram_used": _current_bytes(settings.device),
         "vram_total": _total_bytes(settings.device),
         "images_per_sec": worker.images_per_sec,
+        "mode": mode,
+        "thin_client": mode == "remote",
     }
 
 

@@ -33,9 +33,19 @@ class TIStartRequest(BaseModel):
     save_steps: int = 100
     output_name: str = "learned_embeds"
 
+def _require_trainer(request: Request):
+    trainer = getattr(request.app.state, "ti_trainer", None)
+    if trainer is None:
+        raise HTTPException(
+            status_code=501,
+            detail="Textual Inversion training is disabled in thin-client mode",
+        )
+    return trainer
+
+
 @router.post("/start")
 async def start_training(request: Request, body: TIStartRequest):
-    trainer = request.app.state.ti_trainer
+    trainer = _require_trainer(request)
     config = TIConfig(**body.model_dump())
     try:
         await trainer.start(config)
@@ -45,25 +55,25 @@ async def start_training(request: Request, body: TIStartRequest):
 
 @router.put("/pause")
 async def pause_training(request: Request):
-    trainer = request.app.state.ti_trainer
+    trainer = _require_trainer(request)
     trainer.pause()
     return {"status": "paused"}
 
 @router.put("/resume")
 async def resume_training(request: Request):
-    trainer = request.app.state.ti_trainer
+    trainer = _require_trainer(request)
     trainer.resume()
     return {"status": "resumed"}
 
 @router.put("/stop")
 async def stop_training(request: Request):
-    trainer = request.app.state.ti_trainer
+    trainer = _require_trainer(request)
     trainer.stop()
     return {"status": "stopping"}
 
 @router.post("/samples")
 async def generate_samples(request: Request):
-    trainer = request.app.state.ti_trainer
+    trainer = _require_trainer(request)
     if not trainer.is_running:
         raise HTTPException(status_code=400, detail="Training is not running")
     trainer.request_samples()
@@ -71,13 +81,15 @@ async def generate_samples(request: Request):
 
 @router.put("/samples/cancel")
 async def cancel_samples(request: Request):
-    trainer = request.app.state.ti_trainer
+    trainer = _require_trainer(request)
     trainer.cancel_samples()
     return {"status": "cancelled"}
 
 @router.get("/status")
 async def training_status(request: Request):
-    trainer = request.app.state.ti_trainer
+    trainer = getattr(request.app.state, "ti_trainer", None)
+    if trainer is None:
+        return {"status": "disabled", "running": False, "thin_client": True}
     return trainer.state.__dict__
 
 @router.get("/embeddings")

@@ -1,0 +1,36 @@
+"""Render backend abstractions (local in-process and remote GPU pool)."""
+from backend.render_backend.protocol import (
+    BackendLifecycle,
+    BackendUnavailableEvent,
+    BatchCancelledEvent,
+    BatchCompletedEvent,
+    BatchFailedEvent,
+    BatchOomEvent,
+    BatchProcessingEvent,
+    CompletedImage,
+    LifecycleConfig,
+    ManualLifecycle,
+    ModelLoadingEvent,
+    PreviewFrameEvent,
+    RenderBackend,
+    RenderEvent,
+    StepProgressEvent,
+)
+
+__all__ = [
+    "BackendLifecycle",
+    "BackendUnavailableEvent",
+    "BatchCancelledEvent",
+    "BatchCompletedEvent",
+    "BatchFailedEvent",
+    "BatchOomEvent",
+    "BatchProcessingEvent",
+    "CompletedImage",
+    "LifecycleConfig",
+    "ManualLifecycle",
+    "ModelLoadingEvent",
+    "PreviewFrameEvent",
+    "RenderBackend",
+    "RenderEvent",
+    "StepProgressEvent",
+]

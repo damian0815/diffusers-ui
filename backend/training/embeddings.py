@@ -1,13 +1,28 @@
+from __future__ import annotations
+
+import json
 import logging
+import struct
 from dataclasses import dataclass
 from pathlib import Path
-
-import safetensors.torch
-import torch
 
 from backend.config import settings
 
 logger = logging.getLogger(__name__)
+
+
+def _read_safetensors_header(path: Path) -> dict:
+    """Read the JSON tensor metadata header of a .safetensors file without torch."""
+    with open(path, "rb") as f:
+        header_len_bytes = f.read(8)
+        if len(header_len_bytes) < 8:
+            raise ValueError(f"Truncated safetensors file: {path}")
+        (header_len,) = struct.unpack("<Q", header_len_bytes)
+        header_bytes = f.read(header_len)
+        if len(header_bytes) < header_len:
+            raise ValueError(f"Truncated safetensors header: {path}")
+    return json.loads(header_bytes.decode("utf-8"))
+
 
 @dataclass
 class EmbeddingEntry:
@@ -16,6 +31,7 @@ class EmbeddingEntry:
     path: str          # absolute path
     num_vectors: int   # how many vectors (1 = single-vector TI)
     embedding_dim: int # 768 for SD1, 1024 for SDXL
+
 
 class EmbeddingService:
     """Manages learned embedding files in embeddings_dir."""
@@ -29,15 +45,18 @@ class EmbeddingService:
         self._embeddings.clear()
         for path in settings.embeddings_dir.glob("*.safetensors"):
             try:
-                meta = safetensors.torch.load_file(str(path))
-                token_name = list(meta.keys())[0]
-                tensor = meta[token_name]
+                header = _read_safetensors_header(path)
+                tensor_keys = [k for k in header.keys() if k != "__metadata__"]
+                if not tensor_keys:
+                    continue
+                token_name = tensor_keys[0]
+                shape = header[token_name]["shape"]
                 self._embeddings[path.stem] = EmbeddingEntry(
                     name=path.stem,
                     token=token_name,
                     path=str(path),
-                    num_vectors=tensor.shape[0],
-                    embedding_dim=tensor.shape[1],
+                    num_vectors=int(shape[0]),
+                    embedding_dim=int(shape[1]) if len(shape) > 1 else 0,
                 )
             except Exception as e:
                 logger.warning(f"Failed to load embedding {path}: {e}")

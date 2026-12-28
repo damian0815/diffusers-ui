@@ -13,7 +13,7 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
-from backend.bsf.service import (
+from backend.bsf.errors import (
     BUSY_DETAIL,
     BSFBusyError,
     BSFError,
@@ -46,8 +46,11 @@ class InspectRequest(BaseModel):
 
 def _service(request: Request):
     service = getattr(request.app.state, "bsf_service", None)
-    if service is None:  # lifespan wiring missing (defensive)
-        raise HTTPException(status_code=503, detail="BSF service not initialized")
+    if service is None:
+        raise HTTPException(
+            status_code=501,
+            detail="BSF explorer is disabled in thin-client mode",
+        )
     return service
 
 

@@ -35,27 +35,18 @@ from torch import Tensor
 from backend.bsf import checkpoint
 from backend.bsf.checkpoint import LoadedBSFRun
 
+from backend.bsf.errors import (
+    BUSY_DETAIL,
+    BSFBusyError,
+    BSFError,
+    BSFInvalidError,
+    BSFNotFoundError,
+)
+
 logger = logging.getLogger("backend.bsf.service")
 
-BUSY_DETAIL = "Queue worker is busy — pause the queue to use BSF exploration."
 MAX_CACHED_SESSIONS = 4
 INSPECT_SANA_BASE = "sana"
-
-
-class BSFError(Exception):
-    """Base for BSF service failures (mapped to HTTP codes in api/bsf.py)."""
-
-
-class BSFBusyError(BSFError):
-    """Queue worker owns the GPU right now (→ 409)."""
-
-
-class BSFNotFoundError(BSFError):
-    """Unknown run / block / thumbnail / model (→ 404)."""
-
-
-class BSFInvalidError(BSFError):
-    """Bad request or unusable run (→ 422)."""
 
 
 # ---------------------------------------------------------------------------

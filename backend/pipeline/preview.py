@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import io
 import json
 import math
@@ -7,9 +9,12 @@ import logging
 import threading
 import importlib.util
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-import torch
 from PIL import Image
+
+if TYPE_CHECKING:
+    import torch
 
 from backend import resources
 from backend.config import settings
@@ -97,6 +102,7 @@ def _sample_to_lowres_estimated_image(
     latent_image = samples[0].permute(1, 2, 0) @ latent_rgb_factors  # H×W×3
 
     if smooth_matrix is not None:
+        import torch
         latent_image = latent_image.unsqueeze(0).permute(3, 0, 1, 2)  # 3×1×H×W
         latent_image = torch.nn.functional.conv2d(
             latent_image,
@@ -120,6 +126,7 @@ def _latents_to_approx_image(latents: torch.Tensor, *, is_sdxl: bool = False) ->
     Linear RGB-projection approximation (no neural decoder required).
     Fast but lower quality — used as fallback when TAESD is unavailable.
     """
+    import torch
     with torch.no_grad():
         if is_sdxl:
             rgb_factors = torch.tensor(
@@ -212,6 +219,7 @@ def _load_taesd_decoder(variant: str, device: str):
             dec.requires_grad_(False)
             # taef2/taew21 ship fp16 weights; the decode path feeds fp32.
             dec.float()
+            import torch
             state = torch.load(weight_path, map_location=device, weights_only=True)
             if variant == "taew21":
                 dec.load_tae_state_dict(state)
@@ -239,6 +247,7 @@ def _latents_to_taesd_image(latents: torch.Tensor, *, variant: str = "sd1") -> b
     if dec is None:
         return None
 
+    import torch
     with torch.no_grad():
         # Decoder outputs roughly [0, 1] RGB; clamp for safety.
         rgb = dec(latents.float()).clamp(0, 1)   # (1, 3, H, W)
@@ -304,6 +313,7 @@ def _latents_to_pre_vae(latents: torch.Tensor, pipeline, *,
     if bn is not None and bn_eps is not None \
             and getattr(bn, "running_mean", None) is not None \
             and x.shape[1] == bn.running_mean.numel():
+        import torch
         view = (1, -1) + (1,) * (x.ndim - 2)
         x = (x * torch.sqrt(bn.running_var.view(view) + bn_eps).to(x)
              + bn.running_mean.view(view).to(x))
@@ -316,6 +326,7 @@ def _latents_to_pre_vae(latents: torch.Tensor, pipeline, *,
     mean = getattr(cfg, "latents_mean", None)
     std = getattr(cfg, "latents_std", None)
     if mean is not None and std is not None and x.shape[1] == len(mean):
+        import torch
         view = (1, -1) + (1,) * (x.ndim - 2)
         std_t = torch.tensor(std, dtype=x.dtype, device=x.device).view(view)
         mean_t = torch.tensor(mean, dtype=x.dtype, device=x.device).view(view)
@@ -361,6 +372,7 @@ def _latents_to_vae_image(latents: torch.Tensor, pipeline, *,
     if vae is None:
         return None
     try:
+        import torch
         with torch.no_grad():
             x = _latents_to_pre_vae(latents, pipeline, height=height, width=width)
             rgb = vae.decode(x, return_dict=False)[0]        # ~[-1, 1]
@@ -482,6 +494,7 @@ def _taew21_fit_latents(latents: torch.Tensor) -> torch.Tensor:
     h, w = latents.shape[-2], latents.shape[-1]
     if max(h, w) * 8 <= _TAEW21_MAX_EDGE_PX:
         return latents
+    import torch
     scale = _TAEW21_MAX_EDGE_PX / (max(h, w) * 8)
     return torch.nn.functional.interpolate(
         latents, scale_factor=scale, mode="bilinear", align_corners=False)
@@ -502,6 +515,7 @@ def _latents_to_tiny_image(latents: torch.Tensor, *, variant: str,
         dec = _load_taesd_decoder(variant, str(x.device))
         if dec is None:
             return None
+        import torch
         with torch.no_grad():
             # Decoder outputs roughly [0, 1] RGB; clamp for safety.
             rgb = dec(x.float()).clamp(0, 1)               # (1, 3, H, W)
