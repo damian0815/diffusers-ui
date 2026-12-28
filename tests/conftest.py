@@ -183,7 +183,8 @@ async def client(mock_pipeline, tmp_path, monkeypatch):
     from backend.model_registry.loader import PipelineLoader
     from backend.pipeline.preview import PreviewBroadcaster
     from backend.pipeline.worker import PipelineWorker
-    from backend.api import queue, images, boards, models, websocket, loras, bsf
+    from backend.api import queue, images, boards, models, websocket, loras, bsf, render_backends
+    from backend.render_backend.pool import RemotePoolBackend, RenderBackendRegistry
     from backend.bsf.service import BSFService
     from backend.gallery.db import init_db
     import asyncio
@@ -191,8 +192,14 @@ async def client(mock_pipeline, tmp_path, monkeypatch):
     _queue = QueueManager()
     _registry = ModelRegistry(tmp_path / "models.json")
     _lora_registry = LoraRegistry(tmp_path / "loras.json", legacy_dir=tmp_path / "loras")
+    _rb_registry = RenderBackendRegistry(tmp_path / "render_backends.json")
     _loader = PipelineLoader()
     _broadcaster = PreviewBroadcaster()
+    _remote_pool = RemotePoolBackend(
+        registry=_rb_registry,
+        broadcaster=_broadcaster,
+        lora_registry=_lora_registry,
+    )
     _worker = PipelineWorker(
         queue=_queue,
         registry=_registry,
@@ -234,6 +241,8 @@ async def client(mock_pipeline, tmp_path, monkeypatch):
     test_app.state.queue = _queue
     test_app.state.registry = _registry
     test_app.state.lora_registry = _lora_registry
+    test_app.state.render_backend_registry = _rb_registry
+    test_app.state.remote_pool = _remote_pool
     test_app.state.broadcaster = _broadcaster
     test_app.state.worker = _worker
     test_app.state.loader = _loader
@@ -246,6 +255,7 @@ async def client(mock_pipeline, tmp_path, monkeypatch):
     test_app.include_router(loras.router)
     test_app.include_router(websocket.router)
     test_app.include_router(bsf.router)
+    test_app.include_router(render_backends.router)
 
     from httpx import AsyncClient, ASGITransport
     async with AsyncClient(

@@ -91,6 +91,19 @@ function app() {
     vramUsed: 0,               // current device memory allocated (bytes)
     vramTotal: 0,              // total device memory (bytes)
     imagesPerSec: 0,           // rolling-window avg images/sec over last 20 gens
+    runtimeMode: 'local',      // 'local' | 'remote'
+    thinClient: false,         // true when running without local GPU/TI/BSF
+    poolStatus: {
+      all_unavailable: false,
+      retry_in_s: 0,
+      enabled_count: 0,
+      total_count: 0,
+      active_backend_id: null,
+      backends: [],
+    },
+    poolRetryCountdown: 0,
+    _poolCountdownTimer: null,
+    newBackend: { name: '', url: 'http://127.0.0.1:8766', token: '', enabled: true },
     isEnqueuing: false,        // true during the enqueue network request
     _previewDataUrl: null,     // latest live-preview data URL (null = no current frame)
     _currentDisplayName: null, // image_name currently shown (null when showing preview/nothing)
@@ -230,6 +243,7 @@ function app() {
       this._updateResolutionStep();
       this.setupKeyboardShortcuts();
       this.loadWorkerStatus();
+      this.loadRenderBackends();
       window.addEventListener('request-models-list', () => this.loadEmbeddings());
 
       // Initialise session-scoped state that can't be serialised as plain data
@@ -329,6 +343,8 @@ function app() {
           this.isPaused = false;
         } else if (event === 'image_deleted') {
           this._removeFromViewHistory(data.image_name);
+        } else if (event === 'render_pool_status') {
+          this._applyPoolStatus(data);
         }
       });
 
@@ -512,6 +528,8 @@ function app() {
         this._queueTimer = setInterval(() => {
           if (this.activeTab === 'queue') this.loadQueuePage({ mode: 'reconcile' });
         }, 10000);
+      } else if (tab === 'backends') {
+        this.loadRenderBackends();
       }
     },
 
@@ -1702,7 +1720,121 @@ function app() {
         this.vramUsed = data.vram_used ?? 0;
         this.vramTotal = data.vram_total ?? 0;
         this.imagesPerSec = data.images_per_sec ?? 0;
+        this.runtimeMode = data.mode ?? 'local';
+        this.thinClient = Boolean(data.thin_client);
+        if (this.thinClient && this.activeTab === 'ti') {
+          this.activeTab = 'generate';
+        }
       } catch (e) {}
+    },
+
+    _applyPoolStatus(data) {
+      if (!data) return;
+      this.poolStatus = {
+        all_unavailable: Boolean(data.all_unavailable),
+        retry_in_s: Number(data.retry_in_s || 0),
+        enabled_count: Number(data.enabled_count || 0),
+        total_count: Number(data.total_count || 0),
+        active_backend_id: data.active_backend_id || null,
+        backends: Array.isArray(data.backends) ? data.backends : [],
+      };
+      clearInterval(this._poolCountdownTimer);
+      this._poolCountdownTimer = null;
+      this.poolRetryCountdown = Math.ceil(this.poolStatus.retry_in_s || 0);
+      if (this.poolStatus.all_unavailable && this.poolRetryCountdown > 0) {
+        this._poolCountdownTimer = setInterval(() => {
+          if (this.poolRetryCountdown > 0) {
+            this.poolRetryCountdown -= 1;
+          } else {
+            clearInterval(this._poolCountdownTimer);
+            this._poolCountdownTimer = null;
+          }
+        }, 1000);
+      }
+    },
+
+    async loadRenderBackends() {
+      try {
+        const resp = await fetch('/api/v1/render-backends/');
+        if (!resp.ok) return;
+        this._applyPoolStatus(await resp.json());
+      } catch (e) {}
+    },
+
+    async addRenderBackend() {
+      const name = (this.newBackend.name || '').trim();
+      const url = (this.newBackend.url || '').trim();
+      if (!name || !url) return;
+      try {
+        const resp = await fetch('/api/v1/render-backends/', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            name,
+            url,
+            token: this.newBackend.token || '',
+            enabled: Boolean(this.newBackend.enabled),
+          }),
+        });
+        if (!resp.ok) {
+          const err = await resp.json().catch(() => ({}));
+          this._setError(err.detail || 'Failed to add remote GPU backend.');
+          return;
+        }
+        this.newBackend = { name: '', url: 'http://127.0.0.1:8766', token: '', enabled: true };
+        await this.loadRenderBackends();
+      } catch (e) {
+        this._setError('Failed to add remote GPU backend.');
+      }
+    },
+
+    async toggleRenderBackend(backend) {
+      try {
+        const resp = await fetch(`/api/v1/render-backends/${backend.id}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ enabled: !backend.enabled }),
+        });
+        if (resp.ok) await this.loadRenderBackends();
+      } catch (e) {
+        this._setError('Failed to toggle remote GPU backend.');
+      }
+    },
+
+    async probeRenderBackend(id) {
+      try {
+        await fetch(`/api/v1/render-backends/${id}/probe`, { method: 'POST' });
+        await this.loadRenderBackends();
+      } catch (e) {
+        this._setError('Failed to probe remote GPU backend.');
+      }
+    },
+
+    async unloadRenderBackend(id) {
+      try {
+        await fetch(`/api/v1/render-backends/${id}/unload`, { method: 'POST' });
+        await this.loadRenderBackends();
+      } catch (e) {
+        this._setError('Failed to unload model on remote GPU backend.');
+      }
+    },
+
+    async deleteRenderBackend(id) {
+      try {
+        await fetch(`/api/v1/render-backends/${id}`, { method: 'DELETE' });
+        await this.loadRenderBackends();
+      } catch (e) {
+        this._setError('Failed to delete remote GPU backend.');
+      }
+    },
+
+    async retryRenderBackendsNow() {
+      try {
+        const resp = await fetch('/api/v1/render-backends/retry_now', { method: 'POST' });
+        if (resp.ok) this._applyPoolStatus(await resp.json());
+      } catch (e) {
+        this._setError('Failed to trigger backend pool retry.');
+      }
     },
 
     async submitBatchSize() {

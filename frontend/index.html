@@ -45,8 +45,17 @@
               x-show="models.length > 0" x-text="models.length"></span>
       </button>
       <button class="nav-tab" :class="{active: activeTab==='ti'}"
+              x-show="!thinClient"
               @click="activeTab='ti'" title="TI Training">
         TI Training
+      </button>
+      <button class="nav-tab" :class="{active: activeTab==='backends'}"
+              @click="activeTab='backends'" title="Remote GPU Render Pool">
+        GPUs
+        <span class="nav-badge"
+              :class="{'error-badge': poolStatus.all_unavailable}"
+              x-show="poolStatus.total_count > 0 || poolStatus.all_unavailable"
+              x-text="poolStatus.all_unavailable ? '!' : poolStatus.enabled_count"></span>
       </button>
     </div>
 
@@ -1223,6 +1232,20 @@
       </div>
     </div>
 
+    <!-- Remote GPU pool unavailable banner -->
+    <div class="pool-unavailable-banner" x-show="poolStatus.all_unavailable" x-transition>
+      <div class="pool-banner-text">
+        <strong>All remote GPUs are busy or offline.</strong>
+        <span>Queued items remain pending and will resume automatically.</span>
+        <span class="pool-banner-countdown" x-show="poolRetryCountdown > 0"
+              x-text="`Retrying in ${poolRetryCountdown}s…`"></span>
+      </div>
+      <div class="pool-banner-actions">
+        <button class="btn-primary sm" @click="retryRenderBackendsNow()">↻ Retry now</button>
+        <button class="btn-secondary sm" @click="activeTab='backends'">Manage GPUs</button>
+      </div>
+    </div>
+
     <div class="fs-body" x-ref="queueBody">
       <div class="queue-filterbar">
         <input class="queue-search" type="search" placeholder="Search prompts…"
@@ -1325,6 +1348,115 @@
   </div><!-- /#queue-view -->
 
 
+  <!-- ═══ VIEW: REMOTE GPU POOL ═══════════════════════════ -->
+  <div id="backends-view" x-show="activeTab === 'backends'">
+    <div class="fs-header">
+      <div class="fs-header-left">
+        <h1 class="fs-title">Remote GPU Pool</h1>
+        <span class="fs-subtitle"
+              x-text="thinClient ? 'Thin-client mode (remote rendering)' : (poolStatus.enabled_count > 0 ? `${poolStatus.enabled_count} remote GPU(s) active` : 'Local rendering mode')"></span>
+      </div>
+      <div class="fs-header-actions">
+        <button class="btn-secondary" @click="loadRenderBackends()" title="Refresh status">↻ Refresh</button>
+        <button class="btn-primary" @click="retryRenderBackendsNow()"
+                x-show="poolStatus.total_count > 0"
+                title="Clear cooldowns and immediately retry all enabled GPUs">Retry All Now</button>
+      </div>
+    </div>
+
+    <div class="pool-unavailable-banner" x-show="poolStatus.all_unavailable" x-transition>
+      <div class="pool-banner-text">
+        <strong>All remote GPUs are busy or offline.</strong>
+        <span class="pool-banner-countdown" x-show="poolRetryCountdown > 0"
+              x-text="`Next automatic retry in ${poolRetryCountdown}s…`"></span>
+      </div>
+      <div class="pool-banner-actions">
+        <button class="btn-primary sm" @click="retryRenderBackendsNow()">↻ Retry now</button>
+      </div>
+    </div>
+
+    <div class="fs-body backends-body">
+      <div class="backend-add-card">
+        <h3>Register Remote Render Node</h3>
+        <div class="backend-form-grid">
+          <div class="field">
+            <label class="field-label">Name</label>
+            <input type="text" x-model="newBackend.name" placeholder="e.g. Vast RTX 4090 #1">
+          </div>
+          <div class="field">
+            <label class="field-label">URL (SSH tunnel or host)</label>
+            <input type="text" x-model="newBackend.url" placeholder="http://127.0.0.1:8766">
+          </div>
+          <div class="field">
+            <label class="field-label">Bearer Token (optional)</label>
+            <input type="password" x-model="newBackend.token" placeholder="DIFFUSERS_UI_RENDER_TOKEN">
+          </div>
+          <div class="field backend-form-submit">
+            <label class="checkbox-label">
+              <input type="checkbox" x-model="newBackend.enabled">
+              <span>Enabled</span>
+            </label>
+            <button class="btn-primary"
+                    @click="addRenderBackend()"
+                    :disabled="!newBackend.name.trim() || !newBackend.url.trim()">
+              + Add Node
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <div x-show="poolStatus.backends.length === 0" class="fs-empty">
+        <div class="placeholder-inner">
+          <div class="placeholder-icon">⬡</div>
+          <p>No remote render nodes registered yet.</p>
+          <p style="font-size:12px;color:var(--text-dim)">
+            Start <code>uvicorn backend.render_node.app:app --host 127.0.0.1 --port 8766</code> on a GPU box,
+            forward the port over SSH, and register it above.
+          </p>
+        </div>
+      </div>
+
+      <div class="backend-list" x-show="poolStatus.backends.length > 0">
+        <template x-for="b in poolStatus.backends" :key="b.id">
+          <div class="backend-card" :class="{'backend-disabled': !b.enabled}">
+            <div class="backend-card-main">
+              <div class="backend-card-title">
+                <strong x-text="b.name"></strong>
+                <span class="backend-status-badge"
+                      :class="'status-' + (b.status || 'unknown')"
+                      x-text="b.status || 'unknown'"></span>
+                <span class="stat-pill"
+                      x-show="b.cooldown_remaining_s > 0"
+                      x-text="`Cooldown ${Math.ceil(b.cooldown_remaining_s)}s`"></span>
+                <span class="stat-pill vram"
+                      x-show="b.gpu && b.gpu.total_vram_bytes > 0"
+                      x-text="`${b.gpu.gpu_name || 'GPU'}: ${(b.gpu.free_vram_bytes / 1e9).toFixed(1)} / ${(b.gpu.total_vram_bytes / 1e9).toFixed(1)} GB free`"></span>
+                <span class="stat-pill"
+                      x-show="b.loaded_model_key"
+                      x-text="`Loaded: ${models.find(m => m.key === b.loaded_model_key)?.name || b.loaded_model_key}`"></span>
+              </div>
+              <div class="backend-card-url">
+                <code x-text="b.url"></code>
+                <span class="backend-token-pill" x-show="b.has_token">🔒 token</span>
+              </div>
+              <div class="backend-card-error" x-show="b.last_error" x-text="b.last_error"></div>
+            </div>
+            <div class="backend-card-actions">
+              <label class="checkbox-label" title="Enable/disable in round-robin pool">
+                <input type="checkbox" :checked="b.enabled" @change="toggleRenderBackend(b)">
+                <span>Enabled</span>
+              </label>
+              <button class="btn-secondary sm" @click="probeRenderBackend(b.id)">Probe</button>
+              <button class="btn-secondary sm" @click="unloadRenderBackend(b.id)"
+                      :disabled="!b.loaded_model_key">Unload</button>
+              <button class="btn-secondary sm danger" @click="deleteRenderBackend(b.id)">Remove</button>
+            </div>
+          </div>
+        </template>
+      </div>
+    </div>
+  </div><!-- /#backends-view -->
+
   <!-- ═══ VIEW: ERRORS ════════════════════════════════════ -->
   <div id="errors-view" x-show="activeTab === 'errors'">
 
@@ -1362,8 +1494,8 @@
 
 
   <!-- ═══ VIEW: TI TRAINING ══════════════════════════════ -->
-  <div id="ti-view" x-show="activeTab === 'ti'" x-data="ti()"
-       x-effect="if (activeTab === 'ti') { loadGalleries(); loadEmbeddings(); }">
+  <div id="ti-view" x-show="activeTab === 'ti' && !thinClient" x-data="ti()"
+       x-effect="if (activeTab === 'ti' && !thinClient) { loadGalleries(); loadEmbeddings(); }">
     <div class="fs-header">
       <div class="fs-header-left">
         <h1 class="fs-title">Textual Inversion Training</h1>

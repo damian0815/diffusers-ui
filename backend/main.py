@@ -25,22 +25,37 @@ from backend.model_registry.registry import ModelRegistry
 from backend.model_registry.lora_registry import LoraRegistry
 from backend.pipeline.preview import PreviewBroadcaster
 from backend.pipeline.worker import PipelineWorker
+from backend.render_backend.pool import RemotePoolBackend, RenderBackendRegistry
 from backend.training.embeddings import EmbeddingService
-from backend.api import queue, images, boards, models, websocket, loras, training, bsf
+from backend.api import queue, images, boards, models, websocket, loras, training, bsf, render_backends
 
 logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # Application-level singletons (shared across requests via app.state)
 # ---------------------------------------------------------------------------
-runtime_mode = resolve_runtime_mode(settings.mode)
 queue_store   = QueueStore(session_factory=AsyncSessionLocal)
 queue_manager = QueueManager(store=queue_store)
 model_registry = ModelRegistry(settings.models_json)
 lora_registry = LoraRegistry(settings.loras_json, legacy_dir=settings.loras_dir)
+render_backend_registry = RenderBackendRegistry(settings.render_backends_json)
 broadcaster = PreviewBroadcaster()
 embedding_service = EmbeddingService()
 embedding_service.scan()
+
+_base_mode = resolve_runtime_mode(settings.mode)
+_remote_pool_active = bool(render_backend_registry.enabled())
+if settings.mode.strip().lower() == "auto" and _remote_pool_active:
+    runtime_mode = "remote"
+else:
+    runtime_mode = _base_mode
+
+remote_pool = RemotePoolBackend(
+    registry=render_backend_registry,
+    broadcaster=broadcaster,
+    lora_registry=lora_registry,
+    embedding_service=embedding_service,
+)
 
 if runtime_mode == "local":
     from backend.model_registry.loader import PipelineLoader
@@ -73,11 +88,13 @@ if runtime_mode == "local":
         pipeline_loader, model_registry, queue_manager, worker, broadcaster
     )
 else:
-    from backend.render_backend.protocol import UnconfiguredRemoteBackend
-
-    logger.info("Starting in thin-client (remote) mode (DIFFUSERS_UI_MODE=%s).", settings.mode)
+    logger.info(
+        "Starting in thin-client (remote) mode (DIFFUSERS_UI_MODE=%s, enabled_remote=%d).",
+        settings.mode,
+        len(render_backend_registry.enabled()),
+    )
     pipeline_loader = None
-    render_backend = UnconfiguredRemoteBackend()
+    render_backend = remote_pool
     worker = PipelineWorker(
         queue=queue_manager,
         registry=model_registry,
@@ -270,6 +287,8 @@ app.state.mode = runtime_mode
 app.state.queue = queue_manager
 app.state.registry = model_registry
 app.state.lora_registry = lora_registry
+app.state.render_backend_registry = render_backend_registry
+app.state.remote_pool = remote_pool
 app.state.broadcaster = broadcaster
 app.state.loader = pipeline_loader
 app.state.render_backend = render_backend
@@ -286,6 +305,7 @@ app.include_router(websocket.router)
 app.include_router(loras.router)
 app.include_router(training.router)
 app.include_router(bsf.router)
+app.include_router(render_backends.router)
 
 # Serve the frontend as static files (must be last — catch-all)
 _frontend_dir = resources.frontend_dir()
