@@ -642,12 +642,14 @@ class LocalRenderBackend:
         seeds = [item.params.seed for item in batch]
         trained_null_flags = [i.params.null_conditioning == "trained" for i in batch]
 
+        from backend.pipeline import worker as _worker_mod
+
         try:
             if entry.use_compel and caps.compel:
                 encoder = prompt_encoder_for(entry.base)
                 if encoder == "sana":
                     prompt_kwargs: dict = await asyncio.to_thread(
-                        build_sana_prompt_embeds,
+                        _worker_mod.build_sana_prompt_embeds,
                         pipeline,
                         prompts,
                         neg_prompts,
@@ -655,11 +657,11 @@ class LocalRenderBackend:
                     )
                 elif encoder == "zimage":
                     prompt_kwargs = await asyncio.to_thread(
-                        build_zimage_prompt_embeds, pipeline, prompts, neg_prompts
+                        _worker_mod.build_zimage_prompt_embeds, pipeline, prompts, neg_prompts
                     )
                 else:
                     prompt_kwargs = await asyncio.to_thread(
-                        build_prompt_embeds,
+                        _worker_mod.build_prompt_embeds,
                         pipeline,
                         prompts,
                         neg_prompts,
@@ -670,7 +672,7 @@ class LocalRenderBackend:
                 for wanted, n in zip(trained_null_flags, neg_prompts)
             ):
                 prompt_kwargs = await asyncio.to_thread(
-                    build_sana_prompt_embeds_native,
+                    _worker_mod.build_sana_prompt_embeds_native,
                     pipeline,
                     prompts,
                     neg_prompts,
@@ -750,7 +752,7 @@ class LocalRenderBackend:
                 return
             for i, item in enumerate(batch):
                 try:
-                    preview = latents_to_preview_image(
+                    preview = _worker_mod.latents_to_preview_image(
                         sample[i : i + 1],
                         variant=preview_variant,
                         pipeline=pipe,

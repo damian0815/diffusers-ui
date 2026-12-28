@@ -92,6 +92,34 @@ def _should_use_nag(caps, params) -> bool:
     return bool(caps.nag) and nag_requested(params)
 
 
+# Lazy-forwarding shims for prompt encoders & preview decoder so worker.py
+# stays torch-free on thin clients while preserving monkeypatch seams on
+# backend.pipeline.worker.* used by existing unit/integration tests.
+def build_prompt_embeds(*args, **kwargs):
+    from backend.pipeline.compel_encoder import build_prompt_embeds as _fn
+    return _fn(*args, **kwargs)
+
+
+def build_sana_prompt_embeds(*args, **kwargs):
+    from backend.pipeline.compel_encoder import build_sana_prompt_embeds as _fn
+    return _fn(*args, **kwargs)
+
+
+def build_sana_prompt_embeds_native(*args, **kwargs):
+    from backend.pipeline.compel_encoder import build_sana_prompt_embeds_native as _fn
+    return _fn(*args, **kwargs)
+
+
+def build_zimage_prompt_embeds(*args, **kwargs):
+    from backend.pipeline.compel_encoder import build_zimage_prompt_embeds as _fn
+    return _fn(*args, **kwargs)
+
+
+def latents_to_preview_image(*args, **kwargs):
+    from backend.pipeline.preview import latents_to_preview_image as _fn
+    return _fn(*args, **kwargs)
+
+
 class _GenerationTimingTracker:
     """Rolling-window tracker for generation speed (images/sec)."""
 

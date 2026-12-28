@@ -1,0 +1,457 @@
+"""End-to-end integration tests for the remote GPU pool (diffusers-ui-tqm.7).
+
+Uses real PipelineWorker + QueueManager + ModelRegistry + RemotePoolBackend
+against mocked render_node ASGI apps (no GPU, no network sockets).
+"""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import os
+import subprocess
+import sys
+from unittest.mock import AsyncMock, MagicMock
+
+import httpx
+import pytest
+from httpx import ASGITransport, AsyncClient
+from PIL import Image as PILImage
+
+from backend.domain import ItemStatus, ModelEntry, QueueItem
+from backend.model_registry.registry import ModelRegistry
+from backend.pipeline.worker import PipelineWorker
+from backend.queue.manager import QueueManager
+from backend.render_backend.pool import RemotePoolBackend, RenderBackendRegistry
+from backend.render_backend.protocol import (
+    BatchCancelledEvent,
+    BatchCompletedEvent,
+    BatchProcessingEvent,
+    CompletedImage,
+    ModelLoadingEvent,
+    PreviewFrameEvent,
+)
+from backend.render_node.app import create_render_node_app
+from backend.render_node.gpu import GpuStatus
+from tests.conftest import make_params
+
+
+def _gpu_ok(*args, **kwargs) -> GpuStatus:
+    return GpuStatus(
+        device="cuda",
+        gpu_name="Fake RTX 4090",
+        free_vram_bytes=20 * 1024**3,
+        total_vram_bytes=24 * 1024**3,
+        process_reserved_bytes=2 * 1024**3,
+        external_used_bytes=0,
+        busy_other_process=False,
+        can_render_bs1=True,
+    )
+
+
+def _gpu_busy(*args, **kwargs) -> GpuStatus:
+    return GpuStatus(
+        device="cuda",
+        gpu_name="Fake RTX 4090",
+        free_vram_bytes=256 * 1024**2,
+        total_vram_bytes=24 * 1024**3,
+        process_reserved_bytes=0,
+        external_used_bytes=23 * 1024**3,
+        busy_other_process=True,
+        can_render_bs1=False,
+        reason="external process using VRAM",
+    )
+
+
+class _OfflineTransport(httpx.AsyncBaseTransport):
+    async def handle_async_request(self, request):
+        raise httpx.ConnectError("connection refused")
+
+
+class _MockNodeBackend:
+    """Configurable render backend for mocked render_node ASGI apps."""
+
+    def __init__(
+        self,
+        *,
+        color: str = "green",
+        max_bs: int = 2,
+        disconnect_mid_batch: bool = False,
+        wait_for_cancel: bool = False,
+    ) -> None:
+        self.color = color
+        self.max_bs = max_bs
+        self.disconnect_mid_batch = disconnect_mid_batch
+        self.wait_for_cancel = wait_for_cancel
+        self.loaded_model_key: str | None = None
+        self.probe_batch_size: int = max_bs
+        self.vae_slicing: bool = False
+        self.cancel_event = asyncio.Event()
+        self.preview_sent = asyncio.Event()
+        self.render_calls = 0
+
+    def set_max_batch_size(self, n: int) -> None:
+        pass
+
+    def set_vae_slicing(self, enabled: bool) -> None:
+        self.vae_slicing = enabled
+
+    def save_batch_state(self) -> None:
+        pass
+
+    def load_batch_state(self) -> None:
+        pass
+
+    async def get_max_batch_size(self, pixel_area: int, model_entry=None) -> int:
+        return self.max_bs
+
+    async def render_batch(self, batch, model_entry):
+        self.render_calls += 1
+        self.loaded_model_key = model_entry.key
+        yield ModelLoadingEvent(model_key=model_entry.key, model_name=model_entry.name)
+        yield BatchProcessingEvent(item_ids=[i.item_id for i in batch])
+
+        if self.disconnect_mid_batch:
+            # Close stream abruptly without yielding a terminal event.
+            return
+
+        yield PreviewFrameEvent(
+            item_id=batch[0].item_id,
+            step=1,
+            total_steps=4,
+            jpeg_bytes=b"\xff\xd8\xff\xe0preview",
+        )
+        self.preview_sent.set()
+
+        if self.wait_for_cancel:
+            await asyncio.wait_for(self.cancel_event.wait(), timeout=5.0)
+            yield BatchCancelledEvent()
+            return
+
+        yield BatchCompletedEvent(
+            images=[
+                CompletedImage(
+                    item_id=i.item_id,
+                    pil_image=PILImage.new("RGB", (64, 64), self.color),
+                    width=64,
+                    height=64,
+                )
+                for i in batch
+            ],
+            elapsed_seconds=0.1,
+        )
+
+    def request_cancel(self) -> None:
+        self.cancel_event.set()
+
+    async def cancel(self) -> None:
+        self.cancel_event.set()
+
+    async def unload_model(self) -> bool:
+        self.loaded_model_key = None
+        return True
+
+
+def _setup_model_registry(tmp_path) -> tuple[ModelRegistry, ModelEntry]:
+    reg = ModelRegistry(tmp_path / "models.json")
+    entry = reg.add(
+        ModelEntry(
+            key="test_sd1",
+            name="Test SD1",
+            base="sd-1",
+            source="org/test-sd1",
+            source_type="hf_repo_id",
+        )
+    )
+    return reg, entry
+
+
+async def _wait_for_status(queue: QueueManager, item_id: int, target: ItemStatus, timeout: float = 5.0):
+    deadline = asyncio.get_running_loop().time() + timeout
+    while asyncio.get_running_loop().time() < deadline:
+        item = queue.get_item(item_id)
+        if item is not None and item.status == target:
+            return item
+        await asyncio.sleep(0.02)
+    item = queue.get_item(item_id)
+    raise AssertionError(f"Item {item_id} did not reach {target}; current={item.status if item else None}")
+
+
+@pytest.mark.asyncio
+async def test_e2e_round_robin_failover_offline_busy_healthy(tmp_path, monkeypatch):
+    """Offline node + 503 gpu_busy node -> seamlessly fails over to healthy node."""
+    from backend import config as cfg_mod
+
+    monkeypatch.setattr(cfg_mod.settings, "images_dir", tmp_path / "images")
+    monkeypatch.setattr(cfg_mod.settings, "thumbnails_dir", tmp_path / "images" / "thumbs")
+
+    model_reg, entry = _setup_model_registry(tmp_path)
+    pool_reg = RenderBackendRegistry(tmp_path / "backends.json")
+    b_off = pool_reg.add(name="Offline", url="http://node-off", token="t")
+    b_busy = pool_reg.add(name="Busy", url="http://node-busy", token="t")
+    b_ok = pool_reg.add(name="Healthy", url="http://node-ok", token="t")
+
+    busy_app = create_render_node_app(
+        token="t", cache_dir=tmp_path / "c_busy", render_backend=_MockNodeBackend(), gpu_probe=_gpu_busy
+    )
+    ok_be = _MockNodeBackend(color="green", max_bs=2)
+    ok_app = create_render_node_app(
+        token="t", cache_dir=tmp_path / "c_ok", render_backend=ok_be, gpu_probe=_gpu_ok
+    )
+
+    def make_client(cfg):
+        if cfg.id == b_off.id:
+            return AsyncClient(transport=_OfflineTransport(), base_url=cfg.url)
+        if cfg.id == b_busy.id:
+            return AsyncClient(transport=ASGITransport(app=busy_app), base_url=cfg.url)
+        return AsyncClient(transport=ASGITransport(app=ok_app), base_url=cfg.url)
+
+    queue = QueueManager()
+    broadcaster = MagicMock()
+    broadcaster.broadcast = AsyncMock()
+    broadcaster.broadcast_event = AsyncMock()
+
+    pool = RemotePoolBackend(
+        pool_reg,
+        broadcaster=broadcaster,
+        client_factory=make_client,
+        cooldown_s=60.0,
+        backoff_initial_s=0.05,
+    )
+    worker = PipelineWorker(
+        queue=queue,
+        registry=model_reg,
+        broadcaster=broadcaster,
+        render_backend=pool,
+    )
+
+    worker_task = asyncio.create_task(worker.run())
+    try:
+        items = [await queue.enqueue(QueueItem(params=make_params(model_key=entry.key)))]
+        done = await _wait_for_status(queue, items[0].item_id, ItemStatus.COMPLETED)
+        assert done.output_image_name is not None
+        assert (tmp_path / "images" / done.output_image_name).is_file()
+        assert ok_be.render_calls == 1
+        assert pool._state_for(b_off.id).status == "offline"
+        assert pool._state_for(b_busy.id).status == "busy"
+    finally:
+        await worker.stop()
+        worker_task.cancel()
+        try:
+            await worker_task
+        except asyncio.CancelledError:
+            pass
+
+
+@pytest.mark.asyncio
+async def test_e2e_mid_batch_disconnect_requeues_and_fails_over(tmp_path, monkeypatch):
+    """Node 1 disconnects mid-batch -> item returns to pending (never failed) and
+    completes on Node 2."""
+    from backend import config as cfg_mod
+
+    monkeypatch.setattr(cfg_mod.settings, "images_dir", tmp_path / "images")
+    monkeypatch.setattr(cfg_mod.settings, "thumbnails_dir", tmp_path / "images" / "thumbs")
+
+    model_reg, entry = _setup_model_registry(tmp_path)
+    pool_reg = RenderBackendRegistry(tmp_path / "backends.json")
+    b_drop = pool_reg.add(name="Flaky", url="http://node-drop", token="")
+    b_good = pool_reg.add(name="Solid", url="http://node-good", token="")
+
+    drop_be = _MockNodeBackend(disconnect_mid_batch=True)
+    drop_app = create_render_node_app(
+        token="", cache_dir=tmp_path / "c_drop", render_backend=drop_be, gpu_probe=_gpu_ok
+    )
+    good_be = _MockNodeBackend(color="purple")
+    good_app = create_render_node_app(
+        token="", cache_dir=tmp_path / "c_good", render_backend=good_be, gpu_probe=_gpu_ok
+    )
+
+    def make_client(cfg):
+        app = drop_app if cfg.id == b_drop.id else good_app
+        return AsyncClient(transport=ASGITransport(app=app), base_url=cfg.url)
+
+    queue = QueueManager()
+    broadcaster = MagicMock()
+    broadcaster.broadcast = AsyncMock()
+    broadcaster.broadcast_event = AsyncMock()
+
+    pool = RemotePoolBackend(
+        pool_reg,
+        broadcaster=broadcaster,
+        client_factory=make_client,
+        cooldown_s=60.0,
+        backoff_initial_s=0.05,
+    )
+    worker = PipelineWorker(
+        queue=queue,
+        registry=model_reg,
+        broadcaster=broadcaster,
+        render_backend=pool,
+    )
+
+    worker_task = asyncio.create_task(worker.run())
+    try:
+        items = [await queue.enqueue(QueueItem(params=make_params(model_key=entry.key)))]
+        done = await _wait_for_status(queue, items[0].item_id, ItemStatus.COMPLETED)
+        assert done.error is None
+        assert drop_be.render_calls == 1
+        assert good_be.render_calls == 1
+        assert pool._state_for(b_drop.id).in_cooldown() is True
+    finally:
+        await worker.stop()
+        worker_task.cancel()
+        try:
+            await worker_task
+        except asyncio.CancelledError:
+            pass
+
+
+@pytest.mark.asyncio
+async def test_e2e_sha256_lora_resync_after_file_modification(tmp_path, monkeypatch):
+    """Overwriting a LoRA file with the same filename triggers automatic SHA-256 re-sync."""
+    from backend import config as cfg_mod
+
+    loras_dir = tmp_path / "loras"
+    loras_dir.mkdir()
+    monkeypatch.setattr(cfg_mod.settings, "images_dir", tmp_path / "images")
+    monkeypatch.setattr(cfg_mod.settings, "thumbnails_dir", tmp_path / "images" / "thumbs")
+    monkeypatch.setattr(cfg_mod.settings, "loras_dir", loras_dir)
+
+    lora_path = loras_dir / "portrait.safetensors"
+    v1_bytes = b"lora-weights-version-1"
+    v2_bytes = b"lora-weights-version-2-retrained"
+    lora_path.write_bytes(v1_bytes)
+    sha1 = hashlib.sha256(v1_bytes).hexdigest()
+    sha2 = hashlib.sha256(v2_bytes).hexdigest()
+
+    model_reg, entry = _setup_model_registry(tmp_path)
+    pool_reg = RenderBackendRegistry(tmp_path / "backends.json")
+    pool_reg.add(name="GPU1", url="http://node1", token="")
+
+    node_app = create_render_node_app(
+        token="", cache_dir=tmp_path / "node_cache", render_backend=_MockNodeBackend(), gpu_probe=_gpu_ok
+    )
+    pool = RemotePoolBackend(
+        pool_reg,
+        client_factory=lambda cfg: AsyncClient(transport=ASGITransport(app=node_app), base_url=cfg.url),
+    )
+    queue = QueueManager()
+    broadcaster = MagicMock()
+    broadcaster.broadcast = AsyncMock()
+    broadcaster.broadcast_event = AsyncMock()
+    worker = PipelineWorker(
+        queue=queue,
+        registry=model_reg,
+        broadcaster=broadcaster,
+        render_backend=pool,
+    )
+
+    # First render syncs v1
+    item1 = QueueItem(
+        params=make_params(
+            model_key=entry.key,
+            lora_keys=["portrait.safetensors"],
+            lora_strengths=[0.8],
+        )
+    )
+    await worker._run_batch([item1])
+    assert node_app.state.asset_store.has("lora", sha1) is True
+    assert node_app.state.asset_store.has("lora", sha2) is False
+
+    # Overwrite same filename on thin client
+    lora_path.write_bytes(v2_bytes)
+    st = lora_path.stat()
+    os.utime(lora_path, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000))
+
+    # Second render automatically re-syncs v2
+    item2 = QueueItem(
+        params=make_params(
+            model_key=entry.key,
+            lora_keys=["portrait.safetensors"],
+            lora_strengths=[0.8],
+        )
+    )
+    await worker._run_batch([item2])
+    assert node_app.state.asset_store.has("lora", sha2) is True
+
+
+@pytest.mark.asyncio
+async def test_e2e_live_preview_and_cancel_propagation(tmp_path, monkeypatch):
+    """Live preview frames stream back to PreviewBroadcaster and cancel propagates
+    to the remote render node via POST /render/cancel."""
+    from backend import config as cfg_mod
+
+    monkeypatch.setattr(cfg_mod.settings, "images_dir", tmp_path / "images")
+    monkeypatch.setattr(cfg_mod.settings, "thumbnails_dir", tmp_path / "images" / "thumbs")
+
+    model_reg, entry = _setup_model_registry(tmp_path)
+    pool_reg = RenderBackendRegistry(tmp_path / "backends.json")
+    pool_reg.add(name="GPU1", url="http://node1", token="tok")
+
+    slow_be = _MockNodeBackend(wait_for_cancel=True)
+    node_app = create_render_node_app(
+        token="tok", cache_dir=tmp_path / "node_cache", render_backend=slow_be, gpu_probe=_gpu_ok
+    )
+    pool = RemotePoolBackend(
+        pool_reg,
+        client_factory=lambda cfg: AsyncClient(transport=ASGITransport(app=node_app), base_url=cfg.url),
+    )
+    queue = QueueManager()
+    broadcaster = MagicMock()
+    broadcaster.broadcast = AsyncMock()
+    broadcaster.broadcast_event = AsyncMock()
+
+    worker = PipelineWorker(
+        queue=queue,
+        registry=model_reg,
+        broadcaster=broadcaster,
+        render_backend=pool,
+    )
+
+    worker_task = asyncio.create_task(worker.run())
+    try:
+        items = [await queue.enqueue(QueueItem(params=make_params(model_key=entry.key)))]
+        await asyncio.wait_for(slow_be.preview_sent.wait(), timeout=5.0)
+
+        # Cancel in-flight remote generation -> propagates POST /render/cancel
+        worker.cancel_generation()
+        cancelled = await _wait_for_status(queue, items[0].item_id, ItemStatus.CANCELLED)
+        assert cancelled.status == ItemStatus.CANCELLED
+        assert slow_be.cancel_event.is_set() is True
+        # Preview frame streamed from the remote node was forwarded to PreviewBroadcaster
+        broadcaster.broadcast.assert_awaited()
+        call_args = broadcaster.broadcast.await_args_list[0].args
+        assert call_args[0] == items[0].item_id
+        assert call_args[3] == b"\xff\xd8\xff\xe0preview"
+    finally:
+        await worker.stop()
+        worker_task.cancel()
+        try:
+            await worker_task
+        except asyncio.CancelledError:
+            pass
+
+
+def test_e2e_remote_mode_forced_even_when_torch_installed():
+    """DIFFUSERS_UI_MODE=remote forces thin-client mode even if torch is present."""
+    script = r"""
+import os
+os.environ["DIFFUSERS_UI_MODE"] = "remote"
+import backend.main as main_mod
+assert main_mod.runtime_mode == "remote"
+assert main_mod.app.state.mode == "remote"
+assert main_mod.app.state.loader is None
+assert main_mod.app.state.ti_trainer is None
+assert main_mod.app.state.bsf_service is None
+print("REMOTE_MODE_OK")
+"""
+    env = os.environ.copy()
+    env["DIFFUSERS_UI_MODE"] = "remote"
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=30,
+    )
+    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+    assert "REMOTE_MODE_OK" in proc.stdout

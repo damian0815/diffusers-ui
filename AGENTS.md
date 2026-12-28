@@ -8,6 +8,13 @@ Do not download large model files here. Instead use the remote GPU at
 
 Check for contention (nvidia-smi or a torch lib call) before launching memory heavy processes.
 
+## Split Thin-Client / Remote Render Pool (`diffusers-ui-tqm`)
+
+- **Modes (`DIFFUSERS_UI_MODE`)**: `auto` (default — local when `torch` is installed and no remote pool is active; thin-client when `torch` is absent or enabled remote backends exist in `render_backends.json`), `local`, or `remote` (forces thin-client even when `torch` is installed). Lightweight thin-client deps live in `requirements-thin.txt`. In thin-client mode, `PipelineLoader`, `TITrainer`, and `BSFService` are skipped (training/BSF endpoints return 501 / disabled and the TI Training tab is hidden).
+- **RenderBackend abstraction (`backend/render_backend/`)**: `PipelineWorker` consumes a `RenderEvent` async stream from `RenderBackend` (`LocalRenderBackend` in-process vs `RemotePoolBackend` over HTTP/NDJSON). `BackendLifecycle` (`ManualLifecycle` no-op in v1) is wired into the acquire path for future Vast.ai/RunPod start/stop hooks.
+- **Standalone render node (`backend/render_node/app.py`)**: run on each GPU box via `DIFFUSERS_UI_RENDER_TOKEN=<tok> uvicorn backend.render_node.app:app --host 127.0.0.1 --port 8766` and forward over SSH (`ssh -N -L 8766:127.0.0.1:8766 user@gpu-box`). Checks `torch.cuda.mem_get_info()` and returns `503 gpu_busy` if external VRAM contention prevents safe `bs=1` rendering; returns `404 model_unavailable` for missing local paths; auto-downloads HF repos using the GPU box's own `HF_TOKEN`.
+- **Failover & asset sync**: `RemotePoolBackend` round-robins across enabled nodes, probing `GET /status` for `max_batch_size` before `dequeue_matching()` locally. Unreachable hosts, `503 gpu_busy`, `404 model_unavailable`, and mid-batch stream disconnects cool down the node and return items to `pending` (never `failed`), broadcasting `render_pool_status` with backoff countdown + manual `POST /api/v1/render-backends/retry_now`. Thin client is master for LoRAs, TI embeddings, and init/ref images, syncing only missing SHA-256 hashes via `POST /assets/check` + `PUT /assets/{kind}/{sha256}` (keyed by `(path, mtime_ns, size)` so overwritten LoRAs re-sync automatically).
+
 ## Run
 
 ```bash
