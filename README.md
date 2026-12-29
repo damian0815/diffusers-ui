@@ -11,7 +11,6 @@ python -m pip install diffusers-ui
 diffusers-ui
 ```
 
-
 ## Run
 
 ```bash
