@@ -13,7 +13,7 @@ logging.basicConfig(
 from fastapi import FastAPI
 from fastapi.staticfiles import StaticFiles
 
-from backend.config import resolve_runtime_mode, settings
+from backend.config import resolve_runtime_mode, settings, torch_available
 from backend import resources
 from backend.domain import _init_counter
 from backend.gallery.db import init_db, AsyncSessionLocal
@@ -43,12 +43,12 @@ broadcaster = PreviewBroadcaster()
 embedding_service = EmbeddingService()
 embedding_service.scan()
 
-_base_mode = resolve_runtime_mode(settings.mode)
-_remote_pool_active = bool(render_backend_registry.enabled())
-if settings.mode.strip().lower() == "auto" and _remote_pool_active:
-    runtime_mode = "remote"
-else:
-    runtime_mode = _base_mode
+runtime_mode = resolve_runtime_mode(settings.mode)
+if runtime_mode == "local" and not torch_available():
+    raise RuntimeError(
+        "PyTorch is not installed; restart with --mode remote "
+        "(or set DIFFUSERS_UI_MODE=remote) to use remote GPUs."
+    )
 
 remote_pool = RemotePoolBackend(
     registry=render_backend_registry,

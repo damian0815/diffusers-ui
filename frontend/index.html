@@ -54,7 +54,7 @@
         GPUs
         <span class="nav-badge"
               :class="{'error-badge': poolStatus.all_unavailable}"
-              x-show="poolStatus.total_count > 0 || poolStatus.all_unavailable"
+              x-show="thinClient && (poolStatus.total_count > 0 || poolStatus.all_unavailable)"
               x-text="poolStatus.all_unavailable ? '!' : poolStatus.enabled_count"></span>
       </button>
     </div>
@@ -1354,9 +1354,9 @@
       <div class="fs-header-left">
         <h1 class="fs-title">Remote GPU Pool</h1>
         <span class="fs-subtitle"
-              x-text="thinClient ? 'Thin-client mode (remote rendering)' : (poolStatus.enabled_count > 0 ? `${poolStatus.enabled_count} remote GPU(s) active` : 'Local rendering mode')"></span>
+              x-text="thinClient ? 'Remote rendering mode' : 'Local rendering mode'"></span>
       </div>
-      <div class="fs-header-actions">
+      <div class="fs-header-actions" x-show="thinClient">
         <button class="btn-secondary" @click="loadRenderBackends()" title="Refresh status">↻ Refresh</button>
         <button class="btn-primary" @click="retryRenderBackendsNow()"
                 x-show="poolStatus.total_count > 0"
@@ -1364,7 +1364,7 @@
       </div>
     </div>
 
-    <div class="pool-unavailable-banner" x-show="poolStatus.all_unavailable" x-transition>
+    <div class="pool-unavailable-banner" x-show="thinClient && poolStatus.all_unavailable" x-transition>
       <div class="pool-banner-text">
         <strong>All remote GPUs are busy or offline.</strong>
         <span class="pool-banner-countdown" x-show="poolRetryCountdown > 0"
@@ -1376,7 +1376,17 @@
     </div>
 
     <div class="fs-body backends-body">
-      <div class="backend-add-card">
+      <div x-show="!thinClient" class="fs-empty">
+        <div class="placeholder-inner">
+          <div class="placeholder-icon">⬡</div>
+          <p>Running in local GPU mode.</p>
+          <p style="font-size:12px;color:var(--text-dim)">
+            Restart with <code>--mode remote</code> to use remote GPUs.
+          </p>
+        </div>
+      </div>
+
+      <div class="backend-add-card" x-show="thinClient">
         <h3>Register Remote Render Node</h3>
         <div class="backend-form-grid">
           <div class="field">
@@ -1405,18 +1415,19 @@
         </div>
       </div>
 
-      <div x-show="poolStatus.backends.length === 0" class="fs-empty">
+      <div x-show="thinClient && poolStatus.backends.length === 0" class="fs-empty">
         <div class="placeholder-inner">
           <div class="placeholder-icon">⬡</div>
-          <p>No remote render nodes registered yet.</p>
+          <p>No remote GPUs configured. Add a GPU to get started.</p>
           <p style="font-size:12px;color:var(--text-dim)">
-            Start <code>uvicorn backend.render_node.app:app --host 127.0.0.1 --port 8766</code> on a GPU box,
+            Start <code>uv run diffusers-ui-render-node</code> on a GPU box,
             forward the port over SSH, and register it above.
+            Restart with <code>--mode local</code> to use the local GPU.
           </p>
         </div>
       </div>
 
-      <div class="backend-list" x-show="poolStatus.backends.length > 0">
+      <div class="backend-list" x-show="thinClient && poolStatus.backends.length > 0">
         <template x-for="b in poolStatus.backends" :key="b.id">
           <div class="backend-card" :class="{'backend-disabled': !b.enabled}">
             <div class="backend-card-main">

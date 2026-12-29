@@ -267,3 +267,53 @@ async def test_render_batch_streams_ndjson_and_uses_node_hf_token(tmp_path, monk
         cancel = await c.post("/render/cancel")
         assert cancel.status_code == 200
         assert stub.cancel_called is True
+
+
+def test_render_node_cli_defaults_and_env_wiring(monkeypatch, tmp_path):
+    import os
+    import uvicorn
+    from backend.render_node import cli as node_cli
+
+    monkeypatch.delenv("HOST", raising=False)
+    monkeypatch.delenv("PORT", raising=False)
+    monkeypatch.delenv("DIFFUSERS_UI_RENDER_TOKEN", raising=False)
+    monkeypatch.delenv("DIFFUSERS_UI_RENDER_CACHE_DIR", raising=False)
+
+    defaults = node_cli.build_parser().parse_args([])
+    assert defaults.host == "127.0.0.1"
+    assert defaults.port == 8766
+    assert defaults.token == ""
+
+    captured = {}
+
+    def fake_run(app_str, **kwargs):
+        captured["app"] = app_str
+        captured["token"] = os.environ.get("DIFFUSERS_UI_RENDER_TOKEN")
+        captured["cache_dir"] = os.environ.get("DIFFUSERS_UI_RENDER_CACHE_DIR")
+        captured["kwargs"] = kwargs
+
+    monkeypatch.setattr(node_cli, "torch_available", lambda: True)
+    monkeypatch.setattr(uvicorn, "run", fake_run)
+
+    cache_path = tmp_path / "my_cache"
+    node_cli.main([
+        "--host", "0.0.0.0",
+        "--port", "9000",
+        "--token", "tok123",
+        "--cache-dir", str(cache_path),
+    ])
+    assert captured["app"] == "backend.render_node.app:app"
+    assert captured["token"] == "tok123"
+    assert captured["cache_dir"] == str(cache_path.resolve())
+    assert cache_path.is_dir()
+    assert captured["kwargs"] == {"host": "0.0.0.0", "port": 9000, "log_level": "info"}
+
+
+def test_render_node_cli_exits_without_torch(monkeypatch, capsys):
+    from backend.render_node import cli as node_cli
+
+    monkeypatch.setattr(node_cli, "torch_available", lambda: False)
+    with pytest.raises(SystemExit) as exc:
+        node_cli.main([])
+    assert exc.value.code == 1
+    assert "PyTorch" in capsys.readouterr().err

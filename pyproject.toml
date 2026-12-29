@@ -38,6 +38,7 @@ dependencies = [
 [project.scripts]
 diffusers-ui = "backend.cli:main"
 diffusers-ui-export = "backend.export_cli:main"
+diffusers-ui-render-node = "backend.render_node.cli:main"
 
 [build-system]
 # setuptools>=68 for the recursive "**" globs in package-data below.

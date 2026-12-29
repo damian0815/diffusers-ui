@@ -12,6 +12,9 @@ from __future__ import annotations
 import argparse
 import os
 from pathlib import Path
+import sys
+
+from backend.config import torch_available
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -38,6 +41,13 @@ def build_parser() -> argparse.ArgumentParser:
         "current directory). Created if missing.",
     )
     parser.add_argument(
+        "--mode",
+        choices=["local", "remote"],
+        default=os.environ.get("DIFFUSERS_UI_MODE", "local").strip().lower() or "local",
+        help="Rendering mode: 'local' uses this machine's GPU, 'remote' uses "
+        "configured remote render nodes (env DIFFUSERS_UI_MODE, default: local).",
+    )
+    parser.add_argument(
         "--log-level",
         default=os.environ.get("LOG_LEVEL", "info"),
         choices=["critical", "error", "warning", "info", "debug", "trace"],
@@ -48,6 +58,15 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> None:
     args = build_parser().parse_args(argv)
+
+    if args.mode == "local" and not torch_available():
+        print(
+            "PyTorch is not installed; restart with --mode remote to use remote GPUs.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    os.environ["DIFFUSERS_UI_MODE"] = args.mode
 
     data_dir = Path(args.data_dir).expanduser().resolve()
     data_dir.mkdir(parents=True, exist_ok=True)

@@ -11,11 +11,11 @@ python -m pip install diffusers-ui
 diffusers-ui
 ```
 
-## Run
+## Run from source
 
 ```bash
 uv sync
-uv run uvicorn backend.main:app --host 127.0.0.1 --port 8765 --reload
+uv run diffusers-ui
 # Open http://localhost:8765
 ```
 
@@ -31,7 +31,7 @@ You can run the UI, SQLite gallery, queue, and LoRA/model catalog on a lightweig
 # On the GPU box (uses the GPU box's HF_TOKEN for gated/private HF repos):
 export DIFFUSERS_UI_RENDER_TOKEN="choose-a-strong-token"
 export HF_TOKEN="hf_..."
-uv run uvicorn backend.render_node.app:app --host 127.0.0.1 --port 8766
+uv run diffusers-ui-render-node
 ```
 
 ### 2. Forward the render node port over SSH
@@ -50,9 +50,15 @@ Lightweight install without `torch`/`diffusers`:
 uv venv .venv-thin
 uv pip install --python .venv-thin -r requirements-thin.txt
 uv pip install --python .venv-thin --no-deps -e .
-DIFFUSERS_UI_MODE=remote .venv-thin/bin/uvicorn backend.main:app --host 127.0.0.1 --port 8765
+.venv-thin/bin/diffusers-ui --mode remote
 ```
 
-(`DIFFUSERS_UI_MODE=auto`, the default, automatically enters thin-client mode when `torch` is absent or when remote backends are enabled in `render_backends.json`; `DIFFUSERS_UI_MODE=local` forces local rendering.)
+Or from a regular checkout with `uv`:
+
+```bash
+uv run diffusers-ui --mode remote
+```
+
+(`--mode` defaults to `local`; pass `--mode remote` or set `DIFFUSERS_UI_MODE=remote` to render on remote GPU nodes instead of the local GPU.)
 
 Open `http://localhost:8765`, switch to the **GPUs** tab, and register each forwarded URL (`http://127.0.0.1:8766`, `http://127.0.0.1:8767`, …) with its bearer token. LoRAs, TI embeddings, and img2img/reference images stay on the thin client and sync on demand by SHA-256 content hash.

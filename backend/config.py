@@ -19,19 +19,18 @@ def torch_available() -> bool:
 
 
 def resolve_runtime_mode(mode: str | None = None) -> str:
-    """Resolve DIFFUSERS_UI_MODE ('auto' | 'local' | 'remote') to 'local' or 'remote'.
+    """Resolve DIFFUSERS_UI_MODE ('local' | 'remote') to 'local' or 'remote'.
 
-    - 'remote' forces thin-client mode even when torch is installed.
-    - 'local' forces local in-process rendering.
-    - 'auto' (default) enables local rendering when torch is installed, and
-      automatically boots in thin-client ('remote') mode when torch is absent.
+    Defaults to 'local'.
     """
-    raw = (mode if mode is not None else os.environ.get("DIFFUSERS_UI_MODE", "auto")).strip().lower()
+    raw = (
+        mode if mode is not None else os.environ.get("DIFFUSERS_UI_MODE", "local")
+    ).strip().lower()
+    if not raw or raw == "local":
+        return "local"
     if raw == "remote":
         return "remote"
-    if raw == "local":
-        return "local"
-    return "local" if torch_available() else "remote"
+    raise ValueError(f"Invalid runtime mode {raw!r}: expected 'local' or 'remote'.")
 
 
 def _detect_device() -> str:
@@ -52,7 +51,7 @@ class Settings:
     host: str = "127.0.0.1"
     port: int = 8765
     mode: str = field(
-        default_factory=lambda: os.environ.get("DIFFUSERS_UI_MODE", "auto")
+        default_factory=lambda: os.environ.get("DIFFUSERS_UI_MODE", "local")
     )
     images_dir: Path = field(default_factory=lambda: Path("images"))
     thumbnails_dir: Path = field(default_factory=lambda: Path("images/thumbs"))
