@@ -240,7 +240,6 @@ function app() {
       await this.fetchLoras();
       await this.loadEmbeddings();
       this._validateRestoredUiState();
-      this._updateResolutionStep();
       this.setupKeyboardShortcuts();
       this.loadWorkerStatus();
       this.loadRenderBackends();
@@ -253,7 +252,6 @@ function app() {
       this._handleTabChange(this.activeTab);
       this.$watch('activeTab', (tab) => this._handleTabChange(tab));
 
-      this.$watch('modelKey', () => this._onModelKeyChange());
       for (const f of UI_STATE_SCALARS) {
         this.$watch(f, () => this._persistUiState());
       }
@@ -506,13 +504,8 @@ function app() {
           })
           .filter(Boolean);
       }
-      this._updateResolutionStep();
-      // A persisted sampler can predate the current base's policy (or be saved
-      // while a different model was selected) — align it with the restored model.
-      this._coerceSamplerToBase();
-      // Same for a persisted CFG typed before the model switched to a
-      // cfg_locked distilled variant (diffusers-ui-zqz).
-      this._coerceCfgToModel();
+      // Align resolution step, sampler, and CFG lock with the restored model.
+      this._conformToModel();
       this.snapResolution();
       this._syncAspectRatioSelection(this.width, this.height);
       this._effectiveAspectRatio();
@@ -1337,6 +1330,11 @@ function app() {
     adoptSettings(what) {
       const meta = this.selectedImageMeta;
       if (!meta) return;
+      if (what === 'all') {
+        if (meta.model_key) this.selectModel(meta.model_key, { applyDefaults: false });
+      } else if (what === 'model') {
+        if (meta.model_key) this.selectModel(meta.model_key);
+      }
       if (what === 'all' || what === 'positive')  { this.prompt = meta.prompt || ''; }
       // The CFG-null choice is part of the negative condition, so it rides with it.
       if (what === 'all' || what === 'negative')  {
@@ -1355,7 +1353,6 @@ function app() {
         });
       }
       if (what === 'all' || what === 'size')    { this._applyIncomingResolution(meta.width, meta.height); }
-      if (what === 'all' || what === 'model')   { this.modelKey = meta.model_key || this.modelKey; }
       if (what === 'all' || what === 'seed')    { this.seed = meta.seed; }
       if (what === 'all' || what === 'steps')   {
         this.steps = meta.steps; this.cfg = meta.cfg;
@@ -1368,6 +1365,9 @@ function app() {
         if (meta.nag_scale != null) this.nagScale = meta.nag_scale;
         if (meta.nag_tau != null)   this.nagTau = meta.nag_tau;
         if (meta.nag_alpha != null) this.nagAlpha = meta.nag_alpha;
+      }
+      if (what === 'all') {
+        this._conformToModel();
       }
       if (what === 'all' && meta.source_image) {
         this.sourceImage = {
@@ -2123,7 +2123,7 @@ function app() {
         if (!resp.ok) return;
         const data = await resp.json();
         this.models = data.models || [];
-        if (this.models.length > 0 && !this.modelKey) this.modelKey = this.models[0].key;
+        if (this.models.length > 0 && !this.modelKey) this.selectModel(this.models[0].key);
         // Advisory panel state for the Models tab; never blocks the list.
         this.loadNullEmbeds();
       } catch (e) {}
@@ -2386,7 +2386,7 @@ function app() {
       try {
         await fetch(`/api/v2/models/${key}`, { method: 'DELETE' });
         await this.loadModels();
-        if (this.modelKey === key) this.modelKey = this.models[0]?.key || '';
+        if (this.modelKey === key) this.selectModel(this.models[0]?.key || '');
       } catch (e) { this._setError('Could not delete model.'); }
     },
 
@@ -2845,7 +2845,7 @@ function app() {
       switch (field) {
         case 'prompt':        this.prompt = meta.prompt || ''; break;
         case 'negPrompt':     this.negativePrompt = meta.negative_prompt || ''; break;
-        case 'model':         if (meta.model_key) this.modelKey = meta.model_key; break;
+        case 'model':         if (meta.model_key) this.selectModel(meta.model_key); break;
         case 'seed':          this.seed = meta.seed; break;
         case 'size':          this._applyIncomingResolution(meta.width, meta.height); break;
         case 'steps':         this.steps = meta.steps; break;
@@ -2927,11 +2927,22 @@ function app() {
       if (lock !== null && this.cfg !== lock) this.cfg = lock;
     },
 
-    // Per-base defaults applied whenever the user switches models (mirrors
-    // how sana resolution snapping already behaves on model change).
-    _onModelKeyChange() {
+    // Enforce model-capability invariants (resolution step, legal sampler,
+    // locked CFG) for the active modelKey without overwriting user/adopted
+    // steps or unlocked CFG.
+    _conformToModel() {
       this._updateResolutionStep();
       this._coerceSamplerToBase();
+      this._coerceCfgToModel();
+    },
+
+    // Switch the active model synchronously. Enforces model invariants via
+    // _conformToModel(), and applies per-base/variant sampling defaults unless
+    // the caller is about to populate those fields itself (e.g. adoptSettings('all')).
+    selectModel(key, { applyDefaults = true } = {}) {
+      this.modelKey = key;
+      this._conformToModel();
+      if (!applyDefaults) return;
       const m = this.models.find(mm => mm.key === this.modelKey);
       if (!m) return;
       // Steps/CFG defaults come from the base's BaseSpec (variant_defaults

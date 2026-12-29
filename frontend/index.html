@@ -260,7 +260,7 @@
 
           <div class="field-group">
             <label class="field-label">Model</label>
-            <select x-model="modelKey">
+            <select x-model="modelKey" @change="selectModel($event.target.value)">
               <template x-for="m in models" :key="m.key">
                 <option :value="m.key" x-text="m.name"></option>
               </template>

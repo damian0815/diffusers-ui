@@ -269,8 +269,9 @@ describe('app _validateRestoredUiState', () => {
   it('applies per-base defaults on model change (krea2 turbo)', () => {
     const c = window.app();
     c.models = [{ key: 'k1', base: 'krea2', name: 'Krea-2-Turbo' }];
-    c.modelKey = 'k1'; c.sampler = 'dpmpp_2m'; c.steps = 20; c.cfg = 7.5;
-    c._onModelKeyChange();
+    c.sampler = 'dpmpp_2m'; c.steps = 20; c.cfg = 7.5;
+    c.selectModel('k1');
+    expect(c.modelKey).toBe('k1');
     expect(c.steps).toBe(8);
     expect(c.cfg).toBe(0.0);
     expect(c.sampler).toBe('euler_flowmatch_dynshift'); // dpmpp coerced away
@@ -279,8 +280,8 @@ describe('app _validateRestoredUiState', () => {
   it('applies per-base defaults on model change (openmoss 50/3.0)', () => {
     const c = window.app();
     c.models = [{ key: 'm1', base: 'openmoss', name: 'MOSS-Image-Base' }];
-    c.modelKey = 'm1'; c.sampler = 'euler_a'; c.steps = 20; c.cfg = 7.5;
-    c._onModelKeyChange();
+    c.sampler = 'euler_a'; c.steps = 20; c.cfg = 7.5;
+    c.selectModel('m1');
     expect(c.steps).toBe(50);
     expect(c.cfg).toBe(3.0);
     expect(c.sampler).toBe('euler_flowmatch_dynshift');
@@ -301,8 +302,8 @@ describe('app _validateRestoredUiState', () => {
   it('keeps flow-match samplers untouched when switching to openmoss', () => {
     const c = window.app();
     c.models = [{ key: 'm1', base: 'openmoss', name: 'MOSS' }];
-    c.modelKey = 'm1'; c.sampler = 'euler_flowmatch_shift8';
-    c._onModelKeyChange();
+    c.sampler = 'euler_flowmatch_shift8';
+    c.selectModel('m1');
     expect(c.sampler).toBe('euler_flowmatch_shift8');
   });
 
@@ -323,14 +324,12 @@ describe('app _validateRestoredUiState', () => {
     const c = window.app();
     c.models = [{ key: 'x', base: 'sd-1', name: 'SD' },
                 { key: 's1', base: 'sana', name: 'SANA' }];
-    c.modelKey = 'x'; c.sampler = 'euler_a';
-    c._onModelKeyChange();
+    c.sampler = 'euler_a';
+    c.selectModel('x');
     expect(c.sampler).toBe('euler_a');          // legal on the SD base
-    c.modelKey = 's1';
-    c._onModelKeyChange();
+    c.selectModel('s1');
     expect(c.sampler).toBe('euler_flowmatch_dynshift');
-    c.modelKey = 'x';
-    c._onModelKeyChange();
+    c.selectModel('x');
     expect(c.sampler).toBe('dpmpp_2m');         // sana's flow sampler is illegal here
   });
 
@@ -509,7 +508,7 @@ describe('dynamic BaseSpec hydration (hrp.3)', () => {
     expect(window.guessBaseFromId('acme-2-xl')).toBe('acme');
   });
 
-  it('_onModelKeyChange applies injected sampling defaults + resolution step', () => {
+  it('selectModel applies injected sampling defaults + resolution step', () => {
     window.setBaseSpecs(ACME_SPECS);
     const c = window.app();
     c.availableBases = window.getBaseSpecs();
@@ -517,8 +516,8 @@ describe('dynamic BaseSpec hydration (hrp.3)', () => {
 
     // variant default wins when the model name contains its substring
     c.models = [{ key: 'a1', base: 'acme', name: 'Acme-Turbo-Lite' }];
-    c.modelKey = 'a1'; c.steps = 20; c.cfg = 7.5; c.sampler = 'dpmpp_2m';
-    c._onModelKeyChange();
+    c.steps = 20; c.cfg = 7.5; c.sampler = 'dpmpp_2m';
+    c.selectModel('a1');
     expect(c.steps).toBe(6);
     expect(c.cfg).toBe(0.0);
     expect(c.resolutionStep).toBe(16);
@@ -526,17 +525,99 @@ describe('dynamic BaseSpec hydration (hrp.3)', () => {
 
     // otherwise the base's plain defaults
     c.models = [{ key: 'a2', base: 'acme', name: 'Acme Base' }];
-    c.modelKey = 'a2'; c.steps = 20; c.cfg = 7.5;
-    c._onModelKeyChange();
+    c.steps = 20; c.cfg = 7.5;
+    c.selectModel('a2');
     expect(c.steps).toBe(30);
     expect(c.cfg).toBe(5.0);
 
     // an unknown base keeps the user's values
     c.models = [{ key: 'z', base: 'not-hydrated', name: 'X' }];
-    c.modelKey = 'z'; c.steps = 21; c.cfg = 6.5;
-    c._onModelKeyChange();
+    c.steps = 21; c.cfg = 6.5;
+    c.selectModel('z');
     expect(c.steps).toBe(21);
     expect(c.cfg).toBe(6.5);
+  });
+
+  it('selectModel({ applyDefaults: false }) conforms invariants without clobbering steps/cfg', () => {
+    window.setBaseSpecs(ACME_SPECS);
+    const c = window.app();
+    c.models = [
+      { key: 's1', base: 'sana', name: 'SANA 1.5' },
+      { key: 'a1', base: 'acme', name: 'Acme-Turbo-Lite' },
+    ];
+    c.selectModel('s1');
+    expect(c.resolutionStep).toBe(32);
+
+    c.steps = 12; c.cfg = 3.5; c.sampler = 'dpmpp_2m';
+    c.selectModel('a1', { applyDefaults: false });
+    expect(c.modelKey).toBe('a1');
+    expect(c.resolutionStep).toBe(16);
+    expect(c.sampler).toBe('euler_flowmatch_dynshift');
+    expect(c.steps).toBe(12);
+    expect(c.cfg).toBe(3.5);
+  });
+
+  it('adoptSettings("all") switches model before snapping size and preserves adopted steps', () => {
+    window.setBaseSpecs([
+      {
+        id: 'zimage', label: 'Z-Image', badge_label: 'ZI', name_patterns: ['z-image'],
+        default_steps: 28, default_cfg: 4.0,
+        variant_defaults: [{ substring: 'turbo', steps: 9, cfg: 0.0, cfg_locked: true }],
+        allowed_samplers: FLOW_SAMPLERS,
+        capabilities: { ...window.DEFAULT_SD_CAPS, resolutionStep: 16, schedulerSwap: false },
+      },
+      ...API_BASE_SPECS,
+    ]);
+    const c = window.app();
+    c.models = [
+      { key: 'sana1', base: 'sana', name: 'SANA 1.5' },
+      { key: 'zi1', base: 'zimage', name: 'Z-Image-Turbo' },
+    ];
+    // Start on SANA (resolutionStep = 32)
+    c.selectModel('sana1');
+    expect(c.resolutionStep).toBe(32);
+
+    // Adopt a Z-Image-Turbo render with width=912 (divisible by 16, NOT 32) and steps=8 (≠ default 9)
+    c.selectedImageMeta = {
+      prompt: 'a cat', negative_prompt: '', model_key: 'zi1',
+      width: 912, height: 1024, steps: 8, cfg: 0,
+      cfg_rescale_multiplier: 0, sampler: 'euler_flowmatch_dynshift',
+      prediction_type: 'default', seed: 123,
+    };
+    c.adoptSettings('all');
+    expect(c.modelKey).toBe('zi1');
+    expect(c.resolutionStep).toBe(16);
+    expect(c.width).toBe(912);   // not snapped to 928 by stale step-32
+    expect(c.height).toBe(1024);
+    expect(c.steps).toBe(8);     // not overwritten with variant default 9
+    expect(c.cfg).toBe(0);
+  });
+
+  it('adoptSettings("model") and adoptField("model") apply the adopted model defaults', () => {
+    window.setBaseSpecs(ACME_SPECS);
+    const c = window.app();
+    c.models = [
+      { key: 's1', base: 'sana', name: 'SANA 1.5' },
+      { key: 'a1', base: 'acme', name: 'Acme-Turbo-Lite' },
+    ];
+    c.selectModel('s1');
+    c.steps = 25; c.cfg = 4.5;
+    c.selectedImageMeta = { model_key: 'a1' };
+
+    c.adoptSettings('model');
+    expect(c.modelKey).toBe('a1');
+    expect(c.resolutionStep).toBe(16);
+    expect(c.steps).toBe(6);
+    expect(c.cfg).toBe(0.0);
+
+    // Same via adoptField('model')
+    c.selectModel('s1');
+    c.steps = 25; c.cfg = 4.5;
+    c.adoptField('model');
+    expect(c.modelKey).toBe('a1');
+    expect(c.resolutionStep).toBe(16);
+    expect(c.steps).toBe(6);
+    expect(c.cfg).toBe(0.0);
   });
 });
 
