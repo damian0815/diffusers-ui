@@ -26,8 +26,9 @@ from backend.model_registry.lora_registry import LoraRegistry
 from backend.pipeline.preview import PreviewBroadcaster
 from backend.pipeline.worker import PipelineWorker
 from backend.render_backend.pool import RemotePoolBackend, RenderBackendRegistry
+from backend.sync.service import SyncService
 from backend.training.embeddings import EmbeddingService
-from backend.api import queue, images, boards, models, websocket, loras, training, bsf, render_backends
+from backend.api import queue, images, boards, models, websocket, loras, training, bsf, render_backends, sync
 
 logger = logging.getLogger(__name__)
 
@@ -40,6 +41,15 @@ model_registry = ModelRegistry(settings.models_json)
 lora_registry = LoraRegistry(settings.loras_json, legacy_dir=settings.loras_dir)
 render_backend_registry = RenderBackendRegistry(settings.render_backends_json)
 broadcaster = PreviewBroadcaster()
+sync_service = SyncService(
+    session_factory=AsyncSessionLocal,
+    broadcaster=broadcaster,
+    sources_path=settings.sync_sources_json,
+    images_dir=settings.images_dir,
+    thumbnails_dir=settings.thumbnails_dir,
+    thumb_size=settings.thumbnail_size,
+    jpeg_quality=settings.jpeg_quality,
+)
 embedding_service = EmbeddingService()
 embedding_service.scan()
 
@@ -158,6 +168,9 @@ async def lifespan(app: FastAPI):
 
     # ── Graceful shutdown ──────────────────────────────────────────────────
     logger.info("Shutdown requested — waiting for current generation to finish…")
+
+    # 0. Stop any active gallery sync job cleanly.
+    await sync_service.shutdown()
 
     # 1. Tell the worker to stop accepting new items and unblock its queue wait.
     await worker.stop()
@@ -296,6 +309,7 @@ app.state.worker = worker
 app.state.ti_trainer = ti_trainer
 app.state.embeddings = embedding_service
 app.state.bsf_service = bsf_service
+app.state.sync_service = sync_service
 
 app.include_router(queue.router)
 app.include_router(images.router)
@@ -306,6 +320,7 @@ app.include_router(loras.router)
 app.include_router(training.router)
 app.include_router(bsf.router)
 app.include_router(render_backends.router)
+app.include_router(sync.router)
 
 # Serve the frontend as static files (must be last — catch-all)
 _frontend_dir = resources.frontend_dir()

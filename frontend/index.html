@@ -12,6 +12,7 @@
   <script src="/layout.js"  defer></script>
   <script src="/persist.js" defer></script>
   <script src="/boardDropdown.js" defer></script>
+  <script src="/sync.js" defer></script>
   <script src="/vendor/alpine.min.js" defer></script>
   <link rel="stylesheet" href="/style.css?v=4">
 </head>
@@ -56,6 +57,16 @@
               :class="{'error-badge': poolStatus.all_unavailable}"
               x-show="thinClient && (poolStatus.total_count > 0 || poolStatus.all_unavailable)"
               x-text="poolStatus.all_unavailable ? '!' : poolStatus.enabled_count"></span>
+      </button>
+      <button class="nav-tab" :class="{active: activeTab==='sync'}"
+              @click="activeTab='sync'" title="Sync Galleries from Another Instance"
+              x-data="{ syncState: 'idle' }"
+              x-on:sync-status-changed.window="syncState = $event.detail.state">
+        Sync
+        <span class="sync-nav-dot"
+              :class="{'is-paused': syncState === 'paused'}"
+              x-show="syncState === 'running' || syncState === 'paused'"
+              :title="syncState === 'paused' ? 'Sync paused' : 'Sync running'"></span>
       </button>
     </div>
 
@@ -2270,6 +2281,170 @@
     </div><!-- /fs-body -->
 
   </div><!-- /#models-view -->
+
+  <!-- ═══ VIEW: SYNC ══════════════════════════════════════ -->
+  <div id="sync-view" x-show="activeTab === 'sync'" x-data="syncPanel()">
+
+    <div class="fs-header">
+      <div class="fs-header-left">
+        <h1 class="fs-title">Sync</h1>
+        <span class="fs-subtitle">Additive pull of galleries &amp; images from another diffusers-ui instance</span>
+      </div>
+    </div>
+
+    <div class="fs-body sync-body">
+
+      <!-- Source URL card -->
+      <div class="sync-card">
+        <h3>Source Instance</h3>
+        <div class="sync-url-row">
+          <input type="text"
+                 x-model="sourceUrl"
+                 @keydown.enter="checkSource()"
+                 placeholder="http://127.0.0.1:8766  or  http://192.168.1.50:8765"
+                 :disabled="previewLoading || isActive()">
+          <button class="btn-secondary"
+                  @click="checkSource()"
+                  :disabled="previewLoading || !sourceUrl.trim() || isActive()">
+            <span x-text="previewLoading ? 'Checking…' : 'Check'"></span>
+          </button>
+        </div>
+
+        <div class="sync-sources-list" x-show="savedSources.length > 0">
+          <span class="sync-sources-label">Recent:</span>
+          <template x-for="src in savedSources" :key="src.url">
+            <span class="sync-source-chip">
+              <button type="button" class="sync-source-chip-btn"
+                      @click="pickSavedSource(src.url)"
+                      :disabled="previewLoading || isActive()"
+                      :title="src.last_synced_at ? `Last synced: ${src.last_synced_at}` : src.url"
+                      x-text="src.label || src.url"></button>
+              <button type="button" class="sync-source-chip-del"
+                      @click="removeSavedSource(src.url)"
+                      title="Remove saved source">&times;</button>
+            </span>
+          </template>
+        </div>
+
+        <p class="sync-error-text" x-show="previewError" x-text="previewError"></p>
+        <p class="sync-error-text" x-show="actionError" x-text="actionError"></p>
+      </div>
+
+      <!-- Preview card -->
+      <div class="sync-card" x-show="preview">
+        <div class="sync-card-header">
+          <div>
+            <h3>Preview</h3>
+            <p class="hint" style="margin:2px 0 0"
+               x-text="preview ? `${preview.total_boards} board${preview.total_boards === 1 ? '' : 's'} (${preview.new_boards} new) · ${preview.new_images} new image${preview.new_images === 1 ? '' : 's'}, ${preview.existing_images} already present` : ''"></p>
+          </div>
+          <div class="sync-card-actions">
+            <button class="btn-secondary sm" type="button" @click="toggleAllBoards()"
+                    :disabled="isActive()">
+              <span x-text="allBoardsSelected() ? 'Unselect All' : 'Select All'"></span>
+            </button>
+            <button class="btn-primary"
+                    @click="startSync()"
+                    :disabled="starting || isActive() || selectedBoardIds.length === 0">
+              <span x-text="starting ? 'Starting…' : `Start Sync (${selectedNewImages()} new)`"></span>
+            </button>
+          </div>
+        </div>
+
+        <table class="sync-preview-table" x-show="preview && preview.boards.length > 0">
+          <thead>
+            <tr>
+              <th style="width:28px"></th>
+              <th>Board</th>
+              <th>Action</th>
+              <th class="num">New</th>
+              <th class="num">Existing</th>
+              <th class="num">Total</th>
+            </tr>
+          </thead>
+          <tbody>
+            <template x-for="b in (preview ? preview.boards : [])" :key="b.remote_board_id">
+              <tr>
+                <td>
+                  <input type="checkbox"
+                         :checked="selectedBoardIds.includes(b.remote_board_id)"
+                         :disabled="isActive()"
+                         @change="toggleBoard(b.remote_board_id)">
+                </td>
+                <td x-text="b.board_name"></td>
+                <td>
+                  <span class="sync-badge" :class="b.will_create ? 'is-new' : 'is-merge'"
+                        x-text="b.will_create ? 'Create' : 'Merge'"></span>
+                </td>
+                <td class="num" x-text="b.new_images"></td>
+                <td class="num" x-text="b.existing_images"></td>
+                <td class="num" x-text="b.total_images"></td>
+              </tr>
+            </template>
+          </tbody>
+        </table>
+      </div>
+
+      <!-- Live progress card -->
+      <div class="sync-card" x-show="status.state !== 'idle'">
+        <div class="sync-card-header">
+          <div class="sync-status-heading">
+            <h3>Sync Progress</h3>
+            <span class="sync-state-badge" :class="`state-${status.state}`" x-text="status.state"></span>
+          </div>
+          <div class="sync-card-actions" x-show="isActive()">
+            <button class="btn-secondary sm"
+                    x-show="status.state === 'running'"
+                    @click="pauseSync()">Pause</button>
+            <button class="btn-primary sm"
+                    x-show="status.state === 'paused'"
+                    @click="resumeSync()">Resume</button>
+            <button class="btn-secondary sm danger"
+                    @click="stopSync()">Stop</button>
+          </div>
+        </div>
+
+        <div class="sync-progress-track">
+          <div class="sync-progress-fill"
+               :class="{'is-paused': status.state === 'paused', 'is-failed': status.state === 'failed'}"
+               :style="`width: ${progressPercent()}%`"></div>
+        </div>
+
+        <div class="sync-stats-row">
+          <span x-text="`Copied: ${status.copied_images}`"></span>
+          <span x-text="`Skipped: ${status.skipped_images}`"></span>
+          <span x-text="`Failed: ${status.failed_images}`"></span>
+          <span x-text="`Boards: ${status.completed_boards} / ${status.total_boards}`"></span>
+          <span x-text="`Transferred: ${formatBytes(status.bytes_transferred)}`"></span>
+        </div>
+
+        <p class="hint" style="margin:6px 0 0"
+           x-show="status.current_board"
+           x-text="`Current board: ${status.current_board}`"></p>
+
+        <p class="sync-error-text" x-show="status.error" x-text="status.error"></p>
+
+        <!-- Collapsible error list -->
+        <div class="sync-errors-box" x-show="status.errors && status.errors.length > 0">
+          <button type="button" class="sync-errors-toggle"
+                  @click="errorsExpanded = !errorsExpanded">
+            <span x-text="`${errorsExpanded ? '▾' : '▸'} ${status.errors.length} image error${status.errors.length === 1 ? '' : 's'}`"></span>
+          </button>
+          <ul class="sync-errors-list" x-show="errorsExpanded">
+            <template x-for="(err, idx) in status.errors" :key="`${err.image_name}-${idx}`">
+              <li>
+                <strong x-text="err.board_name"></strong> /
+                <code x-text="err.image_name"></code>:
+                <span x-text="err.error"></span>
+              </li>
+            </template>
+          </ul>
+        </div>
+      </div>
+
+    </div><!-- /fs-body -->
+
+  </div><!-- /#sync-view -->
 
 </body>
 </html>

@@ -1340,6 +1340,8 @@ function gallery() {
             this._lastClickIdx = curIdx !== -1 ? curIdx : null;
           }
         }
+      } else if (event === 'sync_completed') {
+        this.loadGalleries();
       }
     },
 

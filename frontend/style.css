@@ -2698,3 +2698,219 @@ input.lora-strength-value {
   font-size: 11px;
   color: var(--text-dim);
 }
+
+/* ── Sync View (#sync-view) ─────────────────────────────── */
+.sync-nav-dot {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #4ade80;
+  margin-left: 5px;
+  vertical-align: middle;
+}
+.sync-nav-dot.is-paused {
+  background: #fbbf24;
+}
+.sync-body {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding: 18px;
+  max-width: 920px;
+}
+.sync-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--r);
+  padding: 14px 16px;
+}
+.sync-card h3 {
+  margin: 0 0 8px 0;
+  font-size: 13px;
+  color: var(--text-2);
+}
+.sync-card-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 10px;
+}
+.sync-card-header h3 {
+  margin: 0;
+}
+.sync-card-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.sync-url-row {
+  display: flex;
+  gap: 8px;
+}
+.sync-url-row input {
+  flex: 1;
+}
+.sync-sources-list {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 10px;
+}
+.sync-sources-label {
+  font-size: 11px;
+  color: var(--text-3);
+}
+.sync-source-chip {
+  display: inline-flex;
+  align-items: center;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  overflow: hidden;
+  font-size: 12px;
+}
+.sync-source-chip-btn {
+  background: none;
+  border: none;
+  color: var(--text);
+  padding: 3px 8px;
+  cursor: pointer;
+  font-size: 12px;
+}
+.sync-source-chip-btn:hover {
+  color: var(--accent-hi);
+}
+.sync-source-chip-del {
+  background: none;
+  border: none;
+  border-left: 1px solid var(--border);
+  color: var(--text-2);
+  padding: 3px 7px;
+  cursor: pointer;
+  font-size: 12px;
+}
+.sync-source-chip-del:hover {
+  color: var(--danger);
+}
+.sync-error-text {
+  margin-top: 8px;
+  font-size: 12px;
+  color: var(--danger);
+}
+.sync-preview-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+.sync-preview-table th,
+.sync-preview-table td {
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--border);
+  text-align: left;
+}
+.sync-preview-table th {
+  color: var(--text-2);
+  font-weight: 500;
+}
+.sync-preview-table th.num,
+.sync-preview-table td.num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.sync-badge {
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+}
+.sync-badge.is-new {
+  background: rgba(129, 140, 248, 0.18);
+  color: var(--accent-hi);
+}
+.sync-badge.is-merge {
+  background: var(--surface-2);
+  color: var(--text-2);
+}
+.sync-status-heading {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.sync-state-badge {
+  display: inline-block;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  background: var(--surface-2);
+  color: var(--text-2);
+}
+.sync-state-badge.state-running {
+  background: rgba(59, 130, 246, 0.2);
+  color: #60a5fa;
+}
+.sync-state-badge.state-paused {
+  background: rgba(245, 158, 11, 0.2);
+  color: #fbbf24;
+}
+.sync-state-badge.state-completed {
+  background: rgba(34, 197, 94, 0.18);
+  color: #4ade80;
+}
+.sync-state-badge.state-failed {
+  background: rgba(239, 68, 68, 0.2);
+  color: #f87171;
+}
+.sync-progress-track {
+  width: 100%;
+  height: 8px;
+  background: var(--surface-2);
+  border-radius: 999px;
+  overflow: hidden;
+  margin: 8px 0 10px;
+}
+.sync-progress-fill {
+  height: 100%;
+  background: var(--accent);
+  transition: width 0.2s ease;
+}
+.sync-progress-fill.is-paused {
+  background: #fbbf24;
+}
+.sync-progress-fill.is-failed {
+  background: var(--danger);
+}
+.sync-stats-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px;
+  font-size: 12px;
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+}
+.sync-errors-box {
+  margin-top: 10px;
+  border-top: 1px solid var(--border);
+  padding-top: 8px;
+}
+.sync-errors-toggle {
+  background: none;
+  border: none;
+  color: var(--danger);
+  cursor: pointer;
+  font-size: 12px;
+  padding: 0;
+}
+.sync-errors-list {
+  margin: 8px 0 0 16px;
+  font-size: 12px;
+  color: var(--text-2);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
