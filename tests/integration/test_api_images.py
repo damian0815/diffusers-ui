@@ -140,3 +140,91 @@ async def test_global_prompt_search_blank_and_pagination(client):
     assert [i["image_name"] for i in page2.json()["items"]] == ["c1.png"]
 
 
+@pytest.mark.asyncio
+async def test_delete_hero_image_replaces_with_next_latest_in_event_and_response(client, monkeypatch):
+    """Deleting a board's hero (latest) image reports the next most recent image as latest_image."""
+    from datetime import datetime, timedelta
+
+    board_id = await create_board(client, "Heroes")
+    t0 = datetime(2026, 1, 1, 12, 0, 0)
+    await _seed_image(board_id, "older.png", created_at=t0)
+    await _seed_image(board_id, "newer.png", created_at=t0 + timedelta(seconds=10))
+
+    events = []
+
+    async def capture_event(event_type, data):
+        events.append((event_type, data))
+
+    monkeypatch.setattr(client._transport.app.state.broadcaster, "broadcast_event", capture_event)
+
+    # Deleting the current hero image promotes the next latest image
+    resp = await client.delete("/api/v1/images/i/newer.png")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body == {"deleted": "newer.png", "board_id": board_id, "latest_image": "older.png"}
+    assert events[-1] == (
+        "image_deleted",
+        {
+            "image_name": "newer.png",
+            "board_id": board_id,
+            "latest_image": "older.png",
+            "latest_image_name": "older.png",
+        },
+    )
+
+    # Deleting the last remaining image clears latest_image to None
+    resp2 = await client.delete("/api/v1/images/i/older.png")
+    assert resp2.status_code == 200
+    assert resp2.json() == {"deleted": "older.png", "board_id": board_id, "latest_image": None}
+    assert events[-1][1]["latest_image"] is None
+    assert events[-1][1]["latest_image_name"] is None
+
+
+@pytest.mark.asyncio
+async def test_move_hero_image_updates_source_and_target_latest_image(client, monkeypatch):
+    """Moving the hero image out of a board broadcasts updated latest_image for both boards."""
+    from datetime import datetime, timedelta
+
+    src = await create_board(client, "Source")
+    dst = await create_board(client, "Dest")
+    t0 = datetime(2026, 1, 1, 12, 0, 0)
+    await _seed_image(src, "s_old.png", created_at=t0)
+    await _seed_image(src, "s_hero.png", created_at=t0 + timedelta(seconds=10))
+
+    events = []
+
+    async def capture_event(event_type, data):
+        events.append((event_type, data))
+
+    monkeypatch.setattr(client._transport.app.state.broadcaster, "broadcast_event", capture_event)
+
+    resp = await client.post("/api/v1/images/move", json={
+        "image_names": ["s_hero.png"],
+        "source_board_id": src,
+        "target_board_id": dst,
+    })
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["source_latest_image"] == "s_old.png"
+    assert body["target_latest_image"] == "s_hero.png"
+    assert events[-1][0] == "images_moved"
+    assert events[-1][1]["source_latest_image"] == "s_old.png"
+    assert events[-1][1]["target_latest_image"] == "s_hero.png"
+
+
+@pytest.mark.asyncio
+async def test_star_and_unstar_image(client):
+    """PATCH /api/v1/images/i/{name}/star toggles starred and persists it."""
+    board_id = await create_board(client, "Stars")
+    await _seed_image(board_id, "star_me.png", starred=False)
+
+    r1 = await client.patch("/api/v1/images/i/star_me.png/star?starred=true")
+    assert r1.status_code == 200
+    assert r1.json()["starred"] is True
+
+    r2 = await client.patch("/api/v1/images/i/star_me.png/star?starred=false")
+    assert r2.status_code == 200
+    assert r2.json()["starred"] is False
+
+
+

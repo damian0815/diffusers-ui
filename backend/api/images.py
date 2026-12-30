@@ -33,12 +33,21 @@ async def move_images(body: MoveImagesRequest, request: Request, session=Depends
         count = await service.move_images(body.image_names, body.target_board_id)
     except GalleryNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
+    source_latest = await service.get_latest_image_in_gallery(body.source_board_id)
+    target_latest = await service.get_latest_image_in_gallery(body.target_board_id)
     await request.app.state.broadcaster.broadcast_event("images_moved", {
         "image_names": body.image_names,
         "source_board_id": body.source_board_id,
         "target_board_id": body.target_board_id,
+        "source_latest_image": source_latest,
+        "target_latest_image": target_latest,
     })
-    return {"moved": count, "target_board_id": body.target_board_id}
+    return {
+        "moved": count,
+        "target_board_id": body.target_board_id,
+        "source_latest_image": source_latest,
+        "target_latest_image": target_latest,
+    }
 
 
 @router.get("/names")
@@ -227,10 +236,17 @@ async def delete_image(image_name: str, request: Request, session=Depends(get_se
         board_id = await service.delete_image(image_name)
     except ImageNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
+    latest_image = await service.get_latest_image_in_gallery(board_id) if board_id else None
     await request.app.state.broadcaster.broadcast_event(
-        "image_deleted", {"image_name": image_name, "board_id": board_id}
+        "image_deleted",
+        {
+            "image_name": image_name,
+            "board_id": board_id,
+            "latest_image": latest_image,
+            "latest_image_name": latest_image,
+        },
     )
-    return {"deleted": image_name}
+    return {"deleted": image_name, "board_id": board_id, "latest_image": latest_image}
 
 
 @router.patch("/i/{image_name}/star")
@@ -345,22 +361,20 @@ async def list_images(
 ):
     """Return a paginated list of image records plus the total matching count."""
     service = GalleryService(session)
-    records, total = await asyncio.gather(
-        service.list_images(
-            board_id=board_id,
-            search=search,
-            starred_only=starred_only,
-            offset=offset,
-            limit=limit,
-            sort_by=sort_by,
-            sort_dir=sort_dir,
-            starred_first=starred_first,
-        ),
-        service.count_images(
-            board_id=board_id,
-            search=search,
-            starred_only=starred_only,
-        ),
+    records = await service.list_images(
+        board_id=board_id,
+        search=search,
+        starred_only=starred_only,
+        offset=offset,
+        limit=limit,
+        sort_by=sort_by,
+        sort_dir=sort_dir,
+        starred_first=starred_first,
+    )
+    total = await service.count_images(
+        board_id=board_id,
+        search=search,
+        starred_only=starred_only,
     )
     return {
         "total": total,

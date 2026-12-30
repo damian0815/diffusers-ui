@@ -1,42 +1,76 @@
+import asyncio
+import logging
+from pathlib import Path
+import sqlite3
+
 from sqlalchemy import event, text
+from sqlalchemy.engine import URL
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import (
     create_async_engine,
     AsyncSession,
     async_sessionmaker,
 )
 from sqlalchemy.orm import DeclarativeBase
+from sqlalchemy.pool import AsyncAdaptedQueuePool
 
 from backend.config import settings
+
+logger = logging.getLogger(__name__)
 
 
 class Base(DeclarativeBase):
     pass
 
 
-def _create_engine(db_url: str):
-    """Create an async SQLAlchemy engine with SQLite concurrency pragmas attached."""
-    eng = create_async_engine(db_url, echo=False)
-    event.listen(eng.sync_engine, "connect", _sqlite_pragmas)
-    return eng
+def _make_sqlite_pragmas(*, use_wal: bool = True):
+    busy_ms = 5000 if use_wal else 30000
+
+    def _sqlite_pragmas(dbapi_connection, connection_record):
+        """Make the DB safe for concurrent access from worker + API.
+
+        Uses WAL on local filesystems for concurrent readers + writer, and falls
+        back to DELETE journal mode when WAL is unsupported (e.g. SMB/NFS mounts).
+        """
+        cursor = None
+        try:
+            cursor = dbapi_connection.cursor()
+            cursor.execute(f"PRAGMA busy_timeout={busy_ms}")
+            cursor.execute(
+                "PRAGMA journal_mode=WAL" if use_wal else "PRAGMA journal_mode=DELETE"
+            )
+            cursor.execute("PRAGMA synchronous=NORMAL")
+        except Exception:
+            pass  # in-memory / non-SQLite test engines or restricted mounts
+        finally:
+            if cursor is not None:
+                try:
+                    cursor.close()
+                except Exception:
+                    pass
+
+    return _sqlite_pragmas
 
 
-def _sqlite_pragmas(dbapi_connection, connection_record):
-    """Make the DB safe for concurrent access from worker + API.
+def _create_engine(db_url: str | URL, *, use_wal: bool = True):
+    """Create an async SQLAlchemy engine with SQLite concurrency pragmas attached.
 
-    The worker writes status transitions (and the worker writes to the same
-    DB file from the gallery recorder) while generations run; without these
-    pragmas the rollback-journal lock means API reads/writes could block or
-    hit "database is locked". WAL allows concurrent readers with a single
-    writer; busy_timeout makes writers wait politely instead of failing.
+    When ``use_wal=False`` (e.g. SMB/NFS network mounts), uses a single-connection
+    ``AsyncAdaptedQueuePool`` so concurrent requests serialize cleanly in asyncio
+    instead of contending on SMB/NFS POSIX file locks.
     """
-    try:
-        cursor = dbapi_connection.cursor()
-        cursor.execute("PRAGMA journal_mode=WAL")
-        cursor.execute("PRAGMA synchronous=NORMAL")
-        cursor.execute("PRAGMA busy_timeout=5000")
-        cursor.close()
-    except Exception:
-        pass  # in-memory / non-SQLite test engines — nothing to configure
+    kwargs: dict = {"echo": False}
+    if not use_wal:
+        kwargs.update(
+            poolclass=AsyncAdaptedQueuePool,
+            pool_size=1,
+            max_overflow=0,
+            pool_timeout=120.0,
+            connect_args={"timeout": 30.0},
+        )
+    eng = create_async_engine(db_url, **kwargs)
+    event.listen(eng.sync_engine, "connect", _make_sqlite_pragmas(use_wal=use_wal))
+    return eng
 
 
 engine = _create_engine(settings.db_url)
@@ -147,21 +181,80 @@ async def init_db() -> None:
     await _init_engine(engine)
 
 
-async def switch_database(new_db_url: str) -> None:
+def _convert_wal_to_delete_sync(db_path: str) -> None:
+    """Convert a WAL-mode SQLite file to DELETE journal mode without ``-shm``.
+
+    On SMB/NFS mounts, SQLite refuses to open a DB whose header is in WAL mode
+    (bytes 18..19 == 2, 2) because ``-shm`` mmap locking is unsupported.
+    ``PRAGMA locking_mode=EXCLUSIVE`` lets SQLite open a WAL DB without ``-shm``
+    so ``PRAGMA journal_mode=DELETE`` can cleanly checkpoint and rewrite the
+    header to legacy rollback mode.
+    """
+    path = Path(db_path)
+    if not path.is_file():
+        return
+    con = sqlite3.connect(str(path))
+    try:
+        con.execute("PRAGMA busy_timeout=5000")
+        con.execute("PRAGMA locking_mode=EXCLUSIVE")
+        con.execute("PRAGMA journal_mode=DELETE")
+    finally:
+        con.close()
+
+
+async def switch_database(new_db_url: str | URL) -> None:
     """Atomically switch ``engine`` and rebind ``AsyncSessionLocal`` to *new_db_url*.
 
     Validates and migrates the new database before swapping so a failure leaves
-    the currently active database untouched. Rebinding ``AsyncSessionLocal`` in
-    place ensures every module that imported it by reference sees the new DB.
+    the currently active database untouched. Automatically falls back from WAL
+    to DELETE journal mode (converting existing WAL headers via EXCLUSIVE
+    locking mode) when WAL fails (e.g. on SMB/NFS network mounts).
+    Rebinding ``AsyncSessionLocal`` in place ensures every module that imported
+    it by reference sees the new DB.
     """
     global engine
     old_engine = engine
-    new_engine = _create_engine(new_db_url)
+    target_label = new_db_url.database if isinstance(new_db_url, URL) else str(new_db_url)
+
+    new_engine = _create_engine(new_db_url, use_wal=True)
+    fallback_reason: str | None = None
     try:
         await _init_engine(new_engine)
+        if target_label and target_label != ":memory:":
+            async with new_engine.connect() as conn:
+                jm = (await conn.execute(text("PRAGMA journal_mode"))).scalar()
+            if str(jm or "").lower() != "wal":
+                fallback_reason = f"journal_mode remained {jm!r} instead of 'wal'"
+    except OperationalError as first_exc:
+        fallback_reason = str(first_exc)
     except Exception:
         await new_engine.dispose()
         raise
+
+    if fallback_reason is not None:
+        await new_engine.dispose()
+        logger.warning(
+            "SQLite WAL unavailable for %s (%s) — using single-connection pool with journal_mode=DELETE",
+            target_label,
+            fallback_reason,
+        )
+        if target_label and target_label != ":memory:":
+            try:
+                await asyncio.to_thread(_convert_wal_to_delete_sync, target_label)
+            except Exception as conv_exc:
+                logger.warning(
+                    "Could not convert %s from WAL to DELETE before retry: %s",
+                    target_label,
+                    conv_exc,
+                )
+        new_engine = _create_engine(new_db_url, use_wal=False)
+        try:
+            await _init_engine(new_engine)
+        except Exception as second_exc:
+            await new_engine.dispose()
+            raise RuntimeError(
+                f"Could not open SQLite database at {target_label!r}: {second_exc}"
+            ) from second_exc
 
     engine = new_engine
     AsyncSessionLocal.configure(bind=new_engine)

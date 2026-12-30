@@ -872,7 +872,7 @@
             <button class="gallery-nav-btn" @click="jumpBy(-500)" title="-500 images">−500</button>
             <button class="gallery-nav-btn" @click="jumpBy(-100)" title="-100 images">−100</button>
             <span class="gallery-nav-pos"
-                  x-text="`${Math.max(0, offset - limit)} / ${total}`"></span>
+                  x-text="`${startOffset > 0 ? startOffset : Math.max(0, offset - limit)} / ${total}`"></span>
             <button class="gallery-nav-btn" @click="jumpBy(100)" title="+100 images">+100</button>
             <button class="gallery-nav-btn" @click="jumpBy(500)" title="+500 images">+500</button>
             <button class="gallery-nav-btn" @click="jumpToMid()" title="Middle">⟐</button>
@@ -961,6 +961,8 @@
         </div>
 
         <div id="gallery-contents">
+          <div id="gallery-sentinel-top" x-show="startOffset > 0"></div>
+          <p x-show="loadingPrev" class="hint">Loading…</p>
           <div id="thumbnail-grid"
                :class="{'gallery-multisel': selectedImageNames.length > 1}"
                :style="`grid-template-columns: repeat(${thumbsPerRow}, 1fr)`">
@@ -974,8 +976,9 @@
                    @dragover.prevent="onDragOver(idx, $event)"
                    @drop.prevent="onDrop(idx)"
                    @dragend="onDragEnd()">
-                <img :src="`/api/v1/images/i/${img.image_name}/thumbnail`"
-                     :alt="img.prompt" loading="lazy">
+                <img :data-src="`/api/v1/images/i/${img.image_name}/thumbnail`"
+                     :alt="img.prompt"
+                     x-init="observeThumb($el)">
                 <span x-show="img.starred" class="star-badge">⭐</span>
                 <span class="bookmark-badge" x-show="img.bookmarked">🔖</span>
                 <span class="thumb-model-badge" x-show="mode === 'compare'"
@@ -2573,6 +2576,7 @@
         </div>
 
         <p class="sync-error-text" x-show="errorMessage" x-text="errorMessage"></p>
+        <pre class="ws-error-trace" x-show="errorTraceback" x-text="errorTraceback"></pre>
         <p class="ws-info-text" x-show="infoMessage" x-text="infoMessage"></p>
       </div>
 

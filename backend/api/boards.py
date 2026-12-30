@@ -15,14 +15,11 @@ logger = logging.getLogger(__name__)
 async def list_boards(session=Depends(get_session)):
     """Return all galleries (boards)."""
     service = GalleryService(session)
-    galleries = await service.list_galleries()
-    dicts = []
-    for g in galleries:
-        count = await service.count_images_in_gallery(g.board_id)
-        latest = await service.get_latest_image_in_gallery(g.board_id)
-        dicts.append(_gallery_to_dict(g, count=count, latest_image=latest))
-    #logger.warning(f"list_boards() returning dicts: {dicts}")
-    return dicts
+    rows = await service.list_galleries_with_stats()
+    return [
+        _gallery_to_dict(g, count=count, latest_image=latest)
+        for g, count, latest in rows
+    ]
 
 
 @router.post("/")

@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Awaitable, Callable
 
 from sqlalchemy import func, select
+from sqlalchemy.engine import URL
 
 from backend.config import Settings, settings as default_settings
 from backend.domain import _init_counter
@@ -45,9 +46,9 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def _sqlite_url_for_dir(folder: Path) -> str:
+def _sqlite_url_for_dir(folder: Path) -> URL:
     db_path = (folder / "gallery.db").resolve()
-    return f"sqlite+aiosqlite:///{db_path}"
+    return URL.create("sqlite+aiosqlite", database=str(db_path))
 
 
 def _probe_dir_sync(path_str: str) -> dict:
@@ -270,7 +271,7 @@ class WorkspaceManager:
 
             self._assert_not_busy()
 
-            was_paused = self._worker.is_paused() if self._worker is not None else True
+            was_paused = self._worker.is_paused if self._worker is not None else True
             if self._worker is not None and not was_paused:
                 self._worker.pause()
 
@@ -327,7 +328,7 @@ class WorkspaceManager:
     # ------------------------------------------------------------------
 
     def _assert_not_busy(self) -> None:
-        if self._worker is not None and not self._worker.is_idle():
+        if self._worker is not None and not self._worker.is_idle:
             raise WorkspaceBusyError(
                 "Cannot switch workspace while an image generation is in progress."
             )
@@ -342,7 +343,7 @@ class WorkspaceManager:
     async def _apply_db_and_paths(self, target_dir: Path) -> None:
         new_db_url = _sqlite_url_for_dir(target_dir)
         await self._switch_db_fn(new_db_url)
-        self._settings.db_url = new_db_url
+        self._settings.db_url = str(new_db_url)
         self._settings.images_dir = target_dir / "images"
         self._settings.thumbnails_dir = target_dir / "images" / "thumbs"
         self._settings.images_dir.mkdir(parents=True, exist_ok=True)

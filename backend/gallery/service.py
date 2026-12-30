@@ -42,6 +42,34 @@ class GalleryService:
         result = await self._session.execute(select(Gallery).order_by(Gallery.created_at))
         return list(result.scalars().all())
 
+    async def list_galleries_with_stats(self) -> list[tuple[Gallery, int, str | None]]:
+        """Return ``(gallery, image_count, latest_image_name)`` for every gallery
+        in two queries (one single scan of ``images`` instead of 4*N queries)."""
+        galleries = await self.list_galleries()
+        if not galleries:
+            return []
+
+        # SQLite guarantees bare column `image_name` comes from the row achieving
+        # MAX(created_at) within each GROUP BY group.
+        stats_res = await self._session.execute(
+            select(
+                ImageRecord.gallery_id,
+                func.count().label("cnt"),
+                ImageRecord.image_name,
+                func.max(ImageRecord.created_at),
+            )
+            .where(ImageRecord.gallery_id.isnot(None))
+            .group_by(ImageRecord.gallery_id)
+        )
+        stats_by_gid = {
+            row[0]: (int(row[1]), row[2])
+            for row in stats_res.all()
+        }
+        return [
+            (g, *stats_by_gid.get(g.id, (0, None)))
+            for g in galleries
+        ]
+
     async def count_images_in_gallery(self, board_id: str) -> int:
         gallery = await self.get_gallery(board_id)
         if gallery is None:
@@ -54,8 +82,16 @@ class GalleryService:
 
     async def get_latest_image_in_gallery(self, board_id: str) -> str | None:
         """Return the image_name of the most recently created image in the board."""
-        names = await self.list_image_names(board_id)
-        return names[0] if names else None
+        gallery = await self.get_gallery(board_id)
+        if gallery is None:
+            return None
+        result = await self._session.execute(
+            select(ImageRecord.image_name)
+            .where(ImageRecord.gallery_id == gallery.id)
+            .order_by(ImageRecord.created_at.desc())
+            .limit(1)
+        )
+        return result.scalar_one_or_none()
 
     async def get_gallery(self, board_id: str) -> Gallery | None:
         result = await self._session.execute(

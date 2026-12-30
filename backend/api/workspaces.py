@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import logging
+import traceback
+
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
@@ -10,7 +13,20 @@ from backend.workspaces.manager import (
     WorkspaceNeedsInitError,
 )
 
+logger = logging.getLogger(__name__)
+
 router = APIRouter(prefix="/api/v1/workspaces", tags=["workspaces"])
+
+
+def _internal_error_response(exc: Exception) -> JSONResponse:
+    logger.exception("Unhandled error in workspaces API")
+    return JSONResponse(
+        status_code=500,
+        content={
+            "detail": f"{type(exc).__name__}: {exc}",
+            "traceback": traceback.format_exc(),
+        },
+    )
 
 
 class WorkspaceInspectRequest(BaseModel):
@@ -75,6 +91,8 @@ async def switch_workspace(body: WorkspaceSwitchRequest, request: Request):
                 "code": "busy",
             },
         )
+    except Exception as exc:
+        return _internal_error_response(exc)
 
 
 @router.patch("/")

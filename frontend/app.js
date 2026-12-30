@@ -1606,11 +1606,22 @@ function app() {
     },
 
     async toggleStar() {
-      if (!this.selectedImageMeta) return;
-      const newStarred = !this.selectedImageMeta.starred;
+      const imageName = this.selectedImageMeta?.image_name || this.selectedImageName || this._currentDisplayName;
+      if (!imageName) return;
+      const newStarred = !(this.selectedImageMeta?.image_name === imageName && this.selectedImageMeta.starred);
       try {
-        const resp = await fetch(`/api/v1/images/i/${this.selectedImageName}/star?starred=${newStarred}`, { method: 'PATCH' });
-        if (resp.ok) this.selectedImageMeta = await resp.json();
+        const resp = await fetch(`/api/v1/images/i/${encodeURIComponent(imageName)}/star?starred=${newStarred}`, { method: 'PATCH' });
+        if (resp.ok) {
+          const updated = await resp.json();
+          if (this.selectedImageMeta && this.selectedImageMeta.image_name === imageName) {
+            this.selectedImageMeta = { ...this.selectedImageMeta, ...updated };
+          } else {
+            this.selectedImageMeta = updated;
+          }
+          window.dispatchEvent(new CustomEvent('image-star-updated', {
+            detail: { imageName, starred: updated.starred },
+          }));
+        }
       } catch (e) { this._setError('Could not update star.'); }
     },
 

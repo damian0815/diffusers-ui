@@ -34,9 +34,11 @@ class _FakeWorker:
         self._paused = False
         self.batch_state_reloads = 0
 
+    @property
     def is_idle(self) -> bool:
         return self._idle
 
+    @property
     def is_paused(self) -> bool:
         return self._paused
 
@@ -321,3 +323,60 @@ async def test_workspace_restore_on_startup_and_missing_fallback(ws_env, tmp_pat
     )
     fallback_path = await restarted2.restore_on_startup()
     assert fallback_path == str(env.ws_a.resolve())
+
+
+async def test_workspace_switch_unexpected_error_returns_json_traceback(ws_env, monkeypatch):
+    env = ws_env
+
+    async def _boom(*args, **kwargs):
+        raise RuntimeError("disk exploded")
+
+    monkeypatch.setattr(env.manager, "_apply_db_and_paths", _boom)
+    resp = await env.client.post(
+        "/api/v1/workspaces/switch",
+        json={"path": str(env.ws_b), "create_if_missing": True},
+    )
+    assert resp.status_code == 500
+    body = resp.json()
+    assert "RuntimeError: disk exploded" in body["detail"]
+    assert "Traceback" in body["traceback"]
+    assert "_boom" in body["traceback"]
+
+
+async def test_workspace_special_chars_in_path(ws_env, tmp_path):
+    env = ws_env
+    tricky = tmp_path / "ws #1 (test? %20)"
+    tricky.mkdir()
+
+    resp = await env.client.post(
+        "/api/v1/workspaces/switch",
+        json={"path": str(tricky), "create_if_missing": True},
+    )
+    assert resp.status_code == 200
+    assert (tricky / "gallery.db").is_file()
+    assert env.manager.active_path == str(tricky.resolve())
+
+
+def test_convert_wal_to_delete_rewrites_header_without_shm(tmp_path):
+    import sqlite3
+
+    db_path = tmp_path / "wal.db"
+    con = sqlite3.connect(str(db_path))
+    con.execute("PRAGMA journal_mode=WAL")
+    con.execute("CREATE TABLE t (x INTEGER)")
+    con.execute("INSERT INTO t VALUES (1)")
+    con.commit()
+    con.close()
+
+    # Confirm header is in WAL mode (bytes 18..19 == 2, 2)
+    hdr = db_path.read_bytes()[:20]
+    assert (hdr[18], hdr[19]) == (2, 2)
+
+    gallery_db._convert_wal_to_delete_sync(str(db_path))
+
+    # Header is now legacy rollback mode (1, 1) and data is intact
+    hdr_after = db_path.read_bytes()[:20]
+    assert (hdr_after[18], hdr_after[19]) == (1, 1)
+    con = sqlite3.connect(str(db_path))
+    assert con.execute("SELECT x FROM t").fetchall() == [(1,)]
+    con.close()

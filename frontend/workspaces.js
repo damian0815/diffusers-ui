@@ -10,6 +10,7 @@ function workspacesPanel() {
     newPath: '',
     newName: '',
     errorMessage: '',
+    errorTraceback: '',
     infoMessage: '',
     pendingInit: null, // { path, name } when folder has no gallery.db yet
     editingPath: null,
@@ -54,10 +55,21 @@ function workspacesPanel() {
       await this.switchTo(path, name, false);
     },
 
+    async _readJsonSafe(resp) {
+      const text = await resp.text();
+      if (!text) return {};
+      try {
+        return JSON.parse(text);
+      } catch (_) {
+        return { detail: text };
+      }
+    },
+
     async switchTo(path, name = null, createIfMissing = false) {
       if (!path || this.switchingPath) return;
       this.switchingPath = path;
       this.errorMessage = '';
+      this.errorTraceback = '';
       this.infoMessage = '';
       try {
         const body = { path, create_if_missing: !!createIfMissing };
@@ -67,7 +79,7 @@ function workspacesPanel() {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(body),
         });
-        const data = await resp.json();
+        const data = await this._readJsonSafe(resp);
         if (resp.status === 409 && data.code === 'needs_init') {
           this.pendingInit = {
             path: data.path || path,
@@ -77,6 +89,7 @@ function workspacesPanel() {
         }
         if (!resp.ok) {
           this.errorMessage = data.detail || `Failed to switch workspace (${resp.status})`;
+          this.errorTraceback = data.traceback || '';
           return;
         }
         this.pendingInit = null;
@@ -130,9 +143,10 @@ function workspacesPanel() {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ path: ws.path, name: trimmed }),
         });
-        const data = await resp.json();
+        const data = await this._readJsonSafe(resp);
         if (!resp.ok) {
           this.errorMessage = data.detail || `Failed to rename workspace (${resp.status})`;
+          this.errorTraceback = data.traceback || '';
           return;
         }
         await this.loadWorkspaces();
@@ -150,9 +164,10 @@ function workspacesPanel() {
           `/api/v1/workspaces/?path=${encodeURIComponent(ws.path)}`,
           { method: 'DELETE' }
         );
-        const data = await resp.json();
+        const data = await this._readJsonSafe(resp);
         if (!resp.ok) {
           this.errorMessage = data.detail || `Failed to remove workspace (${resp.status})`;
+          this.errorTraceback = data.traceback || '';
           return;
         }
         await this.loadWorkspaces();

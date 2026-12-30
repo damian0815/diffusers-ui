@@ -27,10 +27,12 @@ function gallery() {
     sortDir: 'desc',
     starredFirst: false,
     showOptions: false,
+    startOffset: 0,
     offset: 0,
     limit: 50,
     total: 0,
     loading: false,
+    loadingPrev: false,
     hasMore: true,
     selectedImageName: null,
     thumbsPerRow: 3,
@@ -63,6 +65,9 @@ function gallery() {
     // ── Navigation state ─────────────────────────────────────────────────
     _isNavigating: false,     // true while jumping to a specific offset/image
     _jumpToken: 0,            // jumpToImage stale-run guard (bumped per jump)
+    _thumbObserver: null,     // lazy-loads thumbnail <img>s only when entering #gallery-contents
+    _deferThumbObserve: false,// pauses thumb observation during prepend until scrollTop is restored
+    _pendingThumbs: [],       // <img> elements queued while _deferThumbObserve is true
 
     // ── Bookmarks (server-side, scoped to the current board) ─────────────
     lastViewedImage: null,    // implicit bookmark: image dict of last browse selection
@@ -128,6 +133,15 @@ function gallery() {
       window.addEventListener('ws-gallery-event', (e) => {
         this._handleWsEvent(e.detail);
       });
+      window.addEventListener('image-star-updated', (e) => {
+        const { imageName, starred } = e.detail || {};
+        if (!imageName) return;
+        const img = this.images.find(i => i.image_name === imageName);
+        if (img) img.starred = starred;
+        if (this._historyMetaCache[imageName]) {
+          this._historyMetaCache[imageName].starred = starred;
+        }
+      });
       this.$watch('images', (imgs) => {
         window.dispatchEvent(new CustomEvent('gallery-first-image-changed', {
           detail: { imageName: imgs[0]?.image_name ?? null },
@@ -188,7 +202,7 @@ function gallery() {
     },
 
     async resetAndLoad() {
-      this.images = []; this.offset = 0; this.total = 0; this.hasMore = true;
+      this.images = []; this.startOffset = 0; this.offset = 0; this.total = 0; this.hasMore = true;
       await this.loadMore();
     },
 
@@ -346,6 +360,7 @@ function gallery() {
         this.mode = 'search';
         this._globalSearchToken += 1;
         this.images = [];
+        this.startOffset = 0;
         this.offset = 0;
         this.total = 0;
         this.hasMore = false;
@@ -513,6 +528,7 @@ function gallery() {
       }
       this.images = rows;
       this.total = rows.length;
+      this.startOffset = 0;
       this.offset = rows.length;
       this.hasMore = false;
       this.loading = false;
@@ -589,6 +605,7 @@ function gallery() {
           this.selectedImageName = null;
           this._clearSelection();
           this.images = [];
+          this.startOffset = 0;
           this.offset = 0;
           this.total = 0;
           this.hasMore = true;
@@ -622,6 +639,7 @@ function gallery() {
           if (localIdx !== -1) {
             found = true;
             this.images = temp;
+            this.startOffset = 0;
             this.offset = loadOff + batch.length;
             this.hasMore = batch.length === this.limit;
             const globalIdx = loadOff + localIdx;
@@ -639,6 +657,7 @@ function gallery() {
           if (temp.length > 0) {
             // Image vanished (deleted/moved) or filters exclude it — show page 1.
             this.images = temp.slice(0, this.limit);
+            this.startOffset = 0;
             this.offset = this.limit;
             this.hasMore = temp.length === this.limit;
           } else {
@@ -653,37 +672,133 @@ function gallery() {
     },
 
     async jumpToOffset(offset) {
-      if (this.loading || this._isNavigating) return;
+      if (this.loading || this.loadingPrev || this._isNavigating) return;
+      this._jumpToken = (this._jumpToken || 0) + 1;
       this._isNavigating = true;
+      const clamped = Math.max(0, Math.min(offset, Math.max(0, this.total - 1)));
       this.images = [];
-      this.offset = Math.max(0, Math.min(offset, Math.max(0, this.total - 1)));
+      this.startOffset = clamped;
+      this.offset = clamped;
       this.hasMore = true;
       this.loading = false;
-      await this.loadMore();
-      document.getElementById('gallery-contents')?.scrollTo(0, 0);
-      this._isNavigating = false;
+      try {
+        await this.loadMore({ force: true });
+      } finally {
+        this._isNavigating = false;
+      }
+      const container = document.getElementById('gallery-contents');
+      if (container) container.scrollTop = 0;
+      if (this.startOffset > 0 && container) {
+        this.$nextTick(() => {
+          if (container.scrollHeight <= container.clientHeight + 20) {
+            this.loadPrevious();
+          }
+        });
+      }
     },
 
     jumpBy(delta) {
-      const current = Math.max(0, this.offset - this.limit);
+      const current = this.startOffset > 0 ? this.startOffset : Math.max(0, this.offset - this.limit);
       const target = Math.max(0, Math.floor((current + delta) / this.limit) * this.limit);
-      this.jumpToOffset(target);
+      return this.jumpToOffset(target);
     },
 
-    jumpToStart() { this.jumpToOffset(0); },
+    jumpToStart() { return this.jumpToOffset(0); },
 
     jumpToEnd() {
       const last = Math.max(0, Math.floor((this.total - 1) / this.limit) * this.limit);
-      this.jumpToOffset(last);
+      return this.jumpToOffset(last);
     },
 
     jumpToMid() {
       const mid = Math.max(0, Math.floor(this.total / 2 / this.limit) * this.limit);
-      this.jumpToOffset(mid);
+      return this.jumpToOffset(mid);
     },
 
-    async loadMore() {
-      if (this.loading || !this.hasMore || this._isNavigating) return;
+    async _fetchPage(offset, limit) {
+      if (this.mode === 'compare') {
+        if (!this.compareRef) return null;
+        const params = new URLSearchParams({ reference: this.compareRef, offset, limit });
+        for (const f of this.compareFields) params.append('fields', f);
+        for (const k of this.compareModels) params.append('models', k);
+        const resp = await fetch(`/api/v1/images/compare?${params}`);
+        if (!resp.ok) throw new Error(resp.statusText);
+        return await resp.json();
+      }
+      if (this.mode === 'search') {
+        const q = this.globalSearchQuery.trim();
+        if (!q) return null;
+        const params = new URLSearchParams({
+          q, offset, limit, sort_by: this.sortBy, sort_dir: this.sortDir,
+        });
+        if (this.starredFirst) params.set('starred_first', 'true');
+        const resp = await fetch(`/api/v1/images/search?${params}`);
+        if (!resp.ok) throw new Error(resp.statusText);
+        return await resp.json();
+      }
+      if (!this.selectedBoardId) return null;
+      const params = new URLSearchParams({
+        board_id: this.selectedBoardId, offset, limit,
+      });
+      if (this.search) params.set('search', this.search);
+      params.set('sort_by', this.sortBy);
+      params.set('sort_dir', this.sortDir);
+      if (this.starredFirst) params.set('starred_first', 'true');
+      const resp = await fetch(`/api/v1/images/?${params}`);
+      if (!resp.ok) throw new Error(resp.statusText);
+      return await resp.json();
+    },
+
+    async loadPrevious() {
+      if (this.loading || this.loadingPrev || this._isNavigating || this.startOffset <= 0) return;
+      if (this.mode === 'history') return;
+      const prevOffset = Math.max(0, this.startOffset - this.limit);
+      const prevLimit = this.startOffset - prevOffset;
+      if (prevLimit <= 0) return;
+
+      const boardId = this.selectedBoardId;
+      const mode = this.mode;
+      const searchToken = this._globalSearchToken;
+      const jumpToken = this._jumpToken;
+
+      this.loadingPrev = true;
+      try {
+        const data = await this._fetchPage(prevOffset, prevLimit);
+        if (!data) return;
+        if (this.mode !== mode || this.selectedBoardId !== boardId
+            || this._globalSearchToken !== searchToken || this._jumpToken !== jumpToken) {
+          return;
+        }
+        const batch = data.items || [];
+        this._cacheImageMeta(batch);
+        this.total = data.total;
+        const existing = new Set(this.images.map(i => i.image_name));
+        const fresh = batch.filter(i => !existing.has(i.image_name));
+        const container = document.getElementById('gallery-contents');
+        const prevScrollHeight = container ? container.scrollHeight : 0;
+        const prevScrollTop = container ? container.scrollTop : 0;
+
+        this.startOffset = prevOffset;
+        if (fresh.length > 0) {
+          this._deferThumbObserve = true;
+          this.images = [...fresh, ...this.images];
+          if (this._lastClickIdx !== null) this._lastClickIdx += fresh.length;
+          this.$nextTick(() => {
+            if (container) {
+              const deltaH = container.scrollHeight - prevScrollHeight;
+              if (deltaH > 0) container.scrollTop = prevScrollTop + deltaH;
+            }
+            this._flushPendingThumbs();
+          });
+        }
+      } catch (e) {
+      } finally {
+        this.loadingPrev = false;
+      }
+    },
+
+    async loadMore({ force = false } = {}) {
+      if (this.loading || !this.hasMore || (!force && this._isNavigating)) return;
       // Non-browse modes use their own data sources.
       if (this.mode === 'compare') { await this.loadComparePage(); return; }
       if (this.mode === 'search')  { await this.loadGlobalSearchPage(); return; }
@@ -691,16 +806,8 @@ function gallery() {
       if (!this.selectedBoardId) return;
       this.loading = true;
       try {
-        const params = new URLSearchParams({
-          board_id: this.selectedBoardId, offset: this.offset, limit: this.limit,
-        });
-        if (this.search) params.set('search', this.search);
-        params.set('sort_by', this.sortBy);
-        params.set('sort_dir', this.sortDir);
-        if (this.starredFirst) params.set('starred_first', 'true');
-        const resp = await fetch(`/api/v1/images/?${params}`);
-        if (!resp.ok) throw new Error(resp.statusText);
-        const data = await resp.json();
+        const data = await this._fetchPage(this.offset, this.limit);
+        if (!data) return;
         const batch = data.items;
         this._cacheImageMeta(batch);
         this.total = data.total;
@@ -762,12 +869,70 @@ function gallery() {
       } catch (e) { this.resetAndLoad(); }
     },
 
+    _ensureThumbObserver() {
+      if (this._thumbObserver) return this._thumbObserver;
+      if (typeof IntersectionObserver === 'undefined') return null;
+      const container = document.getElementById('gallery-contents');
+      this._thumbObserver = new IntersectionObserver(entries => {
+        for (const entry of entries) {
+          if (!entry.isIntersecting) continue;
+          const el = entry.target;
+          if (el.dataset?.src && !el.getAttribute('src')) {
+            el.src = el.dataset.src;
+          }
+          this._thumbObserver.unobserve(el);
+        }
+      }, { root: container || null, rootMargin: '50px' });
+      return this._thumbObserver;
+    },
+
+    observeThumb(el) {
+      if (!el || el.getAttribute('src')) return;
+      if (this._deferThumbObserve) {
+        this._pendingThumbs.push(el);
+        return;
+      }
+      const obs = this._ensureThumbObserver();
+      if (obs) {
+        obs.observe(el);
+      } else if (el.dataset?.src) {
+        el.src = el.dataset.src;
+      }
+    },
+
+    _flushPendingThumbs() {
+      this._deferThumbObserve = false;
+      const pending = this._pendingThumbs;
+      this._pendingThumbs = [];
+      for (const el of pending) this.observeThumb(el);
+    },
+
     setupInfiniteScroll() {
+      const container = document.getElementById('gallery-contents');
       const sentinel = document.getElementById('gallery-sentinel');
-      if (!sentinel) return;
-      new IntersectionObserver(entries => {
-        if (entries[0].isIntersecting) this.loadMore();
-      }, { rootMargin: '100px' }).observe(sentinel);
+      if (sentinel) {
+        new IntersectionObserver(entries => {
+          if (entries[0].isIntersecting) this.loadMore();
+        }, { root: container || null, rootMargin: '100px' }).observe(sentinel);
+      }
+      const topSentinel = document.getElementById('gallery-sentinel-top');
+      if (topSentinel) {
+        new IntersectionObserver(entries => {
+          if (entries[0].isIntersecting && this.startOffset > 0) this.loadPrevious();
+        }, { root: container || null, rootMargin: '100px' }).observe(topSentinel);
+      }
+      if (container) {
+        container.addEventListener('scroll', () => {
+          if (this.startOffset > 0 && container.scrollTop <= 100) {
+            this.loadPrevious();
+          }
+        }, { passive: true });
+        container.addEventListener('wheel', (e) => {
+          if (this.startOffset > 0 && container.scrollTop <= 0 && e.deltaY < 0) {
+            this.loadPrevious();
+          }
+        }, { passive: true });
+      }
     },
 
     setupArrowNav() {
@@ -794,6 +959,7 @@ function gallery() {
           document.querySelectorAll('.thumb-wrapper')[newIdx]?.scrollIntoView({ block: 'nearest' });
         }
         if (newIdx >= this.images.length - 10) this.loadMore();
+        if (newIdx <= 10 && this.startOffset > 0) this.loadPrevious();
       });
     },
 
@@ -954,6 +1120,10 @@ function gallery() {
       try {
         const resp = await fetch(`/api/v1/images/i/${imageName}`, { method: 'DELETE' });
         if (!resp.ok) return;
+        const res = await resp.json().catch(() => null);
+        if (res && res.board_id && 'latest_image' in res) {
+          this._updateGalleryHero(res.board_id, res.latest_image);
+        }
         this.images = this.images.filter(i => i.image_name !== imageName);
         this.offset = Math.max(0, this.offset - 1);
         this.total  = Math.max(0, this.total  - 1);
@@ -977,6 +1147,10 @@ function gallery() {
         try {
           const resp = await fetch(`/api/v1/images/i/${name}`, { method: 'DELETE' });
           if (resp.ok) {
+            const res = await resp.json().catch(() => null);
+            if (res && res.board_id && 'latest_image' in res) {
+              this._updateGalleryHero(res.board_id, res.latest_image);
+            }
             this.images = this.images.filter(i => i.image_name !== name);
             this.offset = Math.max(0, this.offset - 1);
             this.total  = Math.max(0, this.total  - 1);
@@ -1041,6 +1215,11 @@ function gallery() {
           }),
         });
         if (!resp.ok) throw new Error(await resp.text());
+        const res = await resp.json().catch(() => null);
+        if (res) {
+          if ('source_latest_image' in res) this._updateGalleryHero(this.selectedBoardId, res.source_latest_image);
+          if ('target_latest_image' in res) this._updateGalleryHero(targetBoardId, res.target_latest_image);
+        }
         this.images = this.images.filter(i => !movedSet.has(i.image_name));
         this.offset = Math.max(0, this.offset - names.length);
         this.total  = Math.max(0, this.total  - names.length);
@@ -1224,6 +1403,14 @@ function gallery() {
 
     onDragEnd() { this._dragSrcIdx = null; },
 
+    _updateGalleryHero(boardId, latestImage) {
+      const g = this.galleries.find(x => x.board_id === boardId);
+      if (!g) return;
+      g.latest_image = latestImage ?? null;
+      g.latest_image_name = latestImage ?? null;
+      this._notifyGalleriesUpdated();
+    },
+
     // ── WebSocket event handler ──────────────────────────────────────────
 
     _handleWsEvent(msg) {
@@ -1262,9 +1449,15 @@ function gallery() {
           this._debouncedCompareReload();
         } else if (this.mode === 'browse' && data.board_id === this.selectedBoardId &&
             !this.images.some(i => i.image_name === data.image_name)) {
-          this._insertImageInOrder(data);
-          this.offset += 1;
-          this.total += 1;
+          if (this.startOffset > 0 && this.sortDir === 'desc') {
+            this.startOffset += 1;
+            this.offset += 1;
+            this.total += 1;
+          } else {
+            this._insertImageInOrder(data);
+            this.offset += 1;
+            this.total += 1;
+          }
         }
       } else if (event === 'image_deleted') {
         // Keep bookmark state consistent even if the image isn't on the grid
@@ -1274,7 +1467,10 @@ function gallery() {
         const gDel = this.galleries.find(x => x.board_id === data.board_id);
         if (gDel) {
           gDel.image_count = Math.max(0, (gDel.image_count || 0) - 1);
-          if (gDel.latest_image === data.image_name || gDel.latest_image_name === data.image_name) {
+          if ('latest_image' in data) {
+            gDel.latest_image = data.latest_image ?? null;
+            gDel.latest_image_name = data.latest_image ?? null;
+          } else if (gDel.latest_image === data.image_name || gDel.latest_image_name === data.image_name) {
             gDel.latest_image = null;
             gDel.latest_image_name = null;
           }
@@ -1301,7 +1497,10 @@ function gallery() {
         if (srcG) {
           const moved = (data.image_names || []).length;
           srcG.image_count = Math.max(0, (srcG.image_count || 0) - moved);
-          if ((data.image_names || []).includes(srcG.latest_image) || (data.image_names || []).includes(srcG.latest_image_name)) {
+          if ('source_latest_image' in data) {
+            srcG.latest_image = data.source_latest_image ?? null;
+            srcG.latest_image_name = data.source_latest_image ?? null;
+          } else if ((data.image_names || []).includes(srcG.latest_image) || (data.image_names || []).includes(srcG.latest_image_name)) {
             srcG.latest_image = null;
             srcG.latest_image_name = null;
           }
@@ -1310,7 +1509,10 @@ function gallery() {
         if (tgtG) {
           const moved = (data.image_names || []).length;
           tgtG.image_count = (tgtG.image_count || 0) + moved;
-          if (!tgtG.latest_image && moved > 0) {
+          if ('target_latest_image' in data) {
+            tgtG.latest_image = data.target_latest_image ?? null;
+            tgtG.latest_image_name = data.target_latest_image ?? null;
+          } else if (!tgtG.latest_image && moved > 0) {
             tgtG.latest_image = data.image_names[0];
             tgtG.latest_image_name = data.image_names[0];
           }
