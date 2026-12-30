@@ -1342,6 +1342,15 @@ function gallery() {
         }
       } else if (event === 'sync_completed') {
         this.loadGalleries();
+      } else if (event === 'workspace_switched') {
+        this.mode = 'browse';
+        this.search = '';
+        this.selectedImageName = null;
+        this.selectedImageNames = [];
+        this.images = [];
+        this.selectedBoardId = data?.default_board_id || null;
+        this.$dispatch('select-image', { imageName: null, fromGallery: true });
+        this.loadGalleries();
       }
     },
 

@@ -67,6 +67,11 @@ class Settings:
             os.environ.get("DIFFUSERS_UI_SYNC_SOURCES_JSON", "sync_sources.json")
         )
     )
+    workspaces_json: Path = field(
+        default_factory=lambda: Path(
+            os.environ.get("DIFFUSERS_UI_WORKSPACES_JSON", "workspaces.json")
+        )
+    )
     db_url: str = "sqlite+aiosqlite:///gallery.db"
     thumbnail_size: tuple[int, int] = (256, 256)
     image_format: str = "jpg"

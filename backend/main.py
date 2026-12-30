@@ -28,7 +28,8 @@ from backend.pipeline.worker import PipelineWorker
 from backend.render_backend.pool import RemotePoolBackend, RenderBackendRegistry
 from backend.sync.service import SyncService
 from backend.training.embeddings import EmbeddingService
-from backend.api import queue, images, boards, models, websocket, loras, training, bsf, render_backends, sync
+from backend.workspaces import WorkspaceManager, WorkspaceStore
+from backend.api import queue, images, boards, models, websocket, loras, training, bsf, render_backends, sync, workspaces
 
 logger = logging.getLogger(__name__)
 
@@ -47,6 +48,8 @@ sync_service = SyncService(
     sources_path=settings.sync_sources_json,
     images_dir=settings.images_dir,
     thumbnails_dir=settings.thumbnails_dir,
+    images_dir_getter=lambda: settings.images_dir,
+    thumbnails_dir_getter=lambda: settings.thumbnails_dir,
     thumb_size=settings.thumbnail_size,
     jpeg_quality=settings.jpeg_quality,
 )
@@ -119,10 +122,22 @@ else:
     ti_trainer = None
     bsf_service = None
 
+workspace_manager = WorkspaceManager(
+    store=WorkspaceStore(settings.workspaces_json),
+    queue_manager=queue_manager,
+    queue_store=queue_store,
+    worker=worker,
+    sync_service=sync_service,
+    broadcaster=broadcaster,
+)
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Startup and shutdown sequence."""
+    # Restore last active workspace (if available) before DB / dir init
+    await workspace_manager.restore_on_startup()
+
     # Ensure required directories exist
     settings.images_dir.mkdir(parents=True, exist_ok=True)
     settings.thumbnails_dir.mkdir(parents=True, exist_ok=True)
@@ -310,6 +325,7 @@ app.state.ti_trainer = ti_trainer
 app.state.embeddings = embedding_service
 app.state.bsf_service = bsf_service
 app.state.sync_service = sync_service
+app.state.workspace_manager = workspace_manager
 
 app.include_router(queue.router)
 app.include_router(images.router)
@@ -321,6 +337,7 @@ app.include_router(training.router)
 app.include_router(bsf.router)
 app.include_router(render_backends.router)
 app.include_router(sync.router)
+app.include_router(workspaces.router)
 
 # Serve the frontend as static files (must be last — catch-all)
 _frontend_dir = resources.frontend_dir()

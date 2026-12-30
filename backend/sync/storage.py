@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.gallery.models import Gallery, ImageRecord, Tag
 from backend.sync.client import normalize_source_url
+from backend.sync.folder import normalize_folder_path
 from backend.sync.models import SyncSource
 
 _ALLOWED_IMAGE_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".webp"})
@@ -263,11 +264,15 @@ class SyncSourceStore:
         url: str,
         label: str = "",
         last_synced_at: str | None = None,
+        source_type: str = "url",
     ) -> SyncSource:
-        normalized = normalize_source_url(url)
+        if source_type == "folder":
+            normalized = normalize_folder_path(url, require_exists=False)
+        else:
+            normalized = normalize_source_url(url)
         sources = self._load()
         for existing in sources:
-            if existing.url == normalized:
+            if existing.url == normalized and existing.source_type == source_type:
                 if label:
                     existing.label = label
                 if last_synced_at is not None:
@@ -279,18 +284,32 @@ class SyncSourceStore:
             url=normalized,
             label=label,
             last_synced_at=last_synced_at,
+            source_type=source_type,
         )
         sources.append(entry)
         self._save(sources)
         return entry
 
-    def remove(self, url: str) -> bool:
-        try:
-            normalized = normalize_source_url(url)
-        except ValueError:
-            normalized = url.strip().rstrip("/")
+    def remove(self, url: str, source_type: str | None = None) -> bool:
+        candidates = {url, url.strip().rstrip("/")}
+        if source_type in (None, "url"):
+            try:
+                candidates.add(normalize_source_url(url))
+            except ValueError:
+                pass
+        if source_type in (None, "folder"):
+            try:
+                candidates.add(normalize_folder_path(url, require_exists=False))
+            except ValueError:
+                pass
         sources = self._load()
-        remaining = [s for s in sources if s.url != normalized and s.url != url]
+        remaining = [
+            s for s in sources
+            if not (
+                s.url in candidates
+                and (source_type is None or s.source_type == source_type)
+            )
+        ]
         if len(remaining) == len(sources):
             return False
         self._save(remaining)
@@ -314,6 +333,7 @@ class SyncSourceStore:
                     url=str(item["url"]),
                     label=str(item.get("label") or ""),
                     last_synced_at=item.get("last_synced_at"),
+                    source_type=str(item.get("source_type") or "url"),
                 )
             )
         return result

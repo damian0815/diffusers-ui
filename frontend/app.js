@@ -343,6 +343,15 @@ function app() {
           this._removeFromViewHistory(data.image_name);
         } else if (event === 'render_pool_status') {
           this._applyPoolStatus(data);
+        } else if (event === 'workspace_switched') {
+          this.selectedImage = null;
+          this.selectedImageMeta = null;
+          this.queueItems = [];
+          this.isGenerating = false;
+          if (data?.default_board_id) {
+            this.targetBoardId = data.default_board_id;
+          }
+          this.loadQueuePage({ mode: 'reset' });
         }
       });
 

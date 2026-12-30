@@ -13,11 +13,13 @@ class Base(DeclarativeBase):
     pass
 
 
-engine = create_async_engine(settings.db_url, echo=False)
-AsyncSessionLocal = async_sessionmaker(engine, expire_on_commit=False)
+def _create_engine(db_url: str):
+    """Create an async SQLAlchemy engine with SQLite concurrency pragmas attached."""
+    eng = create_async_engine(db_url, echo=False)
+    event.listen(eng.sync_engine, "connect", _sqlite_pragmas)
+    return eng
 
 
-@event.listens_for(engine.sync_engine, "connect")
 def _sqlite_pragmas(dbapi_connection, connection_record):
     """Make the DB safe for concurrent access from worker + API.
 
@@ -35,6 +37,10 @@ def _sqlite_pragmas(dbapi_connection, connection_record):
         cursor.close()
     except Exception:
         pass  # in-memory / non-SQLite test engines — nothing to configure
+
+
+engine = _create_engine(settings.db_url)
+AsyncSessionLocal = async_sessionmaker(engine, expire_on_commit=False)
 
 
 def _column_names(conn, table: str) -> set[str]:
@@ -124,16 +130,42 @@ def _apply_inline_migrations(conn) -> None:
             conn.execute(text("ALTER TABLE queue_items ADD COLUMN nag_alpha FLOAT NOT NULL DEFAULT 0.25"))
 
 
-async def init_db() -> None:
-    """Create all tables. Called once at startup."""
+async def _init_engine(target_engine) -> None:
+    """Create all tables and apply inline migrations on *target_engine*."""
     # Import all models so their metadata is registered before create_all
     import backend.gallery.models  # noqa: F401
     import backend.queue.models    # noqa: F401
     import backend.training.models  # noqa: F401
     import backend.ranking.models  # noqa: F401
-    async with engine.begin() as conn:
+    async with target_engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
         await conn.run_sync(_apply_inline_migrations)
+
+
+async def init_db() -> None:
+    """Create all tables. Called once at startup."""
+    await _init_engine(engine)
+
+
+async def switch_database(new_db_url: str) -> None:
+    """Atomically switch ``engine`` and rebind ``AsyncSessionLocal`` to *new_db_url*.
+
+    Validates and migrates the new database before swapping so a failure leaves
+    the currently active database untouched. Rebinding ``AsyncSessionLocal`` in
+    place ensures every module that imported it by reference sees the new DB.
+    """
+    global engine
+    old_engine = engine
+    new_engine = _create_engine(new_db_url)
+    try:
+        await _init_engine(new_engine)
+    except Exception:
+        await new_engine.dispose()
+        raise
+
+    engine = new_engine
+    AsyncSessionLocal.configure(bind=new_engine)
+    await old_engine.dispose()
 
 
 async def get_session() -> AsyncSession:

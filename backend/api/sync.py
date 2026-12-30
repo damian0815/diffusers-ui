@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from typing import Literal
+
 from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel
 
@@ -11,10 +13,12 @@ router = APIRouter(prefix="/api/v1/sync", tags=["sync"])
 
 class SyncPreviewRequest(BaseModel):
     source_url: str
+    source_type: Literal["url", "folder"] = "url"
 
 
 class SyncStartRequest(BaseModel):
     source_url: str
+    source_type: Literal["url", "folder"] = "url"
     board_ids: list[str] | None = None
 
 
@@ -36,9 +40,13 @@ async def list_sync_sources(request: Request):
 
 
 @router.delete("/sources")
-async def delete_sync_source(request: Request, url: str = Query(...)):
-    """Remove a remembered Source B URL."""
-    removed = _get_service(request).remove_source(url)
+async def delete_sync_source(
+    request: Request,
+    url: str = Query(...),
+    source_type: Literal["url", "folder"] | None = Query(default=None),
+):
+    """Remove a remembered sync source URL or folder path."""
+    removed = _get_service(request).remove_source(url, source_type=source_type)
     if not removed:
         raise HTTPException(status_code=404, detail=f"Sync source {url!r} not found.")
     return {"removed": url}
@@ -46,10 +54,10 @@ async def delete_sync_source(request: Request, url: str = Query(...)):
 
 @router.post("/preview")
 async def preview_sync(body: SyncPreviewRequest, request: Request):
-    """Inspect Source B and return an additive sync preview."""
+    """Inspect a remote instance or local folder and return an additive sync preview."""
     service = _get_service(request)
     try:
-        preview = await service.preview(body.source_url)
+        preview = await service.preview(body.source_url, source_type=body.source_type)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc))
     except SyncRemoteError as exc:
@@ -59,10 +67,14 @@ async def preview_sync(body: SyncPreviewRequest, request: Request):
 
 @router.post("/start", status_code=202)
 async def start_sync(body: SyncStartRequest, request: Request):
-    """Start an additive sync job in the background."""
+    """Start an additive sync/import job in the background."""
     service = _get_service(request)
     try:
-        status = await service.start(body.source_url, board_ids=body.board_ids)
+        status = await service.start(
+            body.source_url,
+            board_ids=body.board_ids,
+            source_type=body.source_type,
+        )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc))
     except SyncConflictError as exc:

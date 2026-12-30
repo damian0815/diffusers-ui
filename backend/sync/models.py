@@ -8,6 +8,7 @@ class SyncSource:
     url: str
     label: str = ""
     last_synced_at: str | None = None
+    source_type: str = "url"  # "url" | "folder"
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -36,6 +37,7 @@ class SyncPreview:
     new_images: int
     existing_images: int
     boards: list[BoardPreview] = field(default_factory=list)
+    source_type: str = "url"  # "url" | "folder"
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -54,8 +56,13 @@ class SyncErrorEntry:
 @dataclass
 class SyncJobStatus:
     state: str = "idle"  # "idle" | "running" | "paused" | "completed" | "stopped" | "failed"
+    phase: str = "idle"  # "idle" | "scanning" | "syncing" | "done"
     source_url: str | None = None
+    source_type: str = "url"  # "url" | "folder"
     current_board: str | None = None
+    current_file: str | None = None
+    scanned_dirs: int = 0
+    scanned_images: int = 0
     total_boards: int = 0
     completed_boards: int = 0
     total_images: int = 0
@@ -65,6 +72,7 @@ class SyncJobStatus:
     bytes_transferred: int = 0
     started_at: str | None = None
     finished_at: str | None = None
+    last_activity_at: str | None = None
     error: str | None = None
     errors: list[SyncErrorEntry] = field(default_factory=list)
 

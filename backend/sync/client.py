@@ -107,6 +107,10 @@ class RemoteInstanceClient:
             offset += len(items)
         return collected
 
+    async def load_image_metadata(self, item: dict) -> dict:
+        """Return full metadata for an item (already loaded by iter_board_images)."""
+        return item
+
     async def download_image(self, image_name: str) -> bytes:
         """Download raw image bytes from GET /api/v1/images/i/{image_name}/full.
 
