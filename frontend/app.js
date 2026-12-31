@@ -80,6 +80,7 @@ function app() {
     displaySrc: null,
     imageLoading: false,
     previewProgress: 0,
+    renderStatus: null,        // live prep/upload/download/load status from WS render_status
     isGenerating: false,       // true while at least one job is in-flight
     isPaused: false,           // true when worker is paused (won't start new batches)
     maxBatchSize: 0,           // user-set cap on batch size (0 = auto)
@@ -343,6 +344,8 @@ function app() {
           this._removeFromViewHistory(data.image_name);
         } else if (event === 'render_pool_status') {
           this._applyPoolStatus(data);
+        } else if (event === 'render_status') {
+          this._applyRenderStatus(data);
         } else if (event === 'workspace_switched') {
           this.selectedImage = null;
           this.selectedImageMeta = null;
@@ -1742,10 +1745,121 @@ function app() {
         this.imagesPerSec = data.images_per_sec ?? 0;
         this.runtimeMode = data.mode ?? 'local';
         this.thinClient = Boolean(data.thin_client);
+        if (data.render_status) {
+          this._applyRenderStatus(data.render_status);
+        }
         if (this.thinClient && this.activeTab === 'ti') {
           this.activeTab = 'generate';
         }
       } catch (e) {}
+    },
+
+    _applyRenderStatus(data) {
+      if (!data || !data.stage || data.stage === 'idle') {
+        this.renderStatus = null;
+        if (Array.isArray(this.poolStatus.backends)) {
+          this.poolStatus.backends = this.poolStatus.backends.map(b =>
+            b.activity ? { ...b, activity: null } : b
+          );
+        }
+        return;
+      }
+      this.renderStatus = data;
+      if (data.backend_id && Array.isArray(this.poolStatus.backends)) {
+        this.poolStatus.backends = this.poolStatus.backends.map(b =>
+          b.id === data.backend_id ? { ...b, activity: data } : b
+        );
+      }
+    },
+
+    isPrepStatusActive() {
+      const st = this.renderStatus;
+      return Boolean(st && st.stage && st.stage !== 'idle' && st.stage !== 'rendering');
+    },
+
+    activeProgressValue() {
+      if (this.isPrepStatusActive()) {
+        const p = this.renderStatus?.progress;
+        return typeof p === 'number' && Number.isFinite(p) && p > 0 ? p : 0;
+      }
+      return this.previewProgress;
+    },
+
+    formatBytes(bytes) {
+      if (bytes == null || !Number.isFinite(bytes) || bytes < 0) return '';
+      if (bytes < 1024) return `${Math.round(bytes)} B`;
+      const units = ['KB', 'MB', 'GB', 'TB'];
+      let val = bytes / 1024;
+      let idx = 0;
+      while (val >= 1024 && idx < units.length - 1) {
+        val /= 1024;
+        idx += 1;
+      }
+      return `${val >= 100 ? val.toFixed(0) : val >= 10 ? val.toFixed(1) : val.toFixed(2)} ${units[idx]}`;
+    },
+
+    formatRate(bps) {
+      if (bps == null || !Number.isFinite(bps) || bps <= 0) return '';
+      return `${this.formatBytes(bps)}/s`;
+    },
+
+    formatEta(seconds) {
+      if (seconds == null || !Number.isFinite(seconds) || seconds < 0) return '';
+      const s = Math.ceil(seconds);
+      if (s <= 0) return 'almost done';
+      if (s < 60) return `~${s}s left`;
+      const mins = Math.floor(s / 60);
+      const remS = s % 60;
+      if (mins < 60) return `~${mins}m ${String(remS).padStart(2, '0')}s left`;
+      const hrs = Math.floor(mins / 60);
+      const remM = mins % 60;
+      return `~${hrs}h ${String(remM).padStart(2, '0')}m left`;
+    },
+
+    renderStatusIcon(st) {
+      switch (st?.stage) {
+        case 'uploading_assets':  return '⬆';
+        case 'downloading_model': return '⬇';
+        case 'loading_model':     return '⚙';
+        case 'loading_loras':     return '🧩';
+        case 'encoding_prompts':  return '📝';
+        case 'preparing_sidecar': return '∅';
+        case 'checking_assets':
+        case 'hashing_assets':    return '🔍';
+        case 'rendering':         return '🎨';
+        default:                  return '⏳';
+      }
+    },
+
+    renderStatusHeadline(st) {
+      if (!st) return '';
+      const base = st.message || st.stage || '';
+      if (st.backend_name && !base.includes(st.backend_name)) {
+        return `${base} (${st.backend_name})`;
+      }
+      return base;
+    },
+
+    renderStatusMetrics(st) {
+      if (!st) return '';
+      const parts = [];
+      if (typeof st.progress === 'number' && Number.isFinite(st.progress)) {
+        parts.push(`${Math.round(st.progress * 100)}%`);
+      }
+      if (st.bytes_total > 0) {
+        parts.push(`${this.formatBytes(st.bytes_done || 0)} / ${this.formatBytes(st.bytes_total)}`);
+      }
+      if (st.items_total > 0) {
+        const unit = (st.stage === 'uploading_assets' || st.stage === 'downloading_model')
+          ? (st.items_total === 1 ? 'file' : 'files')
+          : '';
+        const count = `${st.items_done ?? 0}/${st.items_total}`;
+        parts.push(unit ? `${count} ${unit}` : count);
+      }
+      if (st.rate_bps > 0) {
+        parts.push(this.formatRate(st.rate_bps));
+      }
+      return parts.join(' · ');
     },
 
     _applyPoolStatus(data) {

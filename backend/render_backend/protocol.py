@@ -82,6 +82,61 @@ class ManualLifecycle:
 # ---------------------------------------------------------------------------
 
 @dataclass
+class RenderStatusEvent:
+    """Fine-grained status and progress update during prep, asset sync,
+    HuggingFace model download, model loading, LoRA application, etc."""
+
+    stage: str
+    message: str = ""
+    detail: str = ""
+    progress: float | None = None
+    bytes_done: int | None = None
+    bytes_total: int | None = None
+    items_done: int | None = None
+    items_total: int | None = None
+    rate_bps: float | None = None
+    eta_seconds: float | None = None
+    model_name: str = ""
+    backend_id: str | None = None
+    backend_name: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "stage": self.stage,
+            "message": self.message,
+            "detail": self.detail,
+            "progress": self.progress,
+            "bytes_done": self.bytes_done,
+            "bytes_total": self.bytes_total,
+            "items_done": self.items_done,
+            "items_total": self.items_total,
+            "rate_bps": self.rate_bps,
+            "eta_seconds": self.eta_seconds,
+            "model_name": self.model_name,
+            "backend_id": self.backend_id,
+            "backend_name": self.backend_name,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "RenderStatusEvent":
+        return cls(
+            stage=str(data.get("stage") or "unknown"),
+            message=str(data.get("message") or ""),
+            detail=str(data.get("detail") or ""),
+            progress=data.get("progress"),
+            bytes_done=data.get("bytes_done"),
+            bytes_total=data.get("bytes_total"),
+            items_done=data.get("items_done"),
+            items_total=data.get("items_total"),
+            rate_bps=data.get("rate_bps"),
+            eta_seconds=data.get("eta_seconds"),
+            model_name=str(data.get("model_name") or ""),
+            backend_id=data.get("backend_id"),
+            backend_name=str(data.get("backend_name") or ""),
+        )
+
+
+@dataclass
 class ModelLoadingEvent:
     """Emitted while the backend is loading or switching the model."""
 
@@ -177,6 +232,7 @@ class BackendUnavailableEvent:
 
 
 RenderEvent = Union[
+    RenderStatusEvent,
     ModelLoadingEvent,
     BatchProcessingEvent,
     StepProgressEvent,

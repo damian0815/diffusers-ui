@@ -43,6 +43,7 @@ from backend.pipeline.mem_stats import MemoryAdvisor
 from backend.pipeline.nag import nag_context
 from backend.pipeline.preview import X0_STASH_VARIANTS, latents_to_preview_image
 from backend.prompt_utils import EMBEDDING_RE, expand_prompt
+from backend.render_backend.progress import TqdmProgressHook
 from backend.render_backend.protocol import (
     BatchCancelledEvent,
     BatchCompletedEvent,
@@ -53,6 +54,7 @@ from backend.render_backend.protocol import (
     ModelLoadingEvent,
     PreviewFrameEvent,
     RenderEvent,
+    RenderStatusEvent,
 )
 
 if TYPE_CHECKING:
@@ -582,9 +584,38 @@ class LocalRenderBackend:
 
         yield ModelLoadingEvent(model_key=entry.key, model_name=entry.name)
         try:
-            pipeline = await asyncio.to_thread(
-                self._loader.load, entry, self.vae_slicing
-            )
+            if self._loader.loaded_key == entry.key:
+                pipeline = await asyncio.to_thread(
+                    self._loader.load, entry, self.vae_slicing
+                )
+            else:
+                yield RenderStatusEvent(
+                    stage="loading_model",
+                    model_name=entry.name,
+                    message=f"Loading {entry.name}…",
+                )
+                event_loop = asyncio.get_running_loop()
+                load_status_q: asyncio.Queue[RenderStatusEvent | None] = asyncio.Queue()
+
+                def _load_with_hook():
+                    with TqdmProgressHook(
+                        model_name=entry.name,
+                        on_status=lambda ev: event_loop.call_soon_threadsafe(
+                            load_status_q.put_nowait, ev
+                        ),
+                    ):
+                        return self._loader.load(entry, self.vae_slicing)
+
+                load_task = asyncio.create_task(asyncio.to_thread(_load_with_hook))
+                load_task.add_done_callback(
+                    lambda _t: load_status_q.put_nowait(None)
+                )
+                while True:
+                    status_ev = await load_status_q.get()
+                    if status_ev is None:
+                        break
+                    yield status_ev
+                pipeline = await load_task
         except Exception as exc:
             self._loaded_model_key = None
             yield BatchFailedEvent(error=f"Pipeline load failed: {exc}", preflight=True)
@@ -619,6 +650,20 @@ class LocalRenderBackend:
                     params.sampler,
                 )
 
+        lora_keys_in_batch = sorted(
+            {k for item in batch for k in (item.params.lora_keys or [])}
+        )
+        if lora_keys_in_batch:
+            yield RenderStatusEvent(
+                stage="loading_loras",
+                model_name=entry.name,
+                message=(
+                    "Applying LoRA…"
+                    if len(lora_keys_in_batch) == 1
+                    else f"Applying {len(lora_keys_in_batch)} LoRAs…"
+                ),
+                detail=", ".join(lora_keys_in_batch),
+            )
         try:
             await self._load_loras(pipeline, batch, entry.base)
         except Exception as exc:
@@ -638,6 +683,11 @@ class LocalRenderBackend:
                 logging.info(f"prompt {i}: '{raw_neg[i]}' -> '{p}'")
 
         yield BatchProcessingEvent(item_ids=[item.item_id for item in batch])
+        yield RenderStatusEvent(
+            stage="encoding_prompts",
+            model_name=entry.name,
+            message="Encoding prompts…",
+        )
 
         seeds = [item.params.seed for item in batch]
         trained_null_flags = [i.params.null_conditioning == "trained" for i in batch]

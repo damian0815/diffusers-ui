@@ -216,6 +216,13 @@
             <span x-text="queueItems.length > 0 ? `Queue: ${queueItems.length}` : 'Queue: idle'"></span>
             <button class="link-btn" @click="clearQueue()" x-show="queueItems.length > 0">Clear</button>
           </div>
+          <div class="queue-activity-line" x-show="isPrepStatusActive()" x-transition>
+            <span class="queue-activity-msg"
+                  x-text="`${renderStatusIcon(renderStatus)} ${renderStatus?.message || ''}`"></span>
+            <span class="queue-activity-eta"
+                  x-show="renderStatus?.eta_seconds != null"
+                  x-text="formatEta(renderStatus?.eta_seconds)"></span>
+          </div>
 
           <label class="checkbox-label option-row">
             <input type="checkbox" x-model="autoSelectLatest">
@@ -567,11 +574,33 @@
       </div>
 
       <div id="image-display">
-        <div id="progress-bar" x-show="isGenerating" x-transition:leave.duration.400ms>
+        <div id="progress-bar" x-show="isGenerating || isPrepStatusActive()" x-transition:leave.duration.400ms>
           <div id="progress-fill"
-               :class="{'indeterminate': previewProgress === 0}"
-               :style="previewProgress > 0 ? `width: ${previewProgress * 100}%` : ''">
+               :class="{'indeterminate': activeProgressValue() === 0}"
+               :style="activeProgressValue() > 0 ? `width: ${activeProgressValue() * 100}%` : ''">
           </div>
+        </div>
+
+        <div id="render-status-banner" x-show="isPrepStatusActive()" x-transition>
+          <div class="rsb-header">
+            <span class="rsb-icon" x-text="renderStatusIcon(renderStatus)"></span>
+            <span class="rsb-title" x-text="renderStatusHeadline(renderStatus)"></span>
+            <span class="rsb-eta"
+                  x-show="renderStatus?.eta_seconds != null"
+                  x-text="formatEta(renderStatus?.eta_seconds)"></span>
+          </div>
+          <div class="rsb-detail"
+               x-show="renderStatus?.detail"
+               x-text="renderStatus?.detail"
+               :title="renderStatus?.detail"></div>
+          <div class="rsb-track">
+            <div class="rsb-fill"
+                 :class="{'indeterminate': !(renderStatus?.progress > 0)}"
+                 :style="renderStatus?.progress > 0 ? `width: ${Math.min(100, renderStatus.progress * 100)}%` : ''"></div>
+          </div>
+          <div class="rsb-metrics"
+               x-show="renderStatusMetrics(renderStatus)"
+               x-text="renderStatusMetrics(renderStatus)"></div>
         </div>
 
         <button id="preview-toggle"
@@ -1473,6 +1502,27 @@
                 <span class="backend-token-pill" x-show="b.has_token">🔒 token</span>
               </div>
               <div class="backend-card-error" x-show="b.last_error" x-text="b.last_error"></div>
+              <div class="backend-activity"
+                   x-show="b.activity && b.activity.stage && b.activity.stage !== 'idle'">
+                <div class="backend-activity-row">
+                  <span class="backend-activity-msg"
+                        x-text="`${renderStatusIcon(b.activity)} ${b.activity?.message || b.activity?.stage || ''}`"></span>
+                  <span class="backend-activity-eta"
+                        x-show="b.activity?.eta_seconds != null"
+                        x-text="formatEta(b.activity?.eta_seconds)"></span>
+                </div>
+                <div class="backend-activity-detail"
+                     x-show="b.activity?.detail"
+                     x-text="b.activity?.detail"></div>
+                <div class="rsb-track">
+                  <div class="rsb-fill"
+                       :class="{'indeterminate': !(b.activity?.progress > 0)}"
+                       :style="b.activity?.progress > 0 ? `width: ${Math.min(100, b.activity.progress * 100)}%` : ''"></div>
+                </div>
+                <div class="backend-activity-metrics"
+                     x-show="renderStatusMetrics(b.activity)"
+                     x-text="renderStatusMetrics(b.activity)"></div>
+              </div>
             </div>
             <div class="backend-card-actions">
               <label class="checkbox-label" title="Enable/disable in round-robin pool">

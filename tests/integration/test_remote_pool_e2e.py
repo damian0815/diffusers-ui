@@ -29,6 +29,7 @@ from backend.render_backend.protocol import (
     CompletedImage,
     ModelLoadingEvent,
     PreviewFrameEvent,
+    RenderStatusEvent,
 )
 from backend.render_node.app import create_render_node_app
 from backend.render_node.gpu import GpuStatus
@@ -455,3 +456,195 @@ print("REMOTE_MODE_OK")
     )
     assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
     assert "REMOTE_MODE_OK" in proc.stdout
+
+
+@pytest.mark.asyncio
+async def test_e2e_already_loaded_model_with_real_gpu_probe_not_marked_busy(tmp_path, monkeypatch):
+    """When a large model is already loaded on the render node, real probe_gpu_status
+    must not falsely report VRAM contention."""
+    import types
+    import backend.config as cfg_mod
+    from backend.render_node import gpu as gpu_mod
+
+    monkeypatch.setattr(cfg_mod.settings, "images_dir", tmp_path / "images")
+    monkeypatch.setattr(cfg_mod.settings, "thumbnails_dir", tmp_path / "images" / "thumbs")
+    monkeypatch.setattr(cfg_mod.settings, "device", "cuda")
+
+    fake_cuda = types.SimpleNamespace(
+        is_available=lambda: True,
+        current_device=lambda: 0,
+        mem_get_info=lambda idx=0: (80_281_600, 16_718_168_064),
+        memory_reserved=lambda idx=0: 16_305_356_800,
+        memory_allocated=lambda idx=0: 12_000_000_000,
+        get_device_name=lambda idx=0: "NVIDIA GeForce RTX 4080 SUPER",
+    )
+    monkeypatch.setitem(sys.modules, "torch", types.SimpleNamespace(cuda=fake_cuda))
+    monkeypatch.setattr(gpu_mod, "_query_nvml_external_vram", lambda idx, pid: None)
+
+    model_reg, entry = _setup_model_registry(tmp_path)
+    pool_reg = RenderBackendRegistry(tmp_path / "backends.json")
+    pool_reg.add(name="GPU4080", url="http://node-4080", token="")
+
+    node_be = _MockNodeBackend(color="orange", max_bs=2)
+    node_be.loaded_model_key = entry.key
+    # Use the REAL probe_gpu_status (not a mock!)
+    node_app = create_render_node_app(
+        token="",
+        cache_dir=tmp_path / "node_cache",
+        render_backend=node_be,
+        gpu_probe=gpu_mod.probe_gpu_status,
+    )
+    pool = RemotePoolBackend(
+        pool_reg,
+        client_factory=lambda cfg: AsyncClient(transport=ASGITransport(app=node_app), base_url=cfg.url),
+    )
+    queue = QueueManager()
+    broadcaster = MagicMock()
+    broadcaster.broadcast = AsyncMock()
+    broadcaster.broadcast_event = AsyncMock()
+    worker = PipelineWorker(
+        queue=queue,
+        registry=model_reg,
+        broadcaster=broadcaster,
+        render_backend=pool,
+    )
+
+    worker_task = asyncio.create_task(worker.run())
+    try:
+        item = await queue.enqueue(QueueItem(params=make_params(model_key=entry.key)))
+        done = await _wait_for_status(queue, item.item_id, ItemStatus.COMPLETED)
+        assert done.error is None
+        assert node_be.render_calls == 1
+    finally:
+        await worker.stop()
+        worker_task.cancel()
+        try:
+            await worker_task
+        except asyncio.CancelledError:
+            pass
+
+
+@pytest.mark.asyncio
+async def test_e2e_streams_lora_upload_and_hf_download_status_with_eta(tmp_path, monkeypatch):
+    """Thin client broadcasts live render_status events for LoRA upload and
+    remote HF model download (with progress + ETA), then clears to idle."""
+    import backend.config as cfg_mod
+
+    monkeypatch.setattr(cfg_mod.settings, "images_dir", tmp_path / "images")
+    monkeypatch.setattr(cfg_mod.settings, "thumbnails_dir", tmp_path / "images" / "thumbs")
+    loras_dir = tmp_path / "loras"
+    loras_dir.mkdir()
+    lora_bytes = b"w" * (300 * 1024)
+    (loras_dir / "cine.safetensors").write_bytes(lora_bytes)
+
+    class _StatusEmittingNodeBackend(_MockNodeBackend):
+        async def render_batch(self, batch, model_entry):
+            self.render_calls += 1
+            self.loaded_model_key = model_entry.key
+            yield RenderStatusEvent(
+                stage="downloading_model",
+                model_name=model_entry.name,
+                message=f"Downloading {model_entry.name} from HuggingFace…",
+                detail="transformer/model-00001-of-00002.safetensors",
+                progress=0.4,
+                bytes_done=400_000_000,
+                bytes_total=1_000_000_000,
+                items_done=1,
+                items_total=2,
+                rate_bps=50_000_000.0,
+                eta_seconds=12.0,
+            )
+            yield RenderStatusEvent(
+                stage="loading_model",
+                model_name=model_entry.name,
+                message=f"Loading {model_entry.name}…",
+                detail="Loading pipeline components",
+                progress=0.5,
+                items_done=2,
+                items_total=4,
+                eta_seconds=3.0,
+            )
+            async for ev in super().render_batch(batch, model_entry):
+                yield ev
+
+    model_reg, entry = _setup_model_registry(tmp_path)
+    pool_reg = RenderBackendRegistry(tmp_path / "backends.json")
+    cfg = pool_reg.add(name="GPU-Status", url="http://node-status", token="s3cr3t")
+
+    node_be = _StatusEmittingNodeBackend(color="blue", max_bs=1)
+    node_app = create_render_node_app(
+        token="s3cr3t",
+        cache_dir=tmp_path / "node_cache",
+        render_backend=node_be,
+        gpu_probe=_gpu_ok,
+    )
+
+    recorded_status: list[dict] = []
+    broadcaster = MagicMock()
+    broadcaster.broadcast = AsyncMock()
+
+    async def _capture_event(event_name: str, data: dict):
+        if event_name == "render_status":
+            recorded_status.append(dict(data))
+
+    broadcaster.broadcast_event = AsyncMock(side_effect=_capture_event)
+
+    pool = RemotePoolBackend(
+        pool_reg,
+        broadcaster=broadcaster,
+        loras_dir_getter=lambda: loras_dir,
+        client_factory=lambda _cfg: AsyncClient(
+            transport=ASGITransport(app=node_app), base_url=_cfg.url
+        ),
+    )
+    queue = QueueManager()
+    worker = PipelineWorker(
+        queue=queue,
+        registry=model_reg,
+        broadcaster=broadcaster,
+        render_backend=pool,
+    )
+
+    worker_task = asyncio.create_task(worker.run())
+    try:
+        item = await queue.enqueue(
+            QueueItem(
+                params=make_params(
+                    model_key=entry.key,
+                    lora_keys=["cine.safetensors"],
+                    lora_strengths=[0.75],
+                )
+            )
+        )
+        done = await _wait_for_status(queue, item.item_id, ItemStatus.COMPLETED)
+        assert done.error is None
+    finally:
+        await worker.stop()
+        worker_task.cancel()
+        try:
+            await worker_task
+        except asyncio.CancelledError:
+            pass
+
+    stages = [e["stage"] for e in recorded_status]
+    assert "uploading_assets" in stages
+    assert "downloading_model" in stages
+    assert "loading_model" in stages
+    assert stages[-1] == "idle"
+
+    upload_ev = next(e for e in recorded_status if e["stage"] == "uploading_assets")
+    assert upload_ev["backend_id"] == cfg.id
+    assert upload_ev["backend_name"] == "GPU-Status"
+    assert upload_ev["bytes_total"] == len(lora_bytes)
+    assert upload_ev["detail"] == "cine.safetensors"
+
+    dl_ev = next(e for e in recorded_status if e["stage"] == "downloading_model")
+    assert dl_ev["backend_id"] == cfg.id
+    assert dl_ev["backend_name"] == "GPU-Status"
+    assert dl_ev["progress"] == pytest.approx(0.4)
+    assert dl_ev["eta_seconds"] == pytest.approx(12.0)
+    assert dl_ev["bytes_done"] == 400_000_000
+    assert dl_ev["bytes_total"] == 1_000_000_000
+
+    # Worker status is cleared back to None when idle
+    assert worker.current_status is None

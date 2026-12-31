@@ -6,10 +6,11 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import inspect
 import logging
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, AsyncIterator
+from typing import Any, AsyncIterator, Callable
 
 import httpx
 
@@ -17,6 +18,8 @@ from backend.config import settings
 from backend.domain import QueueItem
 from backend.pipeline.batcher import normalize_lora_pairs
 from backend.prompt_utils import EMBEDDING_RE
+from backend.render_backend.progress import TransferProgressTracker
+from backend.render_backend.protocol import RenderStatusEvent
 
 logger = logging.getLogger(__name__)
 
@@ -192,13 +195,41 @@ def collect_batch_assets(
     return manifest
 
 
-async def _iter_file_chunks(path: Path) -> AsyncIterator[bytes]:
+async def _emit_progress(
+    on_progress: Callable[[RenderStatusEvent], Any] | None,
+    event: RenderStatusEvent,
+) -> None:
+    if on_progress is None:
+        return
+    res = on_progress(event)
+    if inspect.isawaitable(res):
+        await res
+
+
+def _asset_kind_label(kinds: set[str], count: int) -> str:
+    if kinds == {"lora"}:
+        return "LoRA" if count == 1 else "LoRAs"
+    if kinds == {"embedding"}:
+        return "embedding" if count == 1 else "embeddings"
+    if kinds == {"image"}:
+        return "image" if count == 1 else "images"
+    return "asset" if count == 1 else "assets"
+
+
+async def _iter_file_chunks(
+    path: Path,
+    on_chunk: Callable[[int], Any] | None = None,
+) -> AsyncIterator[bytes]:
     with open(path, "rb") as f:
         while True:
             chunk = await asyncio.to_thread(f.read, _UPLOAD_CHUNK_BYTES)
             if not chunk:
                 break
             yield chunk
+            if on_chunk is not None:
+                res = on_chunk(len(chunk))
+                if inspect.isawaitable(res):
+                    await res
 
 
 async def sync_batch_assets(
@@ -206,6 +237,8 @@ async def sync_batch_assets(
     base_url: str,
     headers: dict[str, str],
     manifest: BatchAssetManifest,
+    *,
+    on_progress: Callable[[RenderStatusEvent], Any] | None = None,
 ) -> int:
     """Preflight ``POST /assets/check`` and stream only missing hashes via
     ``PUT /assets/{kind}/{sha256}``. Returns the number of uploaded files."""
@@ -213,6 +246,14 @@ async def sync_batch_assets(
         return 0
 
     url = base_url.rstrip("/")
+    await _emit_progress(
+        on_progress,
+        RenderStatusEvent(
+            stage="checking_assets",
+            message="Checking cached assets on render node…",
+        ),
+    )
+
     check_resp = await client.post(
         f"{url}/assets/check",
         json={"assets": manifest.to_check_payload()},
@@ -220,23 +261,58 @@ async def sync_batch_assets(
     )
     check_resp.raise_for_status()
     missing = check_resp.json().get("missing", [])
-    uploaded = 0
+    if not missing:
+        return 0
 
+    to_upload: list[tuple[str, str, Path, int]] = []
     for entry in missing:
         kind = entry["kind"]
         sha = entry["sha256"]
         local_path = manifest.path_for(kind, sha)
         if local_path is None:
             raise FileNotFoundError(f"Manifest missing local path for {kind}/{sha}")
+        size = local_path.stat().st_size
+        to_upload.append((kind, sha, local_path, size))
+
+    total_bytes = sum(size for _, _, _, size in to_upload)
+    kinds = {kind for kind, _, _, _ in to_upload}
+    label = _asset_kind_label(kinds, len(to_upload))
+    tracker = TransferProgressTracker(
+        total_bytes=total_bytes,
+        total_items=len(to_upload),
+    )
+
+    def _build_event(detail: str) -> RenderStatusEvent:
+        tracker.detail = detail
+        snap = tracker.snapshot()
+        return RenderStatusEvent(
+            stage="uploading_assets",
+            message=f"Uploading {label} to render node…",
+            **snap,
+        )
+
+    uploaded = 0
+    for kind, sha, local_path, _size in to_upload:
+        tracker.should_emit(force=True)
+        await _emit_progress(on_progress, _build_event(local_path.name))
+
+        async def _on_chunk(nbytes: int, _name: str = local_path.name) -> None:
+            tracker.advance(nbytes, detail=_name)
+            if tracker.should_emit():
+                await _emit_progress(on_progress, _build_event(_name))
+
         put_headers = dict(headers)
         put_headers["X-Asset-Filename"] = local_path.name
         put_resp = await client.put(
             f"{url}/assets/{kind}/{sha}",
-            content=_iter_file_chunks(local_path),
+            content=_iter_file_chunks(local_path, on_chunk=_on_chunk),
             headers=put_headers,
         )
         put_resp.raise_for_status()
         uploaded += 1
+        tracker.advance(0, delta_items=1, detail=local_path.name)
+        tracker.should_emit(force=True)
+        await _emit_progress(on_progress, _build_event(local_path.name))
         logger.info("Synced %s asset %s (%s) to %s", kind, local_path.name, sha[:12], url)
 
     return uploaded

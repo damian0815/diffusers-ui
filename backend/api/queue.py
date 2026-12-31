@@ -515,6 +515,7 @@ async def worker_status(queue_id: str, request: Request):
         "images_per_sec": worker.images_per_sec,
         "mode": mode,
         "thin_client": mode == "remote",
+        "render_status": getattr(worker, "current_status", None),
     }
 
 

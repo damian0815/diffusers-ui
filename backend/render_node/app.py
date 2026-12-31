@@ -30,6 +30,7 @@ from backend.render_backend.protocol import (
     BatchProcessingEvent,
     ModelLoadingEvent,
     PreviewFrameEvent,
+    RenderStatusEvent,
     StepProgressEvent,
 )
 from backend.render_node.asset_store import AssetStore, AssetValidationError
@@ -259,6 +260,7 @@ def create_render_node_app(
     app.state.lora_resolver = lora_resolver
     app.state.embedding_resolver = embedding_resolver
     app.state.render_lock = render_lock
+    app.state.current_activity = None
 
     @app.get("/status", dependencies=[Depends(verify_token)])
     async def get_status(
@@ -281,6 +283,7 @@ def create_render_node_app(
             "probe_batch_size": backend.probe_batch_size,
             "vae_slicing": backend.vae_slicing,
             "gpu": gpu.to_dict(),
+            "activity": app.state.current_activity,
         }
 
     @app.post("/assets/check", dependencies=[Depends(verify_token)])
@@ -377,15 +380,32 @@ def create_render_node_app(
 
         async def _event_stream():
             try:
+                if entry.base == "sana":
+                    sidecar_ev = RenderStatusEvent(
+                        stage="preparing_sidecar",
+                        model_name=entry.name,
+                        message=f"Preparing SANA null embedding for {entry.name}…",
+                    )
+                    app.state.current_activity = sidecar_ev.to_dict()
+                    yield _ndjson_line({"type": "status", **sidecar_ev.to_dict()})
                 await asyncio.to_thread(_maybe_provision_sana_sidecar, entry)
                 async for event in backend.render_batch(batch, entry):
-                    if isinstance(event, ModelLoadingEvent):
+                    if isinstance(event, RenderStatusEvent):
+                        ev_dict = event.to_dict()
+                        app.state.current_activity = ev_dict
+                        yield _ndjson_line({"type": "status", **ev_dict})
+                    elif isinstance(event, ModelLoadingEvent):
                         yield _ndjson_line({
                             "type": "loading",
                             "model_key": event.model_key,
                             "model_name": event.model_name,
                         })
                     elif isinstance(event, BatchProcessingEvent):
+                        app.state.current_activity = RenderStatusEvent(
+                            stage="rendering",
+                            model_name=entry.name,
+                            message=f"Rendering {entry.name}…",
+                        ).to_dict()
                         yield _ndjson_line({
                             "type": "processing",
                             "item_ids": event.item_ids,
@@ -448,6 +468,7 @@ def create_render_node_app(
                 logger.exception("Unhandled error in render node stream")
                 yield _ndjson_line({"type": "failed", "error": str(exc), "preflight": False})
             finally:
+                app.state.current_activity = None
                 render_lock.release()
 
         return StreamingResponse(_event_stream(), media_type="application/x-ndjson")

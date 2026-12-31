@@ -40,6 +40,7 @@ from backend.render_backend.protocol import (
     ModelLoadingEvent,
     PreviewFrameEvent,
     RenderEvent,
+    RenderStatusEvent,
     StepProgressEvent,
 )
 
@@ -223,6 +224,7 @@ class BackendRuntimeState:
     max_batch_size: int = 1
     probe_batch_size: int = 1
     gpu: dict[str, Any] | None = None
+    activity: dict[str, Any] | None = None
 
     def cooldown_remaining_s(self, now: float | None = None) -> float:
         t = time.monotonic() if now is None else now
@@ -442,6 +444,7 @@ class RemotePoolBackend:
                 "loaded_model_key": st.loaded_model_key,
                 "max_batch_size": st.max_batch_size,
                 "gpu": st.gpu,
+                "activity": st.activity,
             })
 
         return {
@@ -510,6 +513,7 @@ class RemotePoolBackend:
             st.last_probe_at = time.time()
             st.loaded_model_key = data.get("loaded_model_key")
             st.gpu = data.get("gpu")
+            st.activity = data.get("activity")
             st.max_batch_size = int(data.get("max_batch_size", 1))
             st.probe_batch_size = int(data.get("probe_batch_size", 1))
             node_status = data.get("status", "ready")
@@ -586,8 +590,20 @@ class RemotePoolBackend:
 
         # Collect local assets on the thin client once; missing local files are
         # non-retriable user/data errors.
+        has_potential_assets = bool(
+            any(item.params.lora_keys for item in batch)
+            or batch[0].params.init_image
+            or batch[0].params.reference_images
+        )
+        if has_potential_assets:
+            yield RenderStatusEvent(
+                stage="hashing_assets",
+                message="Preparing local assets…",
+                model_name=model_entry.name,
+            )
         try:
-            manifest = collect_batch_assets(
+            manifest = await asyncio.to_thread(
+                collect_batch_assets,
                 batch,
                 hash_cache=self._hash_cache,
                 lora_registry=self._lora_registry,
@@ -650,14 +666,19 @@ class RemotePoolBackend:
 
             try:
                 async with self._make_client(cfg) as client:
-                    # 1. Sync missing SHA-256 assets before starting render.
-                    await sync_batch_assets(client, str(client.base_url), headers, manifest)
-
-                    # 2. Stream NDJSON from POST /render/batch.
                     self._active_backend = cfg
                     st.status = "rendering"
                     await self._broadcast_pool_status()
 
+                    # 1. Sync missing SHA-256 assets before starting render,
+                    #    streaming live upload progress & ETA.
+                    async for sync_ev in self._stream_asset_sync(
+                        client, cfg, headers, manifest, model_entry.name
+                    ):
+                        st.activity = sync_ev.to_dict()
+                        yield sync_ev
+
+                    # 2. Stream NDJSON from POST /render/batch.
                     async with client.stream(
                         "POST", "/render/batch", json=payload, headers=headers
                     ) as resp:
@@ -693,7 +714,15 @@ class RemotePoolBackend:
                             ev_data = json.loads(line)
                             ev_type = ev_data.get("type")
 
-                            if ev_type == "loading":
+                            if ev_type == "status":
+                                status_ev = RenderStatusEvent.from_dict(ev_data)
+                                status_ev.backend_id = cfg.id
+                                status_ev.backend_name = cfg.name
+                                if not status_ev.model_name:
+                                    status_ev.model_name = model_entry.name
+                                st.activity = status_ev.to_dict()
+                                yield status_ev
+                            elif ev_type == "loading":
                                 yield ModelLoadingEvent(
                                     model_key=ev_data.get("model_key", model_entry.key),
                                     model_name=ev_data.get("model_name", model_entry.name),
@@ -701,6 +730,13 @@ class RemotePoolBackend:
                                 )
                             elif ev_type == "processing":
                                 yielded_processing = True
+                                st.activity = RenderStatusEvent(
+                                    stage="rendering",
+                                    message=f"Rendering on {cfg.name}…",
+                                    model_name=model_entry.name,
+                                    backend_id=cfg.id,
+                                    backend_name=cfg.name,
+                                ).to_dict()
                                 yield BatchProcessingEvent(
                                     item_ids=ev_data.get("item_ids", [i.item_id for i in batch]),
                                     backend_id=cfg.id,
@@ -797,6 +833,7 @@ class RemotePoolBackend:
                     return
                 continue
             finally:
+                st.activity = None
                 if self._active_backend is cfg:
                     self._active_backend = None
                 if st.status == "rendering":
@@ -806,6 +843,54 @@ class RemotePoolBackend:
         # Full pass exhausted all backends -> enter backoff and keep items pending.
         delay = await self._wait_backoff(last_reason)
         yield BackendUnavailableEvent(reason=last_reason, retry_after_s=delay)
+
+    async def _stream_asset_sync(
+        self,
+        client: httpx.AsyncClient,
+        cfg: RenderBackendConfig,
+        headers: dict[str, str],
+        manifest,
+        model_name: str,
+    ) -> AsyncIterator[RenderStatusEvent]:
+        """Run ``sync_batch_assets`` while yielding ``RenderStatusEvent``s live."""
+        if manifest.is_empty:
+            return
+
+        status_queue: asyncio.Queue[RenderStatusEvent | None] = asyncio.Queue()
+
+        def _on_progress(event: RenderStatusEvent) -> None:
+            event.backend_id = cfg.id
+            event.backend_name = cfg.name
+            event.model_name = model_name
+            status_queue.put_nowait(event)
+
+        async def _run_sync() -> None:
+            try:
+                await sync_batch_assets(
+                    client,
+                    str(client.base_url),
+                    headers,
+                    manifest,
+                    on_progress=_on_progress,
+                )
+            finally:
+                await status_queue.put(None)
+
+        sync_task = asyncio.create_task(_run_sync())
+        try:
+            while True:
+                ev = await status_queue.get()
+                if ev is None:
+                    break
+                yield ev
+            await sync_task
+        finally:
+            if not sync_task.done():
+                sync_task.cancel()
+                try:
+                    await sync_task
+                except BaseException:
+                    pass
 
     async def _wait_backoff(self, reason: str) -> float:
         self._all_unavailable = True

@@ -23,6 +23,8 @@ from backend.render_backend.protocol import (
     ModelLoadingEvent,
     PreviewFrameEvent,
     RenderBackend,
+    RenderStatusEvent,
+    StepProgressEvent,
 )
 
 if TYPE_CHECKING:
@@ -189,6 +191,7 @@ class PipelineWorker:
         self._paused = asyncio.Event()
         self._paused.set()
         self._timing_tracker = _GenerationTimingTracker()
+        self._current_status: dict | None = None
 
     # ------------------------------------------------------------------
     # Backend delegation & backward-compatible internal accessors
@@ -371,6 +374,18 @@ class PipelineWorker:
         """Rolling-window average images/sec over recent generations."""
         return self._timing_tracker.images_per_sec
 
+    @property
+    def current_status(self) -> dict | None:
+        """Current live render/prep/download status snapshot, or None when idle."""
+        return self._current_status
+
+    async def _publish_status(self, payload: dict | None) -> None:
+        self._current_status = payload
+        if self._broadcaster is not None:
+            await self._broadcaster.broadcast_event(
+                "render_status", payload if payload is not None else {"stage": "idle"}
+            )
+
     def save_batch_state(self) -> None:
         """Persist batch-size settings so they survive restarts."""
         self._backend.save_batch_state()
@@ -428,100 +443,152 @@ class PipelineWorker:
 
         item_by_id = {item.item_id: item for item in batch}
 
-        async for event in self._backend.render_batch(batch, entry):
-            if isinstance(event, ModelLoadingEvent):
-                logger.info(
-                    "Backend loading model %s (%s)", event.model_key, event.model_name
-                )
+        try:
+            async for event in self._backend.render_batch(batch, entry):
+                if isinstance(event, RenderStatusEvent):
+                    await self._publish_status(event.to_dict())
 
-            elif isinstance(event, BatchProcessingEvent):
-                for item in batch:
-                    await self._queue.mark_processing(item)
-
-            elif isinstance(event, PreviewFrameEvent):
-                await self._broadcaster.broadcast(
-                    event.item_id, event.step, event.total_steps, event.jpeg_bytes
-                )
-
-            elif isinstance(event, BatchCompletedEvent):
-                self._timing_tracker.record(event.elapsed_seconds, len(batch))
-                for completed in event.images:
-                    item = item_by_id.get(completed.item_id)
-                    if item is None:
-                        continue
-                    if completed.effective_null_conditioning is not None:
-                        item.params.null_conditioning = (
-                            completed.effective_null_conditioning
-                        )
-                    if completed.effective_negative_prompt is not None:
-                        item.params.negative_prompt = (
-                            completed.effective_negative_prompt
-                        )
-                    pil_img = completed.pil_image
-                    if pil_img is None and completed.image_bytes is not None:
-                        pil_img = await asyncio.to_thread(
-                            lambda b=completed.image_bytes: PILImage.open(
-                                io.BytesIO(b)
-                            ).copy()
-                        )
-                    if pil_img is None:
-                        continue
-                    image_name = await asyncio.to_thread(_save_image, pil_img)
-                    await self._queue.mark_completed(item, image_name)
-                    await self._broadcaster.broadcast_event(
-                        "queue_item_completed",
-                        {"item_id": item.item_id, "image_name": image_name},
+                elif isinstance(event, ModelLoadingEvent):
+                    logger.info(
+                        "Backend loading model %s (%s)", event.model_key, event.model_name
                     )
-                    await self._record_in_gallery(
-                        item,
-                        image_name,
-                        entry.name,
-                        nag_ran=completed.nag_ran,
-                        width=completed.width or pil_img.width,
-                        height=completed.height or pil_img.height,
-                    )
-                return False
+                    if self._current_status is None:
+                        await self._publish_status(
+                            RenderStatusEvent(
+                                stage="loading_model",
+                                model_name=event.model_name or entry.name,
+                                message=f"Loading {event.model_name or entry.name}…",
+                                backend_id=event.backend_id,
+                            ).to_dict()
+                        )
 
-            elif isinstance(event, BatchCancelledEvent):
-                logger.info(
-                    "Generation cancelled by user — marking %d item(s) as cancelled.",
-                    len(batch),
-                )
-                for item in batch:
-                    await self._queue.mark_cancelled(item)
-                    await self._broadcaster.broadcast_event(
-                        "queue_item_cancelled",
-                        {"item_id": item.item_id},
-                    )
-                return False
-
-            elif isinstance(event, BatchOomEvent):
-                await self._handle_oom(batch, event.error)
-                return True
-
-            elif isinstance(event, BackendUnavailableEvent):
-                logger.warning(
-                    "Render backend unavailable (%s) — returning %d item(s) to pending.",
-                    event.reason,
-                    len(batch),
-                )
-                await self._queue.requeue_items(batch)
-                return False
-
-            elif isinstance(event, BatchFailedEvent):
-                if event.preflight:
-                    await self._fail_batch(batch, event.error)
-                else:
+                elif isinstance(event, BatchProcessingEvent):
                     for item in batch:
-                        if item.status == ItemStatus.PROCESSING:
-                            await self._queue.mark_failed(item, event.error)
-                            await self._broadcaster.broadcast_event(
-                                "queue_item_failed",
-                                {"item_id": item.item_id, "error": event.error},
-                            )
-                return False
+                        await self._queue.mark_processing(item)
 
-        return False
+                elif isinstance(event, StepProgressEvent):
+                    prog = (
+                        round(min(1.0, max(0.0, event.step / event.total_steps)), 4)
+                        if event.total_steps > 0
+                        else None
+                    )
+                    await self._publish_status(
+                        RenderStatusEvent(
+                            stage="rendering",
+                            model_name=entry.name,
+                            message=f"Rendering step {event.step}/{event.total_steps}…",
+                            progress=prog,
+                            items_done=event.step,
+                            items_total=event.total_steps,
+                            backend_id=event.backend_id,
+                        ).to_dict()
+                    )
+
+                elif isinstance(event, PreviewFrameEvent):
+                    if (
+                        self._current_status is not None
+                        and self._current_status.get("stage") != "rendering"
+                    ):
+                        await self._publish_status(
+                            RenderStatusEvent(
+                                stage="rendering",
+                                model_name=entry.name,
+                                message=f"Rendering {entry.name}…",
+                                progress=(
+                                    round(min(1.0, max(0.0, event.step / event.total_steps)), 4)
+                                    if event.total_steps > 0
+                                    else None
+                                ),
+                                items_done=event.step,
+                                items_total=event.total_steps,
+                                backend_id=event.backend_id,
+                            ).to_dict()
+                        )
+                    await self._broadcaster.broadcast(
+                        event.item_id, event.step, event.total_steps, event.jpeg_bytes
+                    )
+
+                elif isinstance(event, BatchCompletedEvent):
+                    self._timing_tracker.record(event.elapsed_seconds, len(batch))
+                    for completed in event.images:
+                        item = item_by_id.get(completed.item_id)
+                        if item is None:
+                            continue
+                        if completed.effective_null_conditioning is not None:
+                            item.params.null_conditioning = (
+                                completed.effective_null_conditioning
+                            )
+                        if completed.effective_negative_prompt is not None:
+                            item.params.negative_prompt = (
+                                completed.effective_negative_prompt
+                            )
+                        pil_img = completed.pil_image
+                        if pil_img is None and completed.image_bytes is not None:
+                            pil_img = await asyncio.to_thread(
+                                lambda b=completed.image_bytes: PILImage.open(
+                                    io.BytesIO(b)
+                                ).copy()
+                            )
+                        if pil_img is None:
+                            continue
+                        image_name = await asyncio.to_thread(_save_image, pil_img)
+                        await self._queue.mark_completed(item, image_name)
+                        await self._broadcaster.broadcast_event(
+                            "queue_item_completed",
+                            {"item_id": item.item_id, "image_name": image_name},
+                        )
+                        await self._record_in_gallery(
+                            item,
+                            image_name,
+                            entry.name,
+                            nag_ran=completed.nag_ran,
+                            width=completed.width or pil_img.width,
+                            height=completed.height or pil_img.height,
+                        )
+                    return False
+
+                elif isinstance(event, BatchCancelledEvent):
+                    logger.info(
+                        "Generation cancelled by user — marking %d item(s) as cancelled.",
+                        len(batch),
+                    )
+                    for item in batch:
+                        await self._queue.mark_cancelled(item)
+                        await self._broadcaster.broadcast_event(
+                            "queue_item_cancelled",
+                            {"item_id": item.item_id},
+                        )
+                    return False
+
+                elif isinstance(event, BatchOomEvent):
+                    await self._handle_oom(batch, event.error)
+                    return True
+
+                elif isinstance(event, BackendUnavailableEvent):
+                    logger.warning(
+                        "Render backend unavailable (%s) — returning %d item(s) to pending.",
+                        event.reason,
+                        len(batch),
+                    )
+                    await self._queue.requeue_items(batch)
+                    return False
+
+                elif isinstance(event, BatchFailedEvent):
+                    if event.preflight:
+                        await self._fail_batch(batch, event.error)
+                    else:
+                        for item in batch:
+                            if item.status == ItemStatus.PROCESSING:
+                                await self._queue.mark_failed(item, event.error)
+                                await self._broadcaster.broadcast_event(
+                                    "queue_item_failed",
+                                    {"item_id": item.item_id, "error": event.error},
+                                )
+                    return False
+
+            return False
+        finally:
+            await self._publish_status(None)
 
     async def _handle_oom(self, batch: list[QueueItem], error: str) -> None:
         """Respond to an out-of-memory error during inference."""

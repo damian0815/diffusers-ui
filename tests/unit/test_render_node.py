@@ -317,3 +317,131 @@ def test_render_node_cli_exits_without_torch(monkeypatch, capsys):
         node_cli.main([])
     assert exc.value.code == 1
     assert "PyTorch" in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------------------
+# GPU contention / self-exclusion unit tests (backend/render_node/gpu.py)
+# ---------------------------------------------------------------------------
+
+def _fake_cuda_module(
+    *,
+    free_bytes: int,
+    total_bytes: int,
+    reserved_bytes: int,
+    allocated_bytes: int,
+    gpu_name: str = "NVIDIA GeForce RTX 4080 SUPER",
+):
+    import types
+
+    cuda = types.SimpleNamespace(
+        is_available=lambda: True,
+        current_device=lambda: 0,
+        mem_get_info=lambda idx=0: (free_bytes, total_bytes),
+        memory_reserved=lambda idx=0: reserved_bytes,
+        memory_allocated=lambda idx=0: allocated_bytes,
+        get_device_name=lambda idx=0: gpu_name,
+    )
+    return types.SimpleNamespace(cuda=cuda)
+
+
+def test_probe_gpu_status_excludes_self_when_unloaded_or_switching(monkeypatch):
+    """A large model already loaded by THIS process (leaving ~76 MiB driver-free
+    and ~317 MiB own CUDA context overhead) must NOT mark itself contended."""
+    import sys
+    from backend.render_node import gpu as gpu_mod
+
+    # Exact numbers observed on the live RTX 4080 SUPER render node.
+    fake_torch = _fake_cuda_module(
+        free_bytes=80_281_600,
+        total_bytes=16_718_168_064,
+        reserved_bytes=16_305_356_800,
+        allocated_bytes=12_000_000_000,
+    )
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    # Test fallback path (NVML unavailable -> ~317 MiB own CUDA context overhead)
+    monkeypatch.setattr(gpu_mod, "_query_nvml_external_vram", lambda idx, pid: None)
+
+    st = gpu_mod.probe_gpu_status("cuda", model_already_loaded=False)
+    assert st.can_render_bs1 is True
+    assert st.busy_other_process is False
+    assert st.reason is None
+    assert st.available_vram_bytes == 80_281_600 + 16_305_356_800
+
+    # Same with NVML exact per-PID accounting returning 0 external bytes
+    monkeypatch.setattr(gpu_mod, "_query_nvml_external_vram", lambda idx, pid: 0)
+    st_nvml = gpu_mod.probe_gpu_status("cuda", model_already_loaded=False)
+    assert st_nvml.can_render_bs1 is True
+    assert st_nvml.busy_other_process is False
+    assert st_nvml.external_used_bytes == 0
+
+
+def test_probe_gpu_status_excludes_self_cached_and_heavy_loaded_model(monkeypatch):
+    """When the target model is already loaded, PyTorch cached blocks count as
+    available headroom, and a heavy model alone on the GPU never deadlocks."""
+    import sys
+    from backend.render_node import gpu as gpu_mod
+
+    # Case 1: 12 GiB weights + ~3.2 GiB cached blocks -> plenty of headroom
+    fake_torch = _fake_cuda_module(
+        free_bytes=80_281_600,
+        total_bytes=16_718_168_064,
+        reserved_bytes=16_305_356_800,
+        allocated_bytes=12_000_000_000,
+    )
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setattr(gpu_mod, "_query_nvml_external_vram", lambda idx, pid: 0)
+
+    st = gpu_mod.probe_gpu_status("cuda", model_already_loaded=True)
+    assert st.can_render_bs1 is True
+    assert st.busy_other_process is False
+    assert st.available_vram_bytes == 80_281_600 + (16_305_356_800 - 12_000_000_000)
+
+    # Case 2: Heavy 14.8 GiB model weights with zero external processes -> still ready
+    fake_torch_heavy = _fake_cuda_module(
+        free_bytes=80_000_000,
+        total_bytes=16_718_168_064,
+        reserved_bytes=16_300_000_000,
+        allocated_bytes=15_800_000_000,
+    )
+    monkeypatch.setitem(sys.modules, "torch", fake_torch_heavy)
+    st_heavy = gpu_mod.probe_gpu_status("cuda", model_already_loaded=True)
+    assert st_heavy.can_render_bs1 is True
+    assert st_heavy.busy_other_process is False
+
+
+def test_probe_gpu_status_detects_real_external_contention(monkeypatch):
+    """External process consuming VRAM must still trigger busy_other_process."""
+    import sys
+    from backend.render_node import gpu as gpu_mod
+
+    gib = 1024**3
+
+    # Unloaded node, external process takes 14 GiB of 16 GiB GPU
+    fake_torch_unloaded = _fake_cuda_module(
+        free_bytes=2 * gib,
+        total_bytes=16 * gib,
+        reserved_bytes=0,
+        allocated_bytes=0,
+    )
+    monkeypatch.setitem(sys.modules, "torch", fake_torch_unloaded)
+    monkeypatch.setattr(gpu_mod, "_query_nvml_external_vram", lambda idx, pid: 14 * gib)
+
+    st = gpu_mod.probe_gpu_status("cuda", model_already_loaded=False)
+    assert st.can_render_bs1 is False
+    assert st.busy_other_process is True
+    assert "external process" in (st.reason or "")
+
+    # Loaded model (12 GiB) + external process (3.5 GiB) -> starved for activations
+    fake_torch_loaded = _fake_cuda_module(
+        free_bytes=int(0.3 * gib),
+        total_bytes=16 * gib,
+        reserved_bytes=int(12.2 * gib),
+        allocated_bytes=12 * gib,
+    )
+    monkeypatch.setitem(sys.modules, "torch", fake_torch_loaded)
+    monkeypatch.setattr(gpu_mod, "_query_nvml_external_vram", lambda idx, pid: int(3.5 * gib))
+
+    st_loaded = gpu_mod.probe_gpu_status("cuda", model_already_loaded=True)
+    assert st_loaded.can_render_bs1 is False
+    assert st_loaded.busy_other_process is True
+    assert "external process" in (st_loaded.reason or "")

@@ -14,6 +14,7 @@ from backend.render_backend.protocol import (
     PreviewFrameEvent,
     RenderBackend,
     RenderEvent,
+    RenderStatusEvent,
     StepProgressEvent,
 )
 
@@ -32,5 +33,6 @@ __all__ = [
     "PreviewFrameEvent",
     "RenderBackend",
     "RenderEvent",
+    "RenderStatusEvent",
     "StepProgressEvent",
 ]
