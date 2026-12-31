@@ -1,0 +1,42 @@
+# Keep the Docker build context small and free of local state/caches.
+.git
+.gitignore
+.beads
+.dolt
+.idea
+.pytest_cache
+.mypy_cache
+.ruff_cache
+.venv
+.venv*
+__pycache__
+**/__pycache__
+*.pyc
+*.pyo
+*.egg-info
+.DS_Store
+dist
+build
+node_modules
+uv.lock
+
+# Runtime data & local state
+images
+loras
+embeddings
+sana_null_embeds
+bsf
+render_node_cache
+gallery.db
+gallery.db-shm
+gallery.db-wal
+*.db
+/models.json
+/loras.json
+/render_backends.json
+/sync_sources.json
+/workspaces.json
+
+# Tests & docs not needed inside the render node image
+tests
+*_PLAN.md
