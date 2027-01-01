@@ -269,6 +269,12 @@ class PipelineWorker:
     # Worker lifecycle & controls
     # ------------------------------------------------------------------
 
+    def _resolve_model(self, model_key: str):
+        resolver = getattr(self._registry, "resolve", None)
+        if callable(resolver):
+            return resolver(model_key)
+        return self._registry.get(model_key)
+
     async def run(self) -> None:
         """
         Main loop — scan the full queue depth to find compatible items and
@@ -290,7 +296,7 @@ class PipelineWorker:
             pivot = items[0]
             crit = get_critical_params(pivot.params)
             pivot_rank = pivot.priority_value
-            entry = self._registry.get(pivot.params.model_key)
+            entry = self._resolve_model(pivot.params.model_key)
 
             try:
                 max_bs = await self._backend.get_max_batch_size(
@@ -432,7 +438,7 @@ class PipelineWorker:
         failed by _handle_oom); False on success, cancellation, failover, or
         non-OOM failure.
         """
-        entry = self._registry.get(batch[0].params.model_key)
+        entry = self._resolve_model(batch[0].params.model_key)
         if entry is None:
             error_msg = (
                 f"Model key {batch[0].params.model_key!r} not found in registry "

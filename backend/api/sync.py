@@ -11,15 +11,22 @@ from backend.sync.service import SyncConflictError, SyncService
 router = APIRouter(prefix="/api/v1/sync", tags=["sync"])
 
 
+class SyncMatchFoldersRequest(BaseModel):
+    pattern: str
+
+
 class SyncPreviewRequest(BaseModel):
     source_url: str
     source_type: Literal["url", "folder"] = "url"
+    folder_paths: list[str] | None = None
 
 
 class SyncStartRequest(BaseModel):
     source_url: str
     source_type: Literal["url", "folder"] = "url"
     board_ids: list[str] | None = None
+    folder_paths: list[str] | None = None
+    sync_starred: bool = True
 
 
 def _get_service(request: Request) -> SyncService:
@@ -52,12 +59,29 @@ async def delete_sync_source(
     return {"removed": url}
 
 
+@router.post("/match-folders")
+async def match_sync_folders(body: SyncMatchFoldersRequest, request: Request):
+    """Resolve a literal folder path or regex pattern to matching directories."""
+    service = _get_service(request)
+    try:
+        result = await service.match_folders(body.pattern)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    except SyncRemoteError as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
+    return result.to_dict()
+
+
 @router.post("/preview")
 async def preview_sync(body: SyncPreviewRequest, request: Request):
     """Inspect a remote instance or local folder and return an additive sync preview."""
     service = _get_service(request)
     try:
-        preview = await service.preview(body.source_url, source_type=body.source_type)
+        preview = await service.preview(
+            body.source_url,
+            source_type=body.source_type,
+            folder_paths=body.folder_paths,
+        )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc))
     except SyncRemoteError as exc:
@@ -74,6 +98,8 @@ async def start_sync(body: SyncStartRequest, request: Request):
             body.source_url,
             board_ids=body.board_ids,
             source_type=body.source_type,
+            folder_paths=body.folder_paths,
+            sync_starred=body.sync_starred,
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc))

@@ -73,26 +73,40 @@ async def comparison_models(request: Request, session=Depends(get_session)):
     service = GalleryService(session)
     stats = await service.model_image_stats()
 
+    registry = request.app.state.registry
     models: list[dict] = []
-    registered_keys: set[str] = set()
-    for entry in request.app.state.registry.all():
+    by_key: dict[str, dict] = {}
+    for entry in registry.all():
         if entry.kind == "lora":
             continue  # LoRAs never render images; merges do, so they stay
-        registered_keys.add(entry.key)
         stat = stats.get(entry.key)
-        models.append({
+        row = {
             "model_key": entry.key,
             "model_name": entry.name,  # registry name is rename-proof
             "registered": True,
             "image_count": stat["image_count"] if stat else 0,
             "last_used": stat["last_used"] if stat else None,
-        })
+        }
+        by_key[entry.key] = row
+        models.append(row)
 
     # Orphan tail: keys with images but absent from the registry, newest first.
-    orphan_keys = [k for k in stats if k not in registered_keys]
+    # If an orphan resolves to a registered model via alias/name/HF ID, fold its
+    # stats into that registered model row instead of duplicating it.
+    orphan_keys = [k for k in stats if k not in by_key]
     orphan_keys.sort(key=lambda k: stats[k]["last_used"] or "", reverse=True)
+    resolve_any = getattr(registry, "resolve_any", None)
     for key in orphan_keys:
         stat = stats[key]
+        matched = resolve_any(key, stat["model_name"]) if callable(resolve_any) else None
+        if matched is not None and matched.key in by_key:
+            target = by_key[matched.key]
+            target["image_count"] += stat["image_count"]
+            if stat["last_used"] and (
+                not target["last_used"] or stat["last_used"] > target["last_used"]
+            ):
+                target["last_used"] = stat["last_used"]
+            continue
         models.append({
             "model_key": key,
             "model_name": stat["model_name"],

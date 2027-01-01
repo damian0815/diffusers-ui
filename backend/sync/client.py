@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from typing import Awaitable, Callable
 from urllib.parse import quote, urlparse
 
 import httpx
@@ -79,7 +80,11 @@ class RemoteInstanceClient:
         return data
 
     async def iter_board_images(
-        self, board_id: str, page_size: int = 200
+        self,
+        board_id: str,
+        page_size: int = 200,
+        *,
+        on_page: Callable[[int, int], Awaitable[None]] | None = None,
     ) -> list[dict]:
         """Paginate GET /api/v1/images/ for a single remote board."""
         collected: list[dict] = []
@@ -102,6 +107,8 @@ class RemoteInstanceClient:
             items = data["items"]
             total = int(data.get("total", len(items)))
             collected.extend(items)
+            if on_page is not None:
+                await on_page(len(collected), total)
             if not items or offset + len(items) >= total:
                 break
             offset += len(items)

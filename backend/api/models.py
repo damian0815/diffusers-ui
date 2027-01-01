@@ -15,6 +15,7 @@ from backend.model_registry.bases import (
     spec_to_public_dict,
 )
 from backend.model_registry.registry import (
+    ModelAliasConflictError,
     ModelNotFoundError,
     ModelMergeError,
     QuantizationNotSupportedError,
@@ -29,6 +30,25 @@ from backend.model_registry.scanner import (
 router = APIRouter(prefix="/api/v2/models", tags=["models"])
 
 
+class RemoteSourceBody(BaseModel):
+    source: str
+    source_type: str | None = None
+
+
+def _coerce_remote_sources(
+    raw: dict[str, RemoteSourceBody | str | None] | None,
+) -> dict[str, dict | str | None] | None:
+    if raw is None:
+        return None
+    out: dict[str, dict | str | None] = {}
+    for bid, val in raw.items():
+        if isinstance(val, RemoteSourceBody):
+            out[bid] = val.model_dump()
+        else:
+            out[bid] = val
+    return out
+
+
 class InstallBody(BaseModel):
     name: str
     base: str
@@ -38,6 +58,9 @@ class InstallBody(BaseModel):
     vae_tiling: bool = False
     use_compel: bool = True
     cfg_locked: bool | None = None
+    aliases: list[str] | None = None
+    hf_id: str | None = None
+    remote_sources: dict[str, RemoteSourceBody | str] | None = None
 
 
 class UpdateBody(BaseModel):
@@ -47,6 +70,9 @@ class UpdateBody(BaseModel):
     vae_tiling: bool | None = None
     use_compel: bool | None = None
     cfg_locked: bool | None = None
+    aliases: list[str] | None = None
+    hf_id: str | None = None
+    remote_sources: dict[str, RemoteSourceBody | str | None] | None = None
 
 
 class MergeComponentBody(BaseModel):
@@ -83,6 +109,16 @@ async def list_bases():
     in Python requires zero HTML/JS edits).
     """
     return {"bases": [spec_to_public_dict(s) for s in all_base_specs()]}
+
+
+@router.get("/resolve")
+async def resolve_model(ref: str, request: Request):
+    """Resolve a model UUID, alias, human-readable name, HF repo ID, or source path."""
+    registry = request.app.state.registry
+    entry = registry.resolve(ref)
+    if entry is None:
+        raise HTTPException(status_code=404, detail=f"No model matching {ref!r}")
+    return _entry_to_dict(entry, registry)
 
 
 class NullEmbedBody(BaseModel):
@@ -272,7 +308,12 @@ async def install_model(source: str, body: InstallBody, request: Request):
             vae_tiling=body.vae_tiling,
             use_compel=body.use_compel,
             cfg_locked=body.cfg_locked,
+            aliases=body.aliases,
+            hf_id=body.hf_id,
+            remote_sources=_coerce_remote_sources(body.remote_sources),
         )
+    except ModelAliasConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
     except QuantizationNotSupportedError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     except ValueError as exc:  # unknown base (registry BASE_SPECS validation)
@@ -330,8 +371,18 @@ async def update_model(key: str, body: UpdateBody, request: Request):
             entry = registry.update_use_compel(key, body.use_compel)
         if body.cfg_locked is not None:
             entry = registry.update_cfg_locked(key, body.cfg_locked)
+        if body.aliases is not None:
+            entry = registry.update_aliases(key, body.aliases)
+        if body.hf_id is not None:
+            entry = registry.update_hf_id(key, body.hf_id or None)
+        if body.remote_sources is not None:
+            entry = registry.update_remote_sources(
+                key, _coerce_remote_sources(body.remote_sources) or {}
+            )
     except ModelNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
+    except ModelAliasConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
     except QuantizationNotSupportedError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     return _entry_to_dict(entry, registry)
@@ -427,6 +478,13 @@ def _entry_to_dict(entry: ModelEntry, registry) -> dict:
         "files_missing": files_missing,
         "transformer_override": entry.transformer_override,
         "override_missing": override_missing,
+        "aliases": list(entry.aliases),
+        "hf_id": entry.hf_id,
+        "effective_hf_id": entry.effective_hf_id,
+        "remote_sources": {
+            bid: {"source": rs.source, "source_type": rs.source_type}
+            for bid, rs in entry.remote_sources.items()
+        },
         "merge": (
             [
                 {

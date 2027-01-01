@@ -240,13 +240,17 @@ def _auth_headers(cfg: RenderBackendConfig) -> dict[str, str]:
     return {}
 
 
-def _model_entry_to_payload(entry) -> dict[str, Any]:
+def _model_entry_to_payload(entry, *, backend_id: str | None = None) -> dict[str, Any]:
+    if hasattr(entry, "source_for_backend"):
+        source, source_type = entry.source_for_backend(backend_id)
+    else:
+        source, source_type = entry.source, entry.source_type
     return {
         "key": entry.key,
         "name": entry.name,
         "base": entry.base,
-        "source": entry.source,
-        "source_type": entry.source_type,
+        "source": source,
+        "source_type": source_type,
         "quantization": entry.quantization,
         "vae_tiling": entry.vae_tiling,
         "use_compel": entry.use_compel,
@@ -644,8 +648,7 @@ class RemotePoolBackend:
             )
             return
 
-        payload = {
-            "model": _model_entry_to_payload(model_entry),
+        base_payload = {
             "items": [
                 {"item_id": item.item_id, "params": asdict(item.params)}
                 for item in batch
@@ -660,6 +663,10 @@ class RemotePoolBackend:
             st = self._state_for(cfg.id)
             lc = self._lifecycle_for(cfg)
             self._advance_cursor_past(cfg.id)
+            payload = {
+                "model": _model_entry_to_payload(model_entry, backend_id=cfg.id),
+                **base_payload,
+            }
 
             try:
                 await lc.ensure_started()

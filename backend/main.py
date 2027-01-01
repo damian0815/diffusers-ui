@@ -52,6 +52,7 @@ sync_service = SyncService(
     thumbnails_dir_getter=lambda: settings.thumbnails_dir,
     thumb_size=settings.thumbnail_size,
     jpeg_quality=settings.jpeg_quality,
+    model_registry=model_registry,
 )
 embedding_service = EmbeddingService()
 embedding_service.scan()

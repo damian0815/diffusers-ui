@@ -109,6 +109,8 @@ function app() {
     poolRetryCountdown: 0,
     _poolCountdownTimer: null,
     newBackend: { name: '', url: 'http://127.0.0.1:8766', token: '', enabled: true },
+    aliasEditKey: null,
+    aliasEditForm: { aliasesText: '', hfId: '', remoteSources: {}, pending: false, error: '' },
     isEnqueuing: false,        // true during the enqueue network request
     _previewDataUrl: null,     // latest live-preview data URL (null = no current frame)
     _currentDisplayName: null, // image_name currently shown (null when showing preview/nothing)
@@ -1352,9 +1354,13 @@ function app() {
       const meta = this.selectedImageMeta;
       if (!meta) return;
       if (what === 'all') {
-        if (meta.model_key) this.selectModel(meta.model_key, { applyDefaults: false });
+        if (meta.model_key || meta.model_name) {
+          this.selectModel(meta.model_key || '', { applyDefaults: false, fallbackName: meta.model_name || '' });
+        }
       } else if (what === 'model') {
-        if (meta.model_key) this.selectModel(meta.model_key);
+        if (meta.model_key || meta.model_name) {
+          this.selectModel(meta.model_key || '', { fallbackName: meta.model_name || '' });
+        }
       }
       if (what === 'all' || what === 'positive')  { this.prompt = meta.prompt || ''; }
       // The CFG-null choice is part of the negative condition, so it rides with it.
@@ -2651,6 +2657,116 @@ function app() {
       finally { this.cfgLockedPendingKey = null; }
     },
 
+    async openAliasEditor(m) {
+      if (!m) return;
+      if ((this.poolStatus.backends || []).length === 0) {
+        await this.loadRenderBackends();
+      }
+      const remoteSources = {};
+      for (const b of (this.poolStatus.backends || [])) {
+        const existing = (m.remote_sources || {})[b.id];
+        remoteSources[b.id] = {
+          source: existing?.source || '',
+          source_type: existing?.source_type || 'auto',
+        };
+      }
+      for (const [bid, val] of Object.entries(m.remote_sources || {})) {
+        if (!remoteSources[bid]) {
+          remoteSources[bid] = {
+            source: val?.source || '',
+            source_type: val?.source_type || 'auto',
+          };
+        }
+      }
+      this.aliasEditForm = {
+        aliasesText: (m.aliases || []).join(', '),
+        hfId: m.hf_id || '',
+        remoteSources,
+        pending: false,
+        error: '',
+      };
+      this.aliasEditKey = m.key;
+    },
+
+    closeAliasEditor() {
+      this.aliasEditKey = null;
+      this.aliasEditForm = { aliasesText: '', hfId: '', remoteSources: {}, pending: false, error: '' };
+    },
+
+    aliasRemoteBackends() {
+      const seen = new Set();
+      const rows = [];
+      for (const b of (this.poolStatus.backends || [])) {
+        seen.add(b.id);
+        rows.push({ id: b.id, name: b.name });
+      }
+      for (const bid of Object.keys(this.aliasEditForm.remoteSources || {})) {
+        if (!seen.has(bid)) {
+          rows.push({ id: bid, name: bid });
+        }
+      }
+      return rows;
+    },
+
+    async saveModelAliases(key) {
+      this.aliasEditForm.pending = true;
+      this.aliasEditForm.error = '';
+      try {
+        const aliases = (this.aliasEditForm.aliasesText || '')
+          .split(/[,\n]/)
+          .map(s => s.trim())
+          .filter(Boolean);
+        const hfId = (this.aliasEditForm.hfId || '').trim();
+        const remoteSources = {};
+        for (const [bid, entry] of Object.entries(this.aliasEditForm.remoteSources || {})) {
+          const src = (entry?.source || '').trim();
+          if (!src) continue;
+          const payload = { source: src };
+          if (entry.source_type === 'local_path' || entry.source_type === 'hf_repo_id') {
+            payload.source_type = entry.source_type;
+          }
+          remoteSources[bid] = payload;
+        }
+        const resp = await fetch(`/api/v2/models/${key}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            aliases,
+            hf_id: hfId,
+            remote_sources: remoteSources,
+          }),
+        });
+        if (!resp.ok) {
+          const data = await resp.json().catch(() => ({}));
+          this.aliasEditForm.error = data.detail || `Failed to save aliases (HTTP ${resp.status})`;
+          return;
+        }
+        await this.loadModels();
+        this.closeAliasEditor();
+      } catch (e) {
+        this.aliasEditForm.error = e.message || 'Could not save aliases.';
+      } finally {
+        this.aliasEditForm.pending = false;
+      }
+    },
+
+    remoteOverridesForBackend(backendId) {
+      const out = [];
+      for (const m of (this.models || [])) {
+        const ov = (m.remote_sources || {})[backendId];
+        if (ov && ov.source) {
+          out.push({ key: m.key, name: m.name, source: ov.source, source_type: ov.source_type });
+        }
+      }
+      return out;
+    },
+
+    jumpToModelAliases(modelKey) {
+      const m = this.models.find(mm => mm.key === modelKey);
+      this.activeTab = 'models';
+      if (m) this.openAliasEditor(m);
+    },
+
     toggleMerge() {
       if (this.mergeOpen) { this.mergeOpen = false; return; }
       // Rebuild fresh on every open (same behaviour as the old modal): the SANA
@@ -3025,7 +3141,7 @@ function app() {
       switch (field) {
         case 'prompt':        this.prompt = meta.prompt || ''; break;
         case 'negPrompt':     this.negativePrompt = meta.negative_prompt || ''; break;
-        case 'model':         if (meta.model_key) this.selectModel(meta.model_key); break;
+        case 'model':         if (meta.model_key || meta.model_name) this.selectModel(meta.model_key || '', { fallbackName: meta.model_name || '' }); break;
         case 'seed':          this.seed = meta.seed; break;
         case 'size':          this._applyIncomingResolution(meta.width, meta.height); break;
         case 'steps':         this.steps = meta.steps; break;
@@ -3158,14 +3274,36 @@ function app() {
       this._coerceVideoParamsToBase({ applyDefaults: false });
     },
 
+    findModelByRef(ref, fallbackName = '') {
+      const candidates = [ref, fallbackName].map(s => (s || '').trim()).filter(Boolean);
+      for (const needle of candidates) {
+        const direct = this.models.find(mm => mm.key === needle);
+        if (direct) return direct;
+        const folded = needle.toLowerCase();
+        const byAlias = this.models.find(mm => (mm.aliases || []).some(a => a === needle || a.toLowerCase() === folded));
+        if (byAlias) return byAlias;
+        const byName = this.models.find(mm => mm.name === needle || mm.name.toLowerCase() === folded);
+        if (byName) return byName;
+        const byHf = this.models.find(mm => {
+          const hf = mm.effective_hf_id || mm.hf_id || (mm.source_type === 'hf_repo_id' ? mm.source : '');
+          return hf && (hf === needle || hf.toLowerCase() === folded);
+        });
+        if (byHf) return byHf;
+        const bySource = this.models.find(mm => mm.source === needle);
+        if (bySource) return bySource;
+      }
+      return null;
+    },
+
     // Switch the active model synchronously. Enforces model invariants via
     // _conformToModel(), and applies per-base/variant sampling defaults unless
     // the caller is about to populate those fields itself (e.g. adoptSettings('all')).
-    selectModel(key, { applyDefaults = true } = {}) {
-      this.modelKey = key;
+    selectModel(key, { applyDefaults = true, fallbackName = '' } = {}) {
+      const resolved = this.findModelByRef(key, fallbackName);
+      this.modelKey = resolved ? resolved.key : key;
       this._conformToModel();
       if (!applyDefaults) return;
-      const m = this.models.find(mm => mm.key === this.modelKey);
+      const m = resolved || this.models.find(mm => mm.key === this.modelKey);
       if (!m) return;
       // Steps/CFG defaults come from the base's BaseSpec (variant_defaults
       // matched against the model name first), not hardcoded per-base branches.
@@ -3195,7 +3333,7 @@ function app() {
     // Same, for the base of an *image's* model — the info overlay describes the
     // image, not the current selection, so capability-gated rows use this.
     imageCaps(imageMeta) {
-      const m = this.models.find(mm => mm.key === imageMeta?.model_key);
+      const m = this.findModelByRef(imageMeta?.model_key, imageMeta?.model_name);
       return baseCapabilities(m?.base);
     },
 

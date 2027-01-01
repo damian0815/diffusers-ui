@@ -3,7 +3,14 @@ import uuid
 from dataclasses import asdict
 from pathlib import Path
 
-from backend.domain import ModelEntry, MergeComponent, VALID_QUANTIZATIONS
+from backend.domain import (
+    ModelEntry,
+    MergeComponent,
+    RemoteModelSource,
+    VALID_QUANTIZATIONS,
+    _normalize_aliases,
+    _normalize_remote_sources,
+)
 from backend.model_registry.bases import BASE_SPECS
 from backend.pipeline.capabilities import capabilities_for
 
@@ -31,6 +38,11 @@ class QuantizationNotSupportedError(ValueError):
     """Raised when a quantization setting is not a recognized value
     (VALID_QUANTIZATIONS) or is registered for a base whose capability row
     does not honor it. API maps it to a 400."""
+
+
+class ModelAliasConflictError(ValueError):
+    """Raised when an explicit model alias collides with another registered
+    model's key or explicit alias. API maps it to a 409."""
 
 
 def _validate_quantization(base: str, quantization: str | None) -> None:
@@ -75,6 +87,85 @@ class ModelRegistry:
     def get(self, key: str) -> ModelEntry | None:
         return self._entries.get(key)
 
+    def resolve(self, ref: str | None) -> ModelEntry | None:
+        """Resolve any model reference to its registered ModelEntry.
+
+        Precedence (most specific first):
+        1. Exact registry ``key`` (UUID)
+        2. Explicit ``aliases`` (exact, then case-insensitive)
+        3. Human-readable ``name`` (exact, then case-insensitive)
+        4. Canonical HuggingFace repo ID (``effective_hf_id``, exact then case-insensitive)
+        5. Exact ``source`` string (e.g. local path)
+        """
+        if not ref or not isinstance(ref, str):
+            return None
+        needle = ref.strip()
+        if not needle:
+            return None
+
+        direct = self._entries.get(needle)
+        if direct is not None:
+            return direct
+
+        entries = list(self._entries.values())
+        folded = needle.lower()
+
+        # 2. Explicit aliases
+        for entry in entries:
+            if needle in entry.aliases:
+                return entry
+        for entry in entries:
+            if any(a.lower() == folded for a in entry.aliases):
+                return entry
+
+        # 3. Human-readable name
+        for entry in entries:
+            if entry.name == needle:
+                return entry
+        for entry in entries:
+            if entry.name.lower() == folded:
+                return entry
+
+        # 4. Canonical HF repo ID
+        for entry in entries:
+            hf = entry.effective_hf_id
+            if hf and hf == needle:
+                return entry
+        for entry in entries:
+            hf = entry.effective_hf_id
+            if hf and hf.lower() == folded:
+                return entry
+
+        # 5. Exact source fallback
+        for entry in entries:
+            if entry.source == needle:
+                return entry
+
+        return None
+
+    def resolve_any(self, *refs: str | None) -> ModelEntry | None:
+        """Return the first registered ModelEntry matching any of *refs*."""
+        for ref in refs:
+            entry = self.resolve(ref)
+            if entry is not None:
+                return entry
+        return None
+
+    def _validate_aliases(self, key: str | None, aliases: list[str]) -> list[str]:
+        normalized = _normalize_aliases(aliases)
+        for alias in normalized:
+            folded = alias.lower()
+            for other in self._entries.values():
+                if other.key == key:
+                    continue
+                if other.key.lower() == folded or any(
+                    existing.lower() == folded for existing in other.aliases
+                ):
+                    raise ModelAliasConflictError(
+                        f"Alias {alias!r} is already used by model {other.name!r} ({other.key})."
+                    )
+        return normalized
+
     def add(self, entry: ModelEntry) -> ModelEntry:
         """Add an entry to the registry and persist. Returns the entry."""
         self._entries[entry.key] = entry
@@ -92,6 +183,9 @@ class ModelRegistry:
         vae_tiling: bool = False,
         use_compel: bool = True,
         cfg_locked: bool | None = None,
+        aliases: list[str] | None = None,
+        hf_id: str | None = None,
+        remote_sources: dict[str, RemoteModelSource | dict | str] | None = None,
     ) -> ModelEntry:
         """Create a new entry with a generated UUID key and register it.
 
@@ -104,6 +198,7 @@ class ModelRegistry:
                 f"{', '.join(BASE_SPECS)}"
             )
         _validate_quantization(base, quantization)
+        clean_aliases = self._validate_aliases(None, aliases or [])
         entry = ModelEntry(
             key=str(uuid.uuid4()),
             name=name,
@@ -115,6 +210,9 @@ class ModelRegistry:
             vae_tiling=vae_tiling,
             use_compel=use_compel,
             cfg_locked=cfg_locked,
+            aliases=clean_aliases,
+            hf_id=hf_id,
+            remote_sources=_normalize_remote_sources(remote_sources),
         )
         return self.add(entry)
 
@@ -161,6 +259,38 @@ class ModelRegistry:
         if entry is None:
             raise ModelNotFoundError(f"No model with key {key!r}")
         entry.cfg_locked = bool(locked)
+        self._save()
+        return entry
+
+    def update_aliases(self, key: str, aliases: list[str]) -> ModelEntry:
+        """Replace the explicit alias list for a registered model."""
+        entry = self._entries.get(key)
+        if entry is None:
+            raise ModelNotFoundError(f"No model with key {key!r}")
+        entry.aliases = self._validate_aliases(key, aliases)
+        self._save()
+        return entry
+
+    def update_hf_id(self, key: str, hf_id: str | None) -> ModelEntry:
+        """Set or clear the canonical HuggingFace repo ID for a registered model."""
+        entry = self._entries.get(key)
+        if entry is None:
+            raise ModelNotFoundError(f"No model with key {key!r}")
+        cleaned = str(hf_id).strip() if hf_id is not None else ""
+        entry.hf_id = cleaned or None
+        self._save()
+        return entry
+
+    def update_remote_sources(
+        self,
+        key: str,
+        remote_sources: dict[str, RemoteModelSource | dict | str | None],
+    ) -> ModelEntry:
+        """Replace the per-remote-backend source overrides for a registered model."""
+        entry = self._entries.get(key)
+        if entry is None:
+            raise ModelNotFoundError(f"No model with key {key!r}")
+        entry.remote_sources = _normalize_remote_sources(remote_sources)  # type: ignore[arg-type]
         self._save()
         return entry
 

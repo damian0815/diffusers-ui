@@ -9,8 +9,13 @@ function syncPanel() {
     preview: null,
     previewLoading: false,
     previewError: '',
+    matchedFolders: null,
+    matchingFolders: false,
+    selectedFolderPaths: [],
     scanProgress: null,
+    checkProgress: null,
     selectedBoardIds: [],
+    syncStarred: true,
     starting: false,
     actionError: '',
     errorsExpanded: false,
@@ -29,6 +34,7 @@ function syncPanel() {
       completed_boards: 0,
       total_images: 0,
       copied_images: 0,
+      starred_images: 0,
       skipped_images: 0,
       failed_images: 0,
       bytes_transferred: 0,
@@ -46,6 +52,8 @@ function syncPanel() {
         if (!msg) return;
         if (msg.event === 'sync_scan_progress' && msg.data && this.previewLoading) {
           this.scanProgress = msg.data;
+        } else if (msg.event === 'sync_check_progress' && msg.data && this.previewLoading) {
+          this.checkProgress = msg.data;
         } else if (msg.event === 'sync_progress' && msg.data) {
           this._applyStatus(msg.data);
         } else if (msg.event === 'sync_completed' && msg.data) {
@@ -53,6 +61,8 @@ function syncPanel() {
           this.loadSources();
         } else if (msg.event === 'workspace_switched') {
           this.preview = null;
+          this.matchedFolders = null;
+          this.selectedFolderPaths = [];
           this.selectedBoardIds = [];
         }
       });
@@ -120,9 +130,11 @@ function syncPanel() {
     },
 
     setSourceType(type) {
-      if (this.sourceType === type || this.previewLoading || this.isActive()) return;
+      if (this.sourceType === type || this.previewLoading || this.matchingFolders || this.isActive()) return;
       this.sourceType = type;
       this.preview = null;
+      this.matchedFolders = null;
+      this.selectedFolderPaths = [];
       this.selectedBoardIds = [];
       this.previewError = '';
       this.actionError = '';
@@ -165,17 +177,77 @@ function syncPanel() {
 
     async checkSource() {
       const value = this.currentSourceInput();
-      if (!value || this.previewLoading) return;
+      if (!value || this.previewLoading || this.matchingFolders) return;
       const type = this.sourceType;
+      this.previewError = '';
+      this.actionError = '';
+
+      if (type === 'folder') {
+        this.matchingFolders = true;
+        this.preview = null;
+        this.selectedBoardIds = [];
+        try {
+          const resp = await fetch('/api/v1/sync/match-folders', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ pattern: value }),
+          });
+          const data = await resp.json();
+          if (!resp.ok) {
+            this.matchedFolders = null;
+            this.selectedFolderPaths = [];
+            this.previewError = data.detail || `Failed to match folders (${resp.status})`;
+            return;
+          }
+          this.folderPath = data.pattern || value;
+          if (data.is_regex) {
+            this.matchedFolders = data;
+            this.selectedFolderPaths = (data.folders || []).map(f => f.path);
+            return;
+          }
+          this.matchedFolders = null;
+          this.selectedFolderPaths = [];
+        } catch (err) {
+          this.matchedFolders = null;
+          this.selectedFolderPaths = [];
+          this.previewError = `Network error: ${err.message || err}`;
+          return;
+        } finally {
+          this.matchingFolders = false;
+        }
+        await this._runPreview(this.folderPath, 'folder', null);
+        return;
+      }
+
+      this.matchedFolders = null;
+      this.selectedFolderPaths = [];
+      await this._runPreview(value, type, null);
+    },
+
+    async scanSelectedFolders() {
+      if (!this.matchedFolders || this.selectedFolderPaths.length === 0 || this.previewLoading) return;
+      await this._runPreview(
+        this.matchedFolders.pattern || this.currentSourceInput(),
+        'folder',
+        [...this.selectedFolderPaths],
+      );
+    },
+
+    async _runPreview(value, type, folderPaths) {
       this.previewLoading = true;
       this.previewError = '';
       this.actionError = '';
       this.scanProgress = null;
+      this.checkProgress = null;
       try {
+        const body = { source_url: value, source_type: type };
+        if (type === 'folder' && Array.isArray(folderPaths)) {
+          body.folder_paths = folderPaths;
+        }
         const resp = await fetch('/api/v1/sync/preview', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ source_url: value, source_type: type }),
+          body: JSON.stringify(body),
         });
         const data = await resp.json();
         if (!resp.ok) {
@@ -198,6 +270,29 @@ function syncPanel() {
       } finally {
         this.previewLoading = false;
         this.scanProgress = null;
+        this.checkProgress = null;
+      }
+    },
+
+    allFoldersSelected() {
+      const folders = this.matchedFolders?.folders || [];
+      return folders.length > 0 && this.selectedFolderPaths.length === folders.length;
+    },
+
+    toggleAllFolders() {
+      const folders = this.matchedFolders?.folders || [];
+      if (this.allFoldersSelected()) {
+        this.selectedFolderPaths = [];
+      } else {
+        this.selectedFolderPaths = folders.map(f => f.path);
+      }
+    },
+
+    toggleFolder(folderPath) {
+      if (this.selectedFolderPaths.includes(folderPath)) {
+        this.selectedFolderPaths = this.selectedFolderPaths.filter(p => p !== folderPath);
+      } else {
+        this.selectedFolderPaths = [...this.selectedFolderPaths, folderPath];
       }
     },
 
@@ -230,6 +325,23 @@ function syncPanel() {
         .reduce((sum, b) => sum + (b.new_images || 0), 0);
     },
 
+    selectedStarUpdates() {
+      const selected = new Set(this.selectedBoardIds);
+      return (this.preview?.boards || [])
+        .filter(b => selected.has(b.remote_board_id))
+        .reduce((sum, b) => sum + (b.star_updates || 0), 0);
+    },
+
+    startButtonLabel() {
+      if (this.starting) return 'Starting…';
+      const isFolder = (this.preview?.source_type || this.sourceType) === 'folder';
+      const parts = [`${this.selectedNewImages()} new`];
+      if (!isFolder && this.syncStarred && this.selectedStarUpdates() > 0) {
+        parts.push(`${this.selectedStarUpdates()} ★`);
+      }
+      return `${isFolder ? 'Start Import' : 'Start Sync'} (${parts.join(', ')})`;
+    },
+
     isActive() {
       return this.status.state === 'running' || this.status.state === 'paused';
     },
@@ -245,6 +357,12 @@ function syncPanel() {
         const body = { source_url: value, source_type: type };
         if (this.preview && this.preview.boards?.length) {
           body.board_ids = [...this.selectedBoardIds];
+        }
+        if (type === 'url') {
+          body.sync_starred = !!this.syncStarred;
+        }
+        if (type === 'folder' && this.matchedFolders?.is_regex && this.selectedFolderPaths.length) {
+          body.folder_paths = [...this.selectedFolderPaths];
         }
         const resp = await fetch('/api/v1/sync/start', {
           method: 'POST',
@@ -312,6 +430,7 @@ function syncPanel() {
 
     processedImages() {
       return (this.status.copied_images || 0)
+        + (this.status.starred_images || 0)
         + (this.status.skipped_images || 0)
         + (this.status.failed_images || 0);
     },
@@ -328,6 +447,41 @@ function syncPanel() {
       return this.status.state === 'running' && this.status.phase === 'scanning';
     },
 
+    isCheckIndeterminate() {
+      const p = this.checkProgress;
+      if (!p || p.phase === 'listing_boards') return true;
+      if (p.phase === 'comparing') return false;
+      return (p.total_images || 0) <= 0 && (p.total_boards || 0) <= 0;
+    },
+
+    checkProgressPercent() {
+      const p = this.checkProgress;
+      if (!p || this.isCheckIndeterminate()) return 0;
+      if (p.phase === 'comparing') return 100;
+      if ((p.total_images || 0) > 0) {
+        return Math.min(100, Math.round(((p.checked_images || 0) / p.total_images) * 100));
+      }
+      if ((p.total_boards || 0) > 0) {
+        return Math.min(100, Math.round(((p.completed_boards || 0) / p.total_boards) * 100));
+      }
+      return 0;
+    },
+
+    checkProgressText() {
+      const p = this.checkProgress;
+      if (!p || p.phase === 'listing_boards') return 'Connecting to remote…';
+      if (p.phase === 'comparing') return 'Comparing with local gallery…';
+      const boards = `${p.completed_boards || 0} / ${p.total_boards || 0} board${p.total_boards === 1 ? '' : 's'}`;
+      const pct = this.checkProgressPercent();
+      if ((p.total_images || 0) > 0) {
+        return `Checking… ${boards} · ${p.checked_images || 0} / ${p.total_images} images (${pct}%)`;
+      }
+      if ((p.checked_images || 0) > 0) {
+        return `Checking… ${boards} · ${p.checked_images} images (${pct}%)`;
+      }
+      return `Checking… ${boards} (${pct}%)`;
+    },
+
     formatThroughput() {
       const bytes = Number(this.status.bytes_transferred) || 0;
       if (bytes <= 0 || !this.status.started_at) return '';
@@ -336,6 +490,35 @@ function syncPanel() {
       const endMs = this.status.finished_at ? Date.parse(this.status.finished_at) : Date.now();
       const elapsedS = Math.max(0.2, (endMs - startMs) / 1000);
       return `${this.formatBytes(bytes / elapsedS)}/s`;
+    },
+
+    formatTimeRemaining() {
+      if (this.status.state !== 'running' || this.isScanning() || !this.status.started_at) return '';
+      const total = this.status.total_images || 0;
+      const remaining = Math.max(0, total - this.processedImages());
+      if (remaining <= 0) return '';
+      const workDone = (this.status.copied_images || 0) + (this.status.failed_images || 0);
+      if (workDone <= 0) return 'calculating…';
+      const startMs = Date.parse(this.status.started_at);
+      if (Number.isNaN(startMs)) return '';
+      const elapsedS = Math.max(0.2, (Date.now() - startMs) / 1000);
+      const rate = workDone / elapsedS;
+      if (rate <= 0) return '';
+      return this.formatDuration(remaining / rate);
+    },
+
+    formatDuration(seconds) {
+      const s = Math.max(0, Math.round(Number(seconds) || 0));
+      if (s < 60) return `${s}s`;
+      const mins = Math.floor(s / 60);
+      const remS = s % 60;
+      if (mins < 60) return `${mins}m ${remS}s`;
+      const hrs = Math.floor(mins / 60);
+      const remM = mins % 60;
+      if (hrs < 24) return `${hrs}h ${remM}m`;
+      const days = Math.floor(hrs / 24);
+      const remH = hrs % 24;
+      return `${days}d ${remH}h`;
     },
 
     formatBytes(bytes) {

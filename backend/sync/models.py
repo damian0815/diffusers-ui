@@ -23,6 +23,7 @@ class BoardPreview:
     total_images: int
     new_images: int
     existing_images: int
+    star_updates: int = 0
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -38,6 +39,7 @@ class SyncPreview:
     existing_images: int
     boards: list[BoardPreview] = field(default_factory=list)
     source_type: str = "url"  # "url" | "folder"
+    star_updates: int = 0
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -67,6 +69,7 @@ class SyncJobStatus:
     completed_boards: int = 0
     total_images: int = 0
     copied_images: int = 0
+    starred_images: int = 0
     skipped_images: int = 0
     failed_images: int = 0
     bytes_transferred: int = 0

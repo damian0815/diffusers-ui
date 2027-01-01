@@ -208,6 +208,29 @@ class MergeComponent:
     weight: float     # alpha (default 1.0)
 
 
+def infer_source_type(source: str) -> Literal["hf_repo_id", "local_path"]:
+    """Infer whether *source* looks like a local filesystem path or an HF repo ID."""
+    s = source.strip()
+    if (
+        s.startswith(("/", "~", "./", "../", "\\"))
+        or (len(s) >= 2 and s[1] == ":" and s[0].isalpha())
+    ):
+        return "local_path"
+    return "hf_repo_id"
+
+
+@dataclass
+class RemoteModelSource:
+    """Per-remote-backend source override for a registered model."""
+    source: str
+    source_type: Literal["hf_repo_id", "local_path"] = "local_path"
+
+    def __post_init__(self) -> None:
+        self.source = str(self.source).strip()
+        if self.source_type not in ("hf_repo_id", "local_path"):
+            self.source_type = infer_source_type(self.source)
+
+
 # ---------------------------------------------------------------------------
 # Shared quantization validation (created by diffusers-ui-2e7.8; krea2's
 # diffusers-ui-004.8 reuses this constant — do NOT define another one).
@@ -217,6 +240,49 @@ class MergeComponent:
 # question (capabilities.py `quantization` row + the registry's pending guard).
 # ---------------------------------------------------------------------------
 VALID_QUANTIZATIONS: set[str | None] = {None, "int8", "int4", "fp8_int8"}
+
+
+def _normalize_aliases(raw: list[str] | None) -> list[str]:
+    if not raw:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        cleaned = str(item).strip()
+        if not cleaned:
+            continue
+        folded = cleaned.lower()
+        if folded not in seen:
+            seen.add(folded)
+            out.append(cleaned)
+    return out
+
+
+def _normalize_remote_sources(
+    raw: dict[str, RemoteModelSource | dict | str] | None,
+) -> dict[str, RemoteModelSource]:
+    if not raw:
+        return {}
+    out: dict[str, RemoteModelSource] = {}
+    for backend_id, val in raw.items():
+        bid = str(backend_id).strip()
+        if not bid or val is None:
+            continue
+        if isinstance(val, RemoteModelSource):
+            if val.source:
+                out[bid] = val
+        elif isinstance(val, str):
+            src = val.strip()
+            if src:
+                out[bid] = RemoteModelSource(source=src, source_type=infer_source_type(src))
+        elif isinstance(val, dict):
+            src = str(val.get("source") or "").strip()
+            if src:
+                st = val.get("source_type")
+                if st not in ("hf_repo_id", "local_path"):
+                    st = infer_source_type(src)
+                out[bid] = RemoteModelSource(source=src, source_type=st)
+    return out
 
 
 @dataclass
@@ -242,6 +308,12 @@ class ModelEntry:
     # pipeline's transformer at load time. Mutually exclusive with `merge`.
     transformer_override: str | None = None
     kind: str = "model"                  # 'model' or 'lora' (scan candidates only)
+    # Explicit aliases (short slugs, foreign UUIDs from synced instances, etc.)
+    aliases: list[str] = field(default_factory=list)
+    # Optional canonical HuggingFace repo ID (useful when primary `source` is a local path)
+    hf_id: str | None = None
+    # Per-remote-backend source overrides: backend_id -> RemoteModelSource
+    remote_sources: dict[str, RemoteModelSource] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if self.merge is not None:
@@ -249,6 +321,29 @@ class ModelEntry:
                 c if isinstance(c, MergeComponent) else MergeComponent(**c)
                 for c in self.merge
             ]
+        self.aliases = _normalize_aliases(self.aliases)
+        if self.hf_id is not None:
+            cleaned_hf = str(self.hf_id).strip()
+            self.hf_id = cleaned_hf or None
+        self.remote_sources = _normalize_remote_sources(self.remote_sources)
+
+    @property
+    def effective_hf_id(self) -> str | None:
+        """Canonical HF repo ID: explicit ``hf_id``, else ``source`` when HF-backed."""
+        if self.hf_id:
+            return self.hf_id
+        if self.source_type == "hf_repo_id" and self.source:
+            return self.source
+        return None
+
+    def source_for_backend(
+        self, backend_id: str | None
+    ) -> tuple[str, Literal["hf_repo_id", "local_path"]]:
+        """Return ``(source, source_type)`` to use on *backend_id*, applying overrides."""
+        if backend_id and backend_id in self.remote_sources:
+            override = self.remote_sources[backend_id]
+            return override.source, override.source_type
+        return self.source, self.source_type
 
 
 # ---------------------------------------------------------------------------

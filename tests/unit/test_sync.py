@@ -18,6 +18,7 @@ from backend.sync.storage import (
     SyncSourceStore,
     import_image_record,
     resolve_or_create_gallery,
+    star_existing_images,
     validate_image_name,
     write_image_and_thumbnail,
 )
@@ -302,6 +303,33 @@ class TestImportImageRecord:
         assert rec.prompt == "local prompt"
         assert rec.starred is True
 
+    async def test_star_existing_images_is_additive_only(self, db_session):
+        g = Gallery(board_id="b-star", name="Stars")
+        db_session.add(g)
+        await db_session.flush()
+        db_session.add_all([
+            ImageRecord(image_name="unstarred.png", gallery_id=g.id, starred=False),
+            ImageRecord(image_name="already_starred.png", gallery_id=g.id, starred=True),
+            ImageRecord(image_name="untouched.png", gallery_id=g.id, starred=False),
+        ])
+        await db_session.commit()
+
+        updated = await star_existing_images(
+            db_session, ["unstarred.png", "already_starred.png", "missing.png"]
+        )
+        await db_session.commit()
+        assert updated == 1
+
+        recs = {
+            r.image_name: r.starred
+            for r in (await db_session.execute(select(ImageRecord))).scalars().all()
+        }
+        assert recs == {
+            "unstarred.png": True,
+            "already_starred.png": True,
+            "untouched.png": False,
+        }
+
 
 # ---------------------------------------------------------------------------
 # write_image_and_thumbnail
@@ -363,3 +391,42 @@ class TestSyncSourceStore:
             "http://10.0.0.3:8765",
         ]
         assert not list(tmp_path.glob("*.tmp"))
+
+
+# ---------------------------------------------------------------------------
+# Remote check progress helpers
+# ---------------------------------------------------------------------------
+
+class TestRemoteCheckProgress:
+    def test_sum_remote_board_images(self):
+        from backend.sync.service import _sum_remote_board_images
+
+        assert _sum_remote_board_images([]) == 0
+        assert _sum_remote_board_images([{"image_count": 3}, {"image_count": 7}]) == 10
+        assert _sum_remote_board_images([{"image_count": 0}, {"image_count": 0}]) == 0
+        # Missing or non-int image_count falls back to 0 (unknown total)
+        assert _sum_remote_board_images([{"image_count": 3}, {}]) == 0
+        assert _sum_remote_board_images([{"image_count": True}]) == 0
+        assert _sum_remote_board_images([{"image_count": -1}]) == 0
+
+    async def test_iter_board_images_invokes_on_page(self):
+        pages_seen: list[tuple[int, int]] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            offset = int(request.url.params["offset"])
+            limit = int(request.url.params["limit"])
+            all_items = [{"image_name": f"img_{i}.png"} for i in range(5)]
+            return httpx.Response(
+                200,
+                json={"items": all_items[offset : offset + limit], "total": len(all_items)},
+            )
+
+        async def on_page(fetched: int, total: int) -> None:
+            pages_seen.append((fetched, total))
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+            client = RemoteInstanceClient("http://remote:8765", client=http_client)
+            items = await client.iter_board_images("board-1", page_size=2, on_page=on_page)
+
+        assert len(items) == 5
+        assert pages_seen == [(2, 5), (4, 5), (5, 5)]

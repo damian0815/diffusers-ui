@@ -8,12 +8,12 @@ from pathlib import Path
 import uuid
 
 from PIL import Image as PILImage
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.gallery.models import Gallery, ImageRecord, Tag
 from backend.sync.client import normalize_source_url
-from backend.sync.folder import normalize_folder_path
+from backend.sync.folder import normalize_folder_source
 from backend.sync.models import SyncSource
 
 _ALLOWED_IMAGE_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".webp"})
@@ -42,11 +42,21 @@ def write_image_and_thumbnail(
     thumbnails_dir: Path,
     thumb_size: tuple[int, int] = (256, 256),
     jpeg_quality: int = 95,
+    *,
+    ensure_dirs: bool = True,
 ) -> None:
-    """Atomically write a full image and a locally generated thumbnail."""
-    validate_image_name(image_name, images_dir)
-    images_dir.mkdir(parents=True, exist_ok=True)
-    thumbnails_dir.mkdir(parents=True, exist_ok=True)
+    """Atomically write a full image and a locally generated thumbnail.
+
+    Encodes the thumbnail in memory before writing once, and skips per-file
+    directory/cleanup stat calls on the happy path so network mounts (SMB/NFS)
+    don't pay extra metadata round-trips per image.
+    """
+    validate_image_name(image_name, images_dir if ensure_dirs else None)
+    if ensure_dirs:
+        images_dir.mkdir(parents=True, exist_ok=True)
+        thumbnails_dir.mkdir(parents=True, exist_ok=True)
+
+    thumb_bytes = _encode_thumbnail_bytes(data, image_name, thumb_size, jpeg_quality)
 
     token = uuid.uuid4().hex
     tmp_full = images_dir / f".{image_name}.{token}.sync.tmp"
@@ -54,38 +64,39 @@ def write_image_and_thumbnail(
 
     try:
         tmp_full.write_bytes(data)
-        _save_thumbnail(data, image_name, tmp_thumb, thumb_size, jpeg_quality)
+        tmp_thumb.write_bytes(thumb_bytes)
         os.replace(tmp_full, images_dir / image_name)
         os.replace(tmp_thumb, thumbnails_dir / image_name)
-    finally:
+    except Exception:
         for leftover in (tmp_full, tmp_thumb):
-            if leftover.exists():
-                try:
-                    leftover.unlink()
-                except OSError:
-                    pass
+            try:
+                leftover.unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise
 
 
-def _save_thumbnail(
+def _encode_thumbnail_bytes(
     data: bytes,
     image_name: str,
-    dest: Path,
     thumb_size: tuple[int, int],
     jpeg_quality: int,
-) -> None:
+) -> bytes:
     ext = Path(image_name).suffix.lower()
+    buf = BytesIO()
     with PILImage.open(BytesIO(data)) as img:
-        img.load()
-        thumb = img.copy()
-        thumb.thumbnail(thumb_size)
         if ext in (".jpg", ".jpeg"):
-            if thumb.mode not in ("RGB", "L"):
-                thumb = thumb.convert("RGB")
-            thumb.save(dest, format="JPEG", quality=jpeg_quality)
+            img.draft("RGB", thumb_size)
+        img.thumbnail(thumb_size, PILImage.Resampling.BILINEAR)
+        if ext in (".jpg", ".jpeg"):
+            if img.mode not in ("RGB", "L"):
+                img = img.convert("RGB")
+            img.save(buf, format="JPEG", quality=jpeg_quality)
         elif ext == ".webp":
-            thumb.save(dest, format="WEBP", quality=jpeg_quality)
+            img.save(buf, format="WEBP", quality=jpeg_quality)
         else:
-            thumb.save(dest, format="PNG")
+            img.save(buf, format="PNG", compress_level=1)
+    return buf.getvalue()
 
 
 def parse_remote_datetime(raw: str | None) -> datetime:
@@ -173,7 +184,11 @@ async def _get_or_create_tags(session: AsyncSession, raw_tags) -> list[Tag]:
 
 
 async def import_image_record(
-    session: AsyncSession, gallery_id: int, remote_item: dict
+    session: AsyncSession,
+    gallery_id: int,
+    remote_item: dict,
+    *,
+    model_registry=None,
 ) -> bool:
     """Insert a remote image metadata dict into SQLite if not already present.
 
@@ -202,6 +217,14 @@ async def import_image_record(
     if serial_val is None:
         serial_val = remote_item.get("gen_seq")
 
+    model_key = remote_item.get("model_key") or ""
+    model_name = remote_item.get("model_name") or ""
+    if model_registry is not None and hasattr(model_registry, "resolve_any"):
+        matched = model_registry.resolve_any(model_key, model_name)
+        if matched is not None:
+            model_key = matched.key
+            model_name = matched.name
+
     record = ImageRecord(
         image_name=image_name,
         gallery_id=gallery_id,
@@ -219,8 +242,8 @@ async def import_image_record(
         nag_scale=remote_item.get("nag_scale"),
         nag_tau=remote_item.get("nag_tau"),
         nag_alpha=remote_item.get("nag_alpha"),
-        model_key=remote_item.get("model_key") or "",
-        model_name=remote_item.get("model_name") or "",
+        model_key=model_key,
+        model_name=model_name,
         request_serial_number=int(serial_val) if serial_val is not None else None,
         source_image=remote_item.get("source_image"),
         source_width=remote_item.get("source_width"),
@@ -245,6 +268,31 @@ async def import_image_record(
     return True
 
 
+async def star_existing_images(
+    session: AsyncSession, image_names: list[str], *, chunk_size: int = 500
+) -> int:
+    """Additively star existing local images (only flips ``False -> True``).
+
+    Never unstars any image. Returns the number of rows updated.
+    """
+    if not image_names:
+        return 0
+    unique_names = list(dict.fromkeys(image_names))
+    updated = 0
+    for i in range(0, len(unique_names), chunk_size):
+        chunk = unique_names[i : i + chunk_size]
+        res = await session.execute(
+            update(ImageRecord)
+            .where(
+                ImageRecord.image_name.in_(chunk),
+                ImageRecord.starred.is_(False),
+            )
+            .values(starred=True)
+        )
+        updated += int(res.rowcount or 0)
+    return updated
+
+
 class SyncSourceStore:
     """Atomic JSON persistence for remembered Source B URLs."""
 
@@ -267,7 +315,7 @@ class SyncSourceStore:
         source_type: str = "url",
     ) -> SyncSource:
         if source_type == "folder":
-            normalized = normalize_folder_path(url, require_exists=False)
+            normalized = normalize_folder_source(url, require_exists=False)
         else:
             normalized = normalize_source_url(url)
         sources = self._load()
@@ -299,7 +347,7 @@ class SyncSourceStore:
                 pass
         if source_type in (None, "folder"):
             try:
-                candidates.add(normalize_folder_path(url, require_exists=False))
+                candidates.add(normalize_folder_source(url, require_exists=False))
             except ValueError:
                 pass
         sources = self._load()
