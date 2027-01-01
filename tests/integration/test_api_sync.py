@@ -197,6 +197,15 @@ async def test_preview_accuracy_and_errors(sync_env):
     await _add_image(sync_env.source_sf, sync_env.source_images_dir, src_new.id, "only_b_2.png")
     await _add_image(sync_env.target_sf, sync_env.target_images_dir, tgt_default.id, "shared.png")
 
+    events: list[tuple[str, dict]] = []
+    orig_broadcast = sync_env.target_app.state.broadcaster.broadcast_event
+
+    async def _capture(event: str, data: dict) -> None:
+        events.append((event, dict(data)))
+        await orig_broadcast(event, data)
+
+    sync_env.target_app.state.broadcaster.broadcast_event = _capture
+
     resp = await sync_env.client.post("/api/v1/sync/preview", json={"source_url": SOURCE_URL})
     assert resp.status_code == 200
     body = resp.json()
@@ -205,6 +214,19 @@ async def test_preview_accuracy_and_errors(sync_env):
     assert body["total_images"] == 3
     assert body["new_images"] == 2
     assert body["existing_images"] == 1
+
+    check_events = [data for ev, data in events if ev == "sync_check_progress"]
+    assert len(check_events) >= 3
+    assert check_events[0]["phase"] == "listing_boards"
+    assert any(
+        ev["phase"] == "checking_boards"
+        and ev["total_boards"] == 2
+        and ev["total_images"] == 3
+        for ev in check_events
+    )
+    assert check_events[-1]["phase"] == "comparing"
+    assert check_events[-1]["completed_boards"] == 2
+    assert check_events[-1]["checked_images"] == 3
 
     by_name = {b["board_name"]: b for b in body["boards"]}
     assert by_name["Default"]["will_create"] is False
@@ -596,3 +618,84 @@ async def test_saved_sources_endpoints(sync_env):
 
     missing = await sync_env.client.delete("/api/v1/sync/sources", params={"url": SOURCE_URL})
     assert missing.status_code == 404
+
+
+# ---------------------------------------------------------------------------
+# 12. Additive starred-state sync
+# ---------------------------------------------------------------------------
+
+async def test_remote_sync_starred_state_is_additive_and_toggleable(sync_env):
+    src_b = await _seed_gallery(sync_env.source_sf, "board-star", "Favorites")
+    tgt_b = await _seed_gallery(sync_env.target_sf, "board-star", "Favorites")
+
+    # 1. Remote starred=True, local starred=False -> should become True
+    await _add_image(sync_env.source_sf, sync_env.source_images_dir, src_b.id, "newly_starred.png", starred=True)
+    await _add_image(sync_env.target_sf, sync_env.target_images_dir, tgt_b.id, "newly_starred.png", starred=False)
+
+    # 2. Remote starred=False, local starred=True -> MUST stay True (additive only!)
+    await _add_image(sync_env.source_sf, sync_env.source_images_dir, src_b.id, "local_star_kept.png", starred=False)
+    await _add_image(sync_env.target_sf, sync_env.target_images_dir, tgt_b.id, "local_star_kept.png", starred=True)
+
+    # 3. Both starred=True -> no-op
+    await _add_image(sync_env.source_sf, sync_env.source_images_dir, src_b.id, "both_starred.png", starred=True)
+    await _add_image(sync_env.target_sf, sync_env.target_images_dir, tgt_b.id, "both_starred.png", starred=True)
+
+    # Preview reports exact star_updates count
+    prev_resp = await sync_env.client.post("/api/v1/sync/preview", json={"source_url": SOURCE_URL})
+    assert prev_resp.status_code == 200
+    prev = prev_resp.json()
+    assert prev["new_images"] == 0
+    assert prev["existing_images"] == 3
+    assert prev["star_updates"] == 1
+    assert prev["boards"][0]["star_updates"] == 1
+
+    # With sync_starred=False, nothing is starred
+    resp_off = await sync_env.client.post(
+        "/api/v1/sync/start",
+        json={"source_url": SOURCE_URL, "sync_starred": False},
+    )
+    assert resp_off.status_code == 202
+    final_off = await _wait_for_terminal_state(sync_env.client)
+    assert final_off["state"] == "completed"
+    assert final_off["starred_images"] == 0
+    assert final_off["skipped_images"] == 3
+
+    async with sync_env.target_sf() as session:
+        states = {
+            r.image_name: r.starred
+            for r in (await session.execute(select(ImageRecord))).scalars().all()
+        }
+        assert states == {
+            "newly_starred.png": False,
+            "local_star_kept.png": True,
+            "both_starred.png": True,
+        }
+
+    # With sync_starred=True (default), newly_starred flips False->True, local_star_kept stays True
+    resp_on = await sync_env.client.post(
+        "/api/v1/sync/start",
+        json={"source_url": SOURCE_URL},
+    )
+    assert resp_on.status_code == 202
+    final_on = await _wait_for_terminal_state(sync_env.client)
+    assert final_on["state"] == "completed"
+    assert final_on["copied_images"] == 0
+    assert final_on["starred_images"] == 1
+    assert final_on["skipped_images"] == 2
+
+    async with sync_env.target_sf() as session:
+        states = {
+            r.image_name: r.starred
+            for r in (await session.execute(select(ImageRecord))).scalars().all()
+        }
+        assert states == {
+            "newly_starred.png": True,
+            "local_star_kept.png": True,
+            "both_starred.png": True,
+        }
+
+    # Second preview now shows 0 star_updates
+    prev2 = (
+        await sync_env.client.post("/api/v1/sync/preview", json={"source_url": SOURCE_URL})
+    ).json()
+    assert prev2["star_updates"] == 0

@@ -376,13 +376,13 @@ async def test_folder_preview_caches_scan_and_reports_progress_phases(
 
     # Starting immediately consumes the cached scan (no second directory walk)
     scan_calls = {"n": 0}
-    orig_iter = __import__("backend.sync.folder", fromlist=["_iter_child_dirs"])._iter_child_dirs
+    orig_scan = __import__("backend.sync.folder", fromlist=["_scan_directory"])._scan_directory
 
-    def _counting_iter(*args, **kwargs):
+    def _counting_scan(*args, **kwargs):
         scan_calls["n"] += 1
-        return orig_iter(*args, **kwargs)
+        return orig_scan(*args, **kwargs)
 
-    monkeypatch.setattr("backend.sync.folder._iter_child_dirs", _counting_iter)
+    monkeypatch.setattr("backend.sync.folder._scan_directory", _counting_scan)
 
     start_resp = await env.client.post(
         "/api/v1/sync/start",
@@ -403,3 +403,71 @@ async def test_folder_preview_caches_scan_and_reports_progress_phases(
     ]
     assert "syncing" in progress_phases
     assert "done" in progress_phases
+
+
+async def test_folder_match_regex_and_import_selected_folders(folder_sync_env):
+    env = folder_sync_env
+
+    _write_export_item(env.export_root, "Z-Image-Turbo", "Portraits", "zt_p.png", {"prompt": "zt p"})
+    _write_export_item(env.export_root, "Z-Image-Turbo", "Landscapes", "zt_l.png", {"prompt": "zt l"})
+    _write_export_item(env.export_root, "Z-Image-Base", "Portraits", "zb_p.png", {"prompt": "zb p"})
+    _write_export_item(env.export_root, "SDXL", "Portraits", "sdxl_p.png", {"prompt": "sdxl p"})
+
+    # 1. Invalid regex -> 422
+    bad_resp = await env.client.post(
+        "/api/v1/sync/match-folders",
+        json={"pattern": f"{env.export_root}/Z-Image-[broken"},
+    )
+    assert bad_resp.status_code == 422
+
+    # 2. Match regex across Z-Image-* models -> Portraits & Landscapes
+    pattern = f"{env.export_root}/Z-Image-.*/(Portraits|Landscapes)"
+    match_resp = await env.client.post(
+        "/api/v1/sync/match-folders",
+        json={"pattern": pattern},
+    )
+    assert match_resp.status_code == 200
+    match_data = match_resp.json()
+    assert match_data["is_regex"] is True
+    assert [(f["parent_name"], f["name"]) for f in match_data["folders"]] == [
+        ("Z-Image-Base", "Portraits"),
+        ("Z-Image-Turbo", "Landscapes"),
+        ("Z-Image-Turbo", "Portraits"),
+    ]
+
+    # 3. User selects only the two Portraits folders (deselecting Landscapes)
+    selected_paths = [f["path"] for f in match_data["folders"] if f["name"] == "Portraits"]
+    prev_resp = await env.client.post(
+        "/api/v1/sync/preview",
+        json={
+            "source_url": pattern,
+            "source_type": "folder",
+            "folder_paths": selected_paths,
+        },
+    )
+    assert prev_resp.status_code == 200
+    prev_data = prev_resp.json()
+    assert prev_data["total_boards"] == 1
+    assert prev_data["boards"][0]["board_name"] == "Portraits"
+    assert prev_data["new_images"] == 2
+
+    # 4. Start import with selected folders -> recovers gallery & parent model names
+    start_resp = await env.client.post(
+        "/api/v1/sync/start",
+        json={
+            "source_url": pattern,
+            "source_type": "folder",
+            "folder_paths": selected_paths,
+        },
+    )
+    assert start_resp.status_code == 202
+    final = await _wait_for_terminal_state(env.client)
+    assert final["state"] == "completed"
+    assert final["copied_images"] == 2
+
+    async with env.sf() as session:
+        recs = (await session.execute(select(ImageRecord))).scalars().all()
+        by_name = {r.image_name: r for r in recs}
+        assert set(by_name.keys()) == {"zt_p.png", "zb_p.png"}
+        assert by_name["zt_p.png"].model_name == "Z-Image-Turbo"
+        assert by_name["zb_p.png"].model_name == "Z-Image-Base"

@@ -84,8 +84,8 @@ override-dependencies = [
 # after library changes, then `uv sync` here) because this environment cannot
 # write egg-info into the sibling checkout for an editable install. When 2.7
 # ships to PyPI: drop this section and relax the constraint above.
-[tool.uv.sources]
-compel = { path = "../compel/dist/compel-2.7.0.dev1-py3-none-any.whl" }
+#[tool.uv.sources]
+#compel = { path = "../compel/dist/compel-2.7.0.dev1-py3-none-any.whl" }
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

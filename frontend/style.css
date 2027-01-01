@@ -3108,3 +3108,81 @@ input.lora-strength-value {
   background: rgba(239, 68, 68, 0.18);
   color: #f87171;
 }
+
+/* ═══ MODEL ALIASES & REMOTE PATH OVERRIDES ══════════════════ */
+.model-row-aliases {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 6px;
+}
+.alias-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-family: var(--mono);
+  background: rgba(148, 163, 184, 0.14);
+  color: var(--text-2);
+  border: 1px solid var(--border);
+}
+.alias-pill.hf-pill {
+  background: rgba(250, 204, 21, 0.10);
+  color: #fde047;
+  border-color: rgba(250, 204, 21, 0.25);
+}
+.alias-pill.remote-pill {
+  background: rgba(99, 102, 241, 0.14);
+  color: var(--accent-hi);
+  border-color: rgba(99, 102, 241, 0.30);
+}
+button.alias-pill.remote-pill {
+  cursor: pointer;
+}
+button.alias-pill.remote-pill:hover {
+  background: rgba(99, 102, 241, 0.24);
+}
+.model-alias-editor {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border-radius: var(--r-sm);
+  background: var(--surface);
+  border: 1px solid var(--border);
+}
+.alias-editor-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+.alias-remote-row {
+  display: grid;
+  grid-template-columns: 140px 1fr 110px;
+  gap: 8px;
+  align-items: center;
+  margin-top: 5px;
+}
+.alias-remote-name {
+  font-size: 12px;
+  color: var(--text-2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.alias-editor-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 10px;
+}
+.backend-model-overrides {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
+}
+.backend-overrides-label {
+  font-size: 11px;
+  color: var(--text-3);
+}

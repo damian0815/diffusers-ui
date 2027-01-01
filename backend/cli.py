@@ -14,7 +14,7 @@ import os
 from pathlib import Path
 import sys
 
-from backend.config import torch_available
+from backend.config import settings, torch_available
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -67,6 +67,7 @@ def main(argv: list[str] | None = None) -> None:
         sys.exit(1)
 
     os.environ["DIFFUSERS_UI_MODE"] = args.mode
+    settings.mode = args.mode
 
     data_dir = Path(args.data_dir).expanduser().resolve()
     data_dir.mkdir(parents=True, exist_ok=True)

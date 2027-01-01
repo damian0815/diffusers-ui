@@ -331,7 +331,9 @@ async def enqueue_batch(queue_id: str, request: Request, body: dict = Body(...))
     base_seed = batch.seed if batch.seed >= 0 else None  # None → random per item
     count = max(1, batch.count)
 
-    model_entry = registry.get(batch.model_key)
+    resolver = getattr(registry, "resolve", None)
+    model_entry = resolver(batch.model_key) if callable(resolver) else registry.get(batch.model_key)
+    canonical_model_key = model_entry.key if model_entry else batch.model_key
     model_name  = model_entry.name if model_entry else None
     # An omitted board_id is legal: the worker records the image into its default
     # board (the "Default" gallery, wired up in main.py's lifespan). An omitted
@@ -389,7 +391,7 @@ async def enqueue_batch(queue_id: str, request: Request, body: dict = Body(...))
             cfg_rescale_multiplier=batch.cfg_rescale_multiplier,
             sampler=sampler,  # type: ignore[arg-type]
             prediction_type=batch.prediction_type,
-            model_key=batch.model_key,
+            model_key=canonical_model_key,
             board_id=batch.board_id,
             init_image=batch.init_image,
             reference_images=list(batch.reference_images),

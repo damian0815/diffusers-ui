@@ -13,7 +13,10 @@ from backend.sync.folder import (
     FolderSyncClient,
     _read_file_bytes_chunked,
     _retry_io,
+    is_regex_folder_pattern,
+    match_folder_pattern,
     normalize_folder_path,
+    normalize_folder_source,
     scan_import_folder,
 )
 from backend.sync.storage import SyncSourceStore
@@ -214,10 +217,10 @@ async def test_folder_client_scan_progress_timeout_and_empty_file(tmp_path, monk
     ) as client:
         boards = await client.list_boards()
         assert len(boards) == 2
-        assert progress_events == [
-            (1, 1, "M1 / G1"),
-            (2, 2, "M2 / G2"),
-        ]
+        labels = [label for _, _, label in progress_events]
+        assert "M1 / G1" in labels
+        assert "M2 / G2" in labels
+        assert progress_events[-1][1] == 2
         # Empty 0-byte image file is rejected
         with pytest.raises(SyncRemoteError, match="empty"):
             await client.download_image("empty.png")
@@ -236,3 +239,74 @@ async def test_folder_client_scan_progress_timeout_and_empty_file(tmp_path, monk
         await client.list_boards()
         with pytest.raises(SyncRemoteError, match="Timed out"):
             await client.download_image("a.png")
+
+
+def test_scan_import_folder_flexible_depths_and_symlink_cycle(tmp_path):
+    # Layout: <tmp>/runs/v142/images_boards/Z-Image-Turbo/Portraits/p1.png
+    gallery_dir = tmp_path / "runs" / "v142" / "images_boards" / "Z-Image-Turbo" / "Portraits"
+    gallery_dir.mkdir(parents=True)
+    (gallery_dir / "p1.png").write_bytes(b"png")
+    (gallery_dir / "p1.json").write_text("{}", encoding="utf-8")
+
+    # Symlink loop inside gallery pointing back to runs/
+    loop_link = gallery_dir / "loop_back"
+    loop_link.symlink_to(tmp_path / "runs")
+
+    # 1. Pointing at deep ancestor
+    from_ancestor = scan_import_folder(tmp_path / "runs")
+    assert list(from_ancestor.keys()) == ["Portraits"]
+    assert from_ancestor["Portraits"][0].model_friendly_name == "Z-Image-Turbo"
+
+    # 2. Pointing directly at the model folder
+    model_dir = tmp_path / "runs" / "v142" / "images_boards" / "Z-Image-Turbo"
+    from_model = scan_import_folder(model_dir)
+    assert list(from_model.keys()) == ["Portraits"]
+    assert from_model["Portraits"][0].model_friendly_name == "Z-Image-Turbo"
+
+    # 3. Pointing directly at the gallery folder itself
+    from_gallery = scan_import_folder(gallery_dir)
+    assert list(from_gallery.keys()) == ["Portraits"]
+    assert from_gallery["Portraits"][0].model_friendly_name == "Z-Image-Turbo"
+
+
+def test_match_folder_pattern_literal_regex_and_errors(tmp_path):
+    # Real folder whose name has regex-like characters -> treated as literal
+    literal_parens = tmp_path / "Model (v2) [fp8]"
+    literal_parens.mkdir()
+    assert is_regex_folder_pattern(str(literal_parens)) is False
+    lit_res = match_folder_pattern(str(literal_parens))
+    assert lit_res.is_regex is False
+    assert [f.path for f in lit_res.folders] == [str(literal_parens.resolve())]
+
+    # Multiple model/gallery folders for regex matching
+    for rel in (
+        "Z-Image-Turbo/Portraits",
+        "Z-Image-Turbo/Landscapes",
+        "Z-Image-Base/Portraits",
+        "SDXL/Portraits",
+    ):
+        (tmp_path / rel).mkdir(parents=True)
+
+    pattern = f"{tmp_path}/Z-Image-.*/(Portraits|Landscapes)"
+    assert is_regex_folder_pattern(pattern) is True
+    assert normalize_folder_source(pattern).endswith("Z-Image-.*/(Portraits|Landscapes)")
+
+    res = match_folder_pattern(pattern)
+    assert res.is_regex is True
+    assert [(f.parent_name, f.name) for f in res.folders] == [
+        ("Z-Image-Base", "Portraits"),
+        ("Z-Image-Turbo", "Landscapes"),
+        ("Z-Image-Turbo", "Portraits"),
+    ]
+
+    # Invalid regex raises ValueError
+    with pytest.raises(ValueError, match="Invalid regex"):
+        match_folder_pattern(f"{tmp_path}/Z-Image-[unclosed")
+
+    # Missing base prefix raises ValueError
+    with pytest.raises(ValueError, match="Base folder does not exist"):
+        match_folder_pattern(f"{tmp_path}/nope/Z-Image-.*")
+
+    # Missing plain path raises ValueError
+    with pytest.raises(ValueError, match="Folder does not exist"):
+        match_folder_pattern(f"{tmp_path}/plain_missing")
