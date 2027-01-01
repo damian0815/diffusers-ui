@@ -1817,15 +1817,23 @@ function app() {
       }
     },
 
+    isRenderStatusActive() {
+      const st = this.renderStatus;
+      return Boolean(st && st.stage && st.stage !== 'idle');
+    },
+
     isPrepStatusActive() {
       const st = this.renderStatus;
       return Boolean(st && st.stage && st.stage !== 'idle' && st.stage !== 'rendering');
     },
 
     activeProgressValue() {
+      const p = this.renderStatus?.progress;
+      if (this.isRenderStatusActive() && typeof p === 'number' && Number.isFinite(p) && p > 0) {
+        return p;
+      }
       if (this.isPrepStatusActive()) {
-        const p = this.renderStatus?.progress;
-        return typeof p === 'number' && Number.isFinite(p) && p > 0 ? p : 0;
+        return 0;
       }
       return this.previewProgress;
     },
@@ -1895,9 +1903,12 @@ function app() {
         parts.push(`${this.formatBytes(st.bytes_done || 0)} / ${this.formatBytes(st.bytes_total)}`);
       }
       if (st.items_total > 0) {
-        const unit = (st.stage === 'uploading_assets' || st.stage === 'downloading_model')
-          ? (st.items_total === 1 ? 'file' : 'files')
-          : '';
+        let unit = '';
+        if (st.stage === 'uploading_assets' || st.stage === 'downloading_model') {
+          unit = st.items_total === 1 ? 'file' : 'files';
+        } else if (st.stage === 'rendering') {
+          unit = st.items_total === 1 ? 'step' : 'steps';
+        }
         const count = `${st.items_done ?? 0}/${st.items_total}`;
         parts.push(unit ? `${count} ${unit}` : count);
       }

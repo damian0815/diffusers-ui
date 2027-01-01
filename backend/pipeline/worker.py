@@ -4,6 +4,7 @@ import asyncio
 import collections
 import io
 import logging
+import time
 import uuid
 from typing import TYPE_CHECKING
 
@@ -448,6 +449,8 @@ class PipelineWorker:
             return False
 
         item_by_id = {item.item_id: item for item in batch}
+        first_step_at: float | None = None
+        first_step_num: int = 0
 
         try:
             async for event in self._backend.render_batch(batch, entry):
@@ -478,6 +481,23 @@ class PipelineWorker:
                         if event.total_steps > 0
                         else None
                     )
+                    eta_s: float | None = None
+                    now = time.monotonic()
+                    if first_step_at is None:
+                        first_step_at = now
+                        first_step_num = event.step
+                    elif event.total_steps > 0:
+                        remaining = max(0, event.total_steps - event.step)
+                        if remaining == 0:
+                            eta_s = 0.0
+                        else:
+                            done_since_first = event.step - first_step_num
+                            elapsed = now - first_step_at
+                            if done_since_first > 0 and elapsed >= 0.25:
+                                eta_s = round(remaining * (elapsed / done_since_first), 1)
+                    backend_name = event.backend_name or (
+                        (self._current_status or {}).get("backend_name", "")
+                    )
                     await self._publish_status(
                         RenderStatusEvent(
                             stage="rendering",
@@ -486,7 +506,9 @@ class PipelineWorker:
                             progress=prog,
                             items_done=event.step,
                             items_total=event.total_steps,
+                            eta_seconds=eta_s,
                             backend_id=event.backend_id,
+                            backend_name=backend_name,
                         ).to_dict()
                     )
 
@@ -508,6 +530,7 @@ class PipelineWorker:
                                 items_done=event.step,
                                 items_total=event.total_steps,
                                 backend_id=event.backend_id,
+                                backend_name=(self._current_status or {}).get("backend_name", ""),
                             ).to_dict()
                         )
                     await self._broadcaster.broadcast(

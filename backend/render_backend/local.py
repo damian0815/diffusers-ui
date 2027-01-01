@@ -58,6 +58,7 @@ from backend.render_backend.protocol import (
     PreviewFrameEvent,
     RenderEvent,
     RenderStatusEvent,
+    StepProgressEvent,
 )
 
 if TYPE_CHECKING:
@@ -928,7 +929,28 @@ class LocalRenderBackend:
         step_counter: dict[str, int] = {"n": 0}
         preview_dims: dict[str, int] = {}
         event_loop = asyncio.get_running_loop()
-        preview_queue: asyncio.Queue[PreviewFrameEvent | None] = asyncio.Queue()
+        preview_queue: asyncio.Queue[StepProgressEvent | PreviewFrameEvent | None] = asyncio.Queue()
+
+        def _effective_total_steps(pipe) -> int:
+            timesteps = getattr(getattr(pipe, "scheduler", None), "timesteps", None)
+            if timesteps is not None:
+                try:
+                    n = len(timesteps)
+                    if n > 0:
+                        return n
+                except TypeError:
+                    pass
+            return params.steps
+
+        def _emit_step_progress(pipe, step_no: int) -> None:
+            event_loop.call_soon_threadsafe(
+                preview_queue.put_nowait,
+                StepProgressEvent(
+                    item_id=batch[0].item_id,
+                    step=step_no,
+                    total_steps=_effective_total_steps(pipe),
+                ),
+            )
 
         def _emit_preview_frames(pipe, step_no: int, sample) -> None:
             if sample is None:
@@ -959,6 +981,7 @@ class LocalRenderBackend:
                 raise GenerationCancelled()
 
             step_counter["n"] += 1
+            _emit_step_progress(pipe, step_counter["n"])
             if (
                 preview_variant is not None
                 and step_counter["n"] % settings.preview_every_n_steps == 0
@@ -1179,6 +1202,9 @@ class LocalRenderBackend:
                                     if x0 is not None:
                                         active_pipe.scheduler._last_pred_original_sample = x0
                                     step_counter["n"] += 1
+                                    _emit_step_progress(
+                                        active_pipe, step_counter["n"]
+                                    )
                                     if (
                                         preview_variant is not None
                                         and step_counter["n"]

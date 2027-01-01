@@ -229,3 +229,156 @@ async def test_sync_batch_assets_emits_progress_and_bytes(tmp_path):
     assert upload_events[-1].items_done == 1
     assert upload_events[-1].items_total == 1
     assert upload_events[-1].progress == pytest.approx(1.0)
+
+
+@pytest.mark.asyncio
+async def test_local_backend_emits_step_progress_without_preview(tmp_path, monkeypatch):
+    """Models with preview_variant=None (e.g. wan22_5b) still emit StepProgressEvent
+    on every denoising step so the UI advances past 'Encoding prompts…'."""
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+    import numpy as np
+
+    from backend.config import settings
+    from backend.domain import ModelEntry
+    from backend.render_backend.local import LocalRenderBackend
+    from backend.render_backend.protocol import (
+        BatchCompletedEvent,
+        PreviewFrameEvent,
+        StepProgressEvent,
+    )
+
+    monkeypatch.setattr(settings, "device", "cpu")
+    monkeypatch.setattr(
+        "diffusers.utils.export_to_video",
+        lambda frames, out_path, fps=24: (
+            __import__("pathlib").Path(out_path).write_bytes(b"mp4") or out_path
+        ),
+    )
+
+    class _SteppingWanPipe:
+        def __init__(self):
+            self.scheduler = SimpleNamespace(timesteps=[1000, 750, 500, 250])
+
+        def __call__(
+            self,
+            prompt=None,
+            negative_prompt=None,
+            height=480,
+            width=704,
+            num_frames=17,
+            num_inference_steps=4,
+            guidance_scale=5.0,
+            generator=None,
+            callback_on_step_end=None,
+            callback_on_step_end_tensor_inputs=None,
+        ):
+            for idx, ts in enumerate(self.scheduler.timesteps):
+                if callback_on_step_end is not None:
+                    callback_on_step_end(self, idx, ts, {})
+            frames = np.zeros((3, 16, 16, 3), dtype=np.uint8)
+            return SimpleNamespace(frames=[frames])
+
+    loader = MagicMock()
+    loader.load.return_value = _SteppingWanPipe()
+    backend = LocalRenderBackend(loader=loader, images_dir_getter=lambda: tmp_path)
+
+    entry = ModelEntry(
+        key="wan22-step-test",
+        name="Wan 2.2 5B",
+        base="wan22_5b",
+        source="Wan-AI/Wan2.2-TI2V-5B-Diffusers",
+        source_type="hf_repo_id",
+    )
+    item = QueueItem(
+        params=make_params(
+            model_key=entry.key,
+            width=704,
+            height=480,
+            steps=4,
+            cfg=5.0,
+            sampler="euler_flowmatch_dynshift",
+            num_frames=17,
+            fps=24,
+        )
+    )
+
+    events = [ev async for ev in backend.render_batch([item], entry)]
+    step_events = [ev for ev in events if isinstance(ev, StepProgressEvent)]
+    preview_events = [ev for ev in events if isinstance(ev, PreviewFrameEvent)]
+
+    assert preview_events == []
+    assert [(e.step, e.total_steps) for e in step_events] == [
+        (1, 4),
+        (2, 4),
+        (3, 4),
+        (4, 4),
+    ]
+    assert any(isinstance(ev, BatchCompletedEvent) for ev in events)
+
+
+@pytest.mark.asyncio
+async def test_local_backend_emits_step_progress_without_step_callback(
+    tmp_path, monkeypatch
+):
+    """Bases with step_callback=False (e.g. openmoss) emit StepProgressEvent from
+    the scheduler.step wrapper."""
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+    from PIL import Image as PILImage
+
+    from backend.config import settings
+    from backend.domain import ModelEntry
+    from backend.render_backend.local import LocalRenderBackend
+    from backend.render_backend.protocol import BatchCompletedEvent, StepProgressEvent
+
+    monkeypatch.setattr(settings, "device", "cpu")
+
+    class _FakeScheduler:
+        timesteps = [1000, 666, 333]
+        step_index = 0
+        sigmas = [1.0, 0.66, 0.33, 0.0]
+
+        def step(self, model_output, timestep, sample, *args, **kwargs):
+            return SimpleNamespace(prev_sample=sample)
+
+    class _NoCallbackPipe:
+        def __init__(self):
+            self.scheduler = _FakeScheduler()
+
+        def __call__(self, **kwargs):
+            assert "callback_on_step_end" not in kwargs
+            for ts in self.scheduler.timesteps:
+                self.scheduler.step(None, ts, None)
+            return SimpleNamespace(images=[PILImage.new("RGB", (64, 64), "red")])
+
+    loader = MagicMock()
+    loader.load.return_value = _NoCallbackPipe()
+    backend = LocalRenderBackend(loader=loader, images_dir_getter=lambda: tmp_path)
+
+    entry = ModelEntry(
+        key="openmoss-step-test",
+        name="MOSS-Image",
+        base="openmoss",
+        source="OpenMOSS-Team/MOSS-Image-Base",
+        source_type="hf_repo_id",
+    )
+    item = QueueItem(
+        params=make_params(
+            model_key=entry.key,
+            width=512,
+            height=512,
+            steps=3,
+            cfg=3.0,
+            sampler="euler_flowmatch_dynshift",
+        )
+    )
+
+    events = [ev async for ev in backend.render_batch([item], entry)]
+    step_events = [ev for ev in events if isinstance(ev, StepProgressEvent)]
+    assert [(e.step, e.total_steps) for e in step_events] == [
+        (1, 3),
+        (2, 3),
+        (3, 3),
+    ]
+    assert any(isinstance(ev, BatchCompletedEvent) for ev in events)

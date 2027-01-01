@@ -411,6 +411,19 @@ def create_render_node_app(
                             "item_ids": event.item_ids,
                         })
                     elif isinstance(event, StepProgressEvent):
+                        prog = (
+                            round(min(1.0, max(0.0, event.step / event.total_steps)), 4)
+                            if event.total_steps > 0
+                            else None
+                        )
+                        app.state.current_activity = RenderStatusEvent(
+                            stage="rendering",
+                            model_name=entry.name,
+                            message=f"Rendering step {event.step}/{event.total_steps}…",
+                            progress=prog,
+                            items_done=event.step,
+                            items_total=event.total_steps,
+                        ).to_dict()
                         yield _ndjson_line({
                             "type": "progress",
                             "item_id": event.item_id,

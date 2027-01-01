@@ -161,6 +161,7 @@ class StepProgressEvent:
     step: int
     total_steps: int
     backend_id: str | None = None
+    backend_name: str = ""
 
 
 @dataclass

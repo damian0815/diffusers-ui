@@ -757,11 +757,29 @@ class RemotePoolBackend:
                                     backend_id=cfg.id,
                                 )
                             elif ev_type == "progress":
+                                step = int(ev_data["step"])
+                                total_steps = int(ev_data["total_steps"])
+                                prog = (
+                                    round(min(1.0, max(0.0, step / total_steps)), 4)
+                                    if total_steps > 0
+                                    else None
+                                )
+                                st.activity = RenderStatusEvent(
+                                    stage="rendering",
+                                    message=f"Rendering step {step}/{total_steps}…",
+                                    progress=prog,
+                                    items_done=step,
+                                    items_total=total_steps,
+                                    model_name=model_entry.name,
+                                    backend_id=cfg.id,
+                                    backend_name=cfg.name,
+                                ).to_dict()
                                 yield StepProgressEvent(
                                     item_id=int(ev_data["item_id"]),
-                                    step=int(ev_data["step"]),
-                                    total_steps=int(ev_data["total_steps"]),
+                                    step=step,
+                                    total_steps=total_steps,
                                     backend_id=cfg.id,
+                                    backend_name=cfg.name,
                                 )
                             elif ev_type == "preview":
                                 yield PreviewFrameEvent(

@@ -216,7 +216,7 @@
             <span x-text="queueItems.length > 0 ? `Queue: ${queueItems.length}` : 'Queue: idle'"></span>
             <button class="link-btn" @click="clearQueue()" x-show="queueItems.length > 0">Clear</button>
           </div>
-          <div class="queue-activity-line" x-show="isPrepStatusActive()" x-transition>
+          <div class="queue-activity-line" x-show="isRenderStatusActive()" x-transition>
             <span class="queue-activity-msg"
                   x-text="`${renderStatusIcon(renderStatus)} ${renderStatus?.message || ''}`"></span>
             <span class="queue-activity-eta"
@@ -610,14 +610,14 @@
       </div>
 
       <div id="image-display">
-        <div id="progress-bar" x-show="isGenerating || isPrepStatusActive()" x-transition:leave.duration.400ms>
+        <div id="progress-bar" x-show="isGenerating || isRenderStatusActive()" x-transition:leave.duration.400ms>
           <div id="progress-fill"
                :class="{'indeterminate': activeProgressValue() === 0}"
                :style="activeProgressValue() > 0 ? `width: ${activeProgressValue() * 100}%` : ''">
           </div>
         </div>
 
-        <div id="render-status-banner" x-show="isPrepStatusActive()" x-transition>
+        <div id="render-status-banner" x-show="isRenderStatusActive()" x-transition>
           <div class="rsb-header">
             <span class="rsb-icon" x-text="renderStatusIcon(renderStatus)"></span>
             <span class="rsb-title" x-text="renderStatusHeadline(renderStatus)"></span>

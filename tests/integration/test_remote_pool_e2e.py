@@ -777,3 +777,148 @@ async def test_remote_pool_video_mp4_and_poster_e2e(tmp_path, monkeypatch):
     assert recorded[0]["num_frames"] == 49
     assert recorded[0]["fps"] == 24
 
+
+@pytest.mark.asyncio
+async def test_e2e_remote_step_progress_advances_past_encoding_prompts(
+    tmp_path, monkeypatch
+):
+    """Full stack (PipelineWorker -> RemotePoolBackend -> render_node ->
+    LocalRenderBackend) streams step progress past 'encoding_prompts' even when
+    the model has preview_variant=None (e.g. wan22_5b)."""
+    from pathlib import Path
+    from types import SimpleNamespace
+    import numpy as np
+
+    from backend.config import settings
+    from backend.render_backend.local import LocalRenderBackend
+
+    monkeypatch.setattr(settings, "images_dir", tmp_path / "images")
+    monkeypatch.setattr(settings, "thumbnails_dir", tmp_path / "images" / "thumbs")
+    monkeypatch.setattr(settings, "device", "cpu")
+    monkeypatch.setattr(
+        "diffusers.utils.export_to_video",
+        lambda frames, out_path, fps=24: (
+            Path(out_path).write_bytes(b"\x00\x00\x00\x18ftypmp42") or out_path
+        ),
+    )
+
+    class _SteppingWanPipe:
+        def __init__(self):
+            self.scheduler = SimpleNamespace(timesteps=[1000, 750, 500, 250])
+
+        def __call__(
+            self,
+            prompt=None,
+            negative_prompt=None,
+            height=480,
+            width=704,
+            num_frames=17,
+            num_inference_steps=4,
+            guidance_scale=5.0,
+            generator=None,
+            callback_on_step_end=None,
+            callback_on_step_end_tensor_inputs=None,
+        ):
+            for idx, ts in enumerate(self.scheduler.timesteps):
+                if callback_on_step_end is not None:
+                    callback_on_step_end(self, idx, ts, {})
+            frames = np.zeros((3, 16, 16, 3), dtype=np.uint8)
+            return SimpleNamespace(frames=[frames])
+
+    loader = MagicMock()
+    loader.load.return_value = _SteppingWanPipe()
+    node_backend = LocalRenderBackend(
+        loader=loader, images_dir_getter=lambda: tmp_path / "node_imgs"
+    )
+    node_app = create_render_node_app(
+        token="step-tok",
+        cache_dir=tmp_path / "node_cache",
+        render_backend=node_backend,
+        gpu_probe=_gpu_ok,
+    )
+
+    model_reg = ModelRegistry(tmp_path / "models.json")
+    wan_entry = model_reg.add(
+        ModelEntry(
+            key="wan22_prog",
+            name="Wan 2.2 5B",
+            base="wan22_5b",
+            source="Wan-AI/Wan2.2-TI2V-5B-Diffusers",
+            source_type="hf_repo_id",
+        )
+    )
+
+    pool_reg = RenderBackendRegistry(tmp_path / "backends.json")
+    pool_reg.add(
+        name="california 4080s",
+        url="http://gpu-ca",
+        token="step-tok",
+        enabled=True,
+    )
+
+    render_statuses: list[dict] = []
+    broadcaster = MagicMock()
+    broadcaster.broadcast = AsyncMock()
+
+    async def _capture_event(event_name: str, data: dict):
+        if event_name == "render_status":
+            render_statuses.append(dict(data))
+
+    broadcaster.broadcast_event = AsyncMock(side_effect=_capture_event)
+
+    pool = RemotePoolBackend(
+        pool_reg,
+        broadcaster=broadcaster,
+        client_factory=lambda _cfg: AsyncClient(
+            transport=ASGITransport(app=node_app), base_url=_cfg.url
+        ),
+    )
+    queue = QueueManager()
+    worker = PipelineWorker(
+        queue=queue,
+        registry=model_reg,
+        broadcaster=broadcaster,
+        render_backend=pool,
+    )
+
+    worker_task = asyncio.create_task(worker.run())
+    try:
+        item = await queue.enqueue(
+            QueueItem(
+                params=make_params(
+                    model_key=wan_entry.key,
+                    width=704,
+                    height=480,
+                    steps=4,
+                    cfg=5.0,
+                    sampler="euler_flowmatch_dynshift",
+                    num_frames=17,
+                    fps=24,
+                )
+            )
+        )
+        done = await _wait_for_status(queue, item.item_id, ItemStatus.COMPLETED)
+        assert done.error is None
+    finally:
+        await worker.stop()
+        worker_task.cancel()
+        try:
+            await worker_task
+        except asyncio.CancelledError:
+            pass
+
+    stages = [s.get("stage") for s in render_statuses]
+    assert "encoding_prompts" in stages
+    rendering_events = [s for s in render_statuses if s.get("stage") == "rendering"]
+    assert [(s["items_done"], s["items_total"]) for s in rendering_events] == [
+        (1, 4),
+        (2, 4),
+        (3, 4),
+        (4, 4),
+    ]
+    assert rendering_events[0]["message"] == "Rendering step 1/4…"
+    assert rendering_events[0]["progress"] == pytest.approx(0.25)
+    assert rendering_events[0]["backend_name"] == "california 4080s"
+    assert rendering_events[-1]["progress"] == pytest.approx(1.0)
+    assert render_statuses[-1]["stage"] == "idle"
+
