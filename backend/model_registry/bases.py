@@ -79,6 +79,15 @@ class BaseCapabilities:
     # ``capabilities.negativePrompt``). Defaulted True so the table stays
     # append-only.
     negative_prompt: bool = True
+    # Media modality & video frame constraints (diffusers-ui-dok.1).
+    # Video bases declare media_type="video" plus the legal frame cadence
+    # (num_frames = frame_step * k + frame_offset, e.g. 4k + 1 for Wan) and
+    # default_frames / default_fps.
+    media_type: Literal["image", "video"] = "image"
+    frame_step: int = 4
+    frame_offset: int = 1
+    default_frames: int | None = None
+    default_fps: int | None = None
 
 
 @dataclass(frozen=True)
@@ -201,7 +210,7 @@ class BaseSpec:
     #                             must not squash-resize it either.
     # None = img2img unsupported; must agree with ``capabilities.img2img``
     # (a test asserts the two never disagree).
-    img2img_impl: Literal["native", "precomputed_timesteps", "reference_edit"] | None = None
+    img2img_impl: Literal["native", "precomputed_timesteps", "reference_edit", "first_frame"] | None = None
 
     # ── loader configuration (consumed by loader._load_modern_pipeline /
     #    PipelineLoader.load dispatch) ────────────────────────────────
@@ -222,10 +231,73 @@ class BaseSpec:
     # loader must route around ``from_pretrained`` for (diffusers-ui-r5y). None
     # means no probe at load time at all — no extra network round trip.
     prequant_affine: PrequantAffine | None = None
+    # Memory offload strategy for large pipelines on 16 GB GPUs (diffusers-ui-dok.4):
+    #   "none"       — place the whole pipeline on settings.device at load time.
+    #   "staged_cpu" — keep components offloaded to CPU at load time and stage
+    #                  text_encoder / transformer / vae onto GPU sequentially.
+    offload_strategy: Literal["none", "staged_cpu"] = "none"
+    # Optional allow-list of quantization modes honored by this base's loader
+    # (e.g. ("int8", "fp8_int8") for Wan where bitsandbytes int4 is disallowed).
+    # None means the legacy default ("int8", "int4") when capabilities.quantization is True.
+    allowed_quantizations: tuple[str, ...] | None = None
 
 
 # Ordered newest / most-specific first — see module docstring.
 BASE_SPECS: dict[str, BaseSpec] = {
+    # wan22_5b — Wan 2.2 5B TI2V (diffusers-ui-dok.4). Ordered before wan21 so
+    # specific Wan 2.2 patterns match first. 48-ch AutoencoderKLWan (fp32,
+    # tiled by default) is incompatible with taew21 (preview_variant=None).
+    "wan22_5b": BaseSpec(
+        id="wan22_5b",
+        label="Wan 2.2 5B (TI2V)",
+        badge_label="Wan 2.2 5B",
+        capabilities=BaseCapabilities(
+            resolution_step=32, preview_variant=None, scheduler_swap=False,
+            step_callback=True, compel=False, cfg_rescale=False,
+            fp16_autocast=False, img2img=True, loras=True, merges=False,
+            quantization=True, negative_prompt=True,
+            media_type="video", frame_step=4, frame_offset=1,
+            default_frames=49, default_fps=24,
+        ),
+        class_names=("WanPipeline", "WanImageToVideoPipeline"),
+        name_patterns=("wan2.2-ti2v-5b", "wan22-5b", "wan2.2-5b"),
+        default_steps=40,
+        default_cfg=5.0,
+        sampler_family="flow",
+        img2img_impl="first_frame",
+        loader_kind="modern",
+        dtype={"default": "bfloat16", "vae": "float32"},
+        quantizable_components=("transformer", "text_encoder"),
+        default_vae_tiling=True,
+        offload_strategy="staged_cpu",
+        allowed_quantizations=("int8", "fp8_int8"),
+    ),
+    # wan21 — Wan 2.1 video checkpoints (diffusers-ui-dok.4). 16-ch Wan VAE
+    # supports taew21 tiny previews and 16px spatial alignment; 16 fps default.
+    "wan21": BaseSpec(
+        id="wan21",
+        label="Wan 2.1",
+        badge_label="Wan 2.1",
+        capabilities=BaseCapabilities(
+            resolution_step=16, preview_variant="taew21", scheduler_swap=False,
+            step_callback=True, compel=False, cfg_rescale=False,
+            fp16_autocast=False, img2img=True, loras=True, merges=False,
+            quantization=True, negative_prompt=True,
+            media_type="video", frame_step=4, frame_offset=1,
+            default_frames=49, default_fps=16,
+        ),
+        name_patterns=("wan2.1", "wan21"),
+        default_steps=40,
+        default_cfg=5.0,
+        sampler_family="flow",
+        img2img_impl="first_frame",
+        loader_kind="modern",
+        dtype={"default": "bfloat16", "vae": "float32"},
+        quantizable_components=("transformer", "text_encoder"),
+        default_vae_tiling=True,
+        offload_strategy="staged_cpu",
+        allowed_quantizations=("int8", "fp8_int8"),
+    ),
     # flux2_klein — FLUX.2 [klein] (diffusers-ui-2xi.1). ``Flux2KleinPipeline``
     # ships native in diffusers 0.43, so this is another pure-declaration row
     # like zimage: bf16 DiT + Qwen3 text encoder, the FLUX.2 VAE (f8, 32-ch,
@@ -589,6 +661,25 @@ def cfg_conflict_error(
     )
 
 
+def video_frames_conflict_error(base: str, num_frames: int) -> str | None:
+    """Return a human-readable error when ``num_frames`` violates ``base``'s
+    video frame cadence ``frame_step * k + frame_offset`` (e.g. 4k+1 for Wan).
+
+    ``None`` means the value is legal (or ``base`` is not a video base).
+    """
+    spec = spec_for(base)
+    caps = spec.capabilities
+    if caps.media_type != "video":
+        return None
+    if num_frames < caps.frame_offset or (num_frames - caps.frame_offset) % caps.frame_step != 0:
+        return (
+            f"num_frames={num_frames} is invalid for video base {base!r}: "
+            f"must satisfy {caps.frame_step}*k + {caps.frame_offset} "
+            f"(e.g. 17, 33, 49, 65, 81, 121)."
+        )
+    return None
+
+
 def spec_to_public_dict(spec: BaseSpec) -> dict:
     """JSON-safe projection of a spec for ``GET /api/v2/models/bases``.
 
@@ -615,6 +706,11 @@ def spec_to_public_dict(spec: BaseSpec) -> dict:
         # Generate panel selects and enqueue_batch fills in) — see
         # EPSILON_SAMPLERS / FLOW_MATCH_SAMPLERS.
         "allowed_samplers": list(samplers_for_base(spec.id)),
+        "allowed_quantizations": (
+            list(spec.allowed_quantizations)
+            if spec.allowed_quantizations is not None
+            else (["int8", "int4"] if caps.quantization else [])
+        ),
         "capabilities": {
             "resolutionStep": caps.resolution_step,
             "preview": caps.preview_variant,
@@ -633,5 +729,10 @@ def spec_to_public_dict(spec: BaseSpec) -> dict:
             "quantization": caps.quantization,
             "trainedNull": caps.trained_null,
             "nag": caps.nag,
+            "mediaType": caps.media_type,
+            "frameStep": caps.frame_step,
+            "frameOffset": caps.frame_offset,
+            "defaultFrames": caps.default_frames,
+            "defaultFps": caps.default_fps,
         },
     }

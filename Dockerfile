@@ -44,6 +44,9 @@ COPY frontend ./frontend
 COPY taesd ./taesd
 RUN uv sync --no-dev --no-editable
 
+# Background start script for Vast.ai "Interactive shell server, SSH" On-start script.
+COPY --chmod=755 docker/start-render-node.sh /root/start-render-node.sh
+
 WORKDIR /workspace/diffusers-ui
 
 RUN mkdir -p \

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+from pathlib import Path
 import shutil
 import uuid
 
@@ -150,6 +151,9 @@ class GalleryService:
         nag_alpha: float | None = None,
         width: int | None = None,
         height: int | None = None,
+        media_type: str = "image",
+        num_frames: int | None = None,
+        fps: int | None = None,
     ) -> ImageRecord:
         """Persist a generated image record in the given gallery.
 
@@ -202,6 +206,9 @@ class GalleryService:
             crop_height=p.crop_height,
             lora_keys=json.dumps(p.lora_keys) if p.lora_keys else None,
             lora_strengths=json.dumps(p.lora_strengths) if p.lora_strengths else None,
+            media_type=media_type or "image",
+            num_frames=num_frames if num_frames is not None else p.num_frames,
+            fps=fps if fps is not None else p.fps,
         )
 
         # Copy source image into dedicated img2img board for survival
@@ -581,10 +588,17 @@ class GalleryService:
         return board_id
 
     def _delete_image_files(self, image_name: str) -> None:
-        for path in [
-            (settings.images_dir / image_name).resolve(),
-            (settings.thumbnails_dir / image_name).resolve()
-        ]:
+        name_path = Path(image_name)
+        paths = [(settings.images_dir / image_name).resolve()]
+        if name_path.suffix.lower() == ".mp4":
+            for ext in (".jpg", ".png"):
+                thumb = (settings.thumbnails_dir / f"{name_path.stem}{ext}").resolve()
+                if thumb.exists():
+                    paths.append(thumb)
+        else:
+            paths.append((settings.thumbnails_dir / image_name).resolve())
+
+        for path in paths:
             if not path.exists():
                 logger.warning("File not found, skipping deletion: %s", path)
                 continue

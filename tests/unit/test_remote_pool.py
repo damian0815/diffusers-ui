@@ -15,7 +15,7 @@ from backend.render_backend.protocol import (
     BackendUnavailableEvent,
     BatchCompletedEvent,
     BatchProcessingEvent,
-    CompletedImage,
+    CompletedGeneration,
     LifecycleConfig,
     ModelLoadingEvent,
     PreviewFrameEvent,
@@ -86,7 +86,7 @@ class _FastNodeBackend:
         )
         yield BatchCompletedEvent(
             images=[
-                CompletedImage(
+                CompletedGeneration(
                     item_id=i.item_id,
                     pil_image=PILImage.new("RGB", (32, 32), self.color),
                     width=32,

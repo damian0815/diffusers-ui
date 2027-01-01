@@ -14,8 +14,8 @@ from PIL import Image as PILImage
 # ---------------------------------------------------------------------------
 
 def make_params(**overrides):
-    """Build a valid ImageGenerationParams with sensible defaults."""
-    from backend.domain import ImageGenerationParams
+    """Build a valid GenerationParams with sensible defaults."""
+    from backend.domain import GenerationParams
     defaults = dict(
         prompt="test prompt",
         negative_prompt="",
@@ -28,7 +28,7 @@ def make_params(**overrides):
         sampler="euler_a",
         model_key="test_model",
     )
-    return ImageGenerationParams(**{**defaults, **overrides})
+    return GenerationParams(**{**defaults, **overrides})
 
 
 def make_fake_sana_dir(root: Path, name: str, keys: list[str], dtype=None) -> Path:

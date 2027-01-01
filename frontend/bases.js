@@ -17,6 +17,8 @@ const DEFAULT_SD_CAPS = {
   // false only on bases whose __call__ has no negative_prompt kwarg
   // (flux2_klein, diffusers-ui-2xi.3) — the box would be an inert control.
   negativePrompt: true,
+  mediaType: 'image', frameStep: 4, frameOffset: 1,
+  defaultFrames: null, defaultFps: null,
 };
 
 // Same shape as one spec_to_public_dict() row from /api/v2/models/bases,
@@ -35,7 +37,8 @@ const FALLBACK_BASE_SPECS = [
                     // buffer, so the Generate panel offers the null switch
                     // (diffusers-ui-gs7).
                     trainedNull: true, img2imgImpl: 'precomputed_timesteps',
-                    negativePrompt: true } },
+                    negativePrompt: true, mediaType: 'image', frameStep: 4,
+                    frameOffset: 1, defaultFrames: null, defaultFps: null } },
   { id: 'sdxl', label: 'SDXL', badge_label: 'sdxl', name_patterns: ['xl', 'sdxl'],
     capabilities: { ...DEFAULT_SD_CAPS, preview: 'sdxl' } },
   { id: 'sd-2', label: 'SD 2.x', badge_label: 'sd-2',
@@ -198,6 +201,48 @@ function defaultSamplerForBase(base) {
   return samplersForBase(base)?.[0] ?? null;
 }
 
+const _QUANT_LABELS = {
+  fp8_int8: 'FP8 transformer + INT8 text encoder (TorchAO)',
+  int8: 'INT8 (8-bit)',
+  int4: 'INT4 (4-bit)',
+};
+
+// Allowed quantization options for *base* as [{ value, label }], always
+// starting with None (''). Driven by BaseSpec.allowed_quantizations from
+// GET /api/v2/models/bases (diffusers-ui-dok.2).
+function quantizationOptionsForBase(base) {
+  const spec = baseSpec(base);
+  const caps = baseCapabilities(base);
+  if (!caps.quantization) return [{ value: '', label: 'None' }];
+  const allowed = Array.isArray(spec?.allowed_quantizations)
+    ? spec.allowed_quantizations
+    : ['int8', 'int4'];
+  return [
+    { value: '', label: 'None' },
+    ...allowed.map(q => ({ value: q, label: _QUANT_LABELS[q] || q.toUpperCase() })),
+  ];
+}
+
+// Clamp and snap a requested frame count to the base's legal cadence
+// `frameStep * k + frameOffset` (e.g. 4k + 1 for Wan).
+function snapVideoFrames(n, caps = null) {
+  const step = Math.max(1, Number(caps?.frameStep) || 4);
+  const offset = Math.max(1, Number(caps?.frameOffset) || 1);
+  const fallback = Number(caps?.defaultFrames) || 49;
+  const parsed = Number(n);
+  if (!Number.isFinite(parsed) || parsed < offset) return offset;
+  const k = Math.max(0, Math.round((parsed - offset) / step));
+  return k * step + offset;
+}
+
+// Format video duration string from numFrames and fps, e.g. '2.0s'.
+function formatVideoDuration(numFrames, fps) {
+  const f = Number(numFrames);
+  const r = Number(fps);
+  if (!Number.isFinite(f) || !Number.isFinite(r) || f < 1 || r <= 0) return '';
+  return `${(Math.max(0, f - 1) / r).toFixed(1)}s`;
+}
+
 setBaseSpecs(null);
 
 // Mirror app.js's `window.app = app` pattern: as a classic <script> these are
@@ -216,4 +261,7 @@ window.cfgLockedValueFor = cfgLockedValueFor;
 window.cfgLockLabelFor = cfgLockLabelFor;
 window.samplersForBase = samplersForBase;
 window.defaultSamplerForBase = defaultSamplerForBase;
+window.quantizationOptionsForBase = quantizationOptionsForBase;
+window.snapVideoFrames = snapVideoFrames;
+window.formatVideoDuration = formatVideoDuration;
 window.FALLBACK_FLOW_MATCH_SAMPLERS = FALLBACK_FLOW_MATCH_SAMPLERS;

@@ -342,8 +342,15 @@ def _detect_base(pipeline_dir: Path) -> str:
 
     # Explicit pipeline class name first — Krea 2 / MOSS-Image both carry a
     # "transformer" component and the sana heuristic below would misdetect them.
+    # WanPipeline / WanImageToVideoPipeline are shared between Wan 2.2 5B and
+    # Wan 2.1: disambiguate via directory name patterns if it names wan2.1/wan21.
     class_base = _CLASS_NAME_BASES.get(index.get("_class_name"))
     if class_base:
+        if class_base == "wan22_5b":
+            dir_lower = pipeline_dir.name.lower()
+            wan21 = BASE_SPECS.get("wan21")
+            if wan21 and any(pat in dir_lower for pat in wan21.name_patterns):
+                return "wan21"
         return class_base
 
     # SANA pipelines use a transformer instead of a UNet

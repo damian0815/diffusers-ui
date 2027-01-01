@@ -133,6 +133,13 @@ def _apply_inline_migrations(conn) -> None:
             conn.execute(text("ALTER TABLE images ADD COLUMN nag_tau FLOAT"))
         if "nag_alpha" not in existing:
             conn.execute(text("ALTER TABLE images ADD COLUMN nag_alpha FLOAT"))
+        # Video generation metadata (diffusers-ui-dok.1)
+        if "media_type" not in existing:
+            conn.execute(text("ALTER TABLE images ADD COLUMN media_type VARCHAR DEFAULT 'image'"))
+        if "num_frames" not in existing:
+            conn.execute(text("ALTER TABLE images ADD COLUMN num_frames INTEGER"))
+        if "fps" not in existing:
+            conn.execute(text("ALTER TABLE images ADD COLUMN fps INTEGER"))
     if "galleries" in tables:
         existing = _column_names(conn, "galleries")
         # Implicit "last viewed" bookmark pointer per board
@@ -162,6 +169,11 @@ def _apply_inline_migrations(conn) -> None:
             conn.execute(text("ALTER TABLE queue_items ADD COLUMN nag_tau FLOAT NOT NULL DEFAULT 2.5"))
         if "nag_alpha" not in existing:
             conn.execute(text("ALTER TABLE queue_items ADD COLUMN nag_alpha FLOAT NOT NULL DEFAULT 0.25"))
+        # Video generation parameters (diffusers-ui-dok.1)
+        if "num_frames" not in existing:
+            conn.execute(text("ALTER TABLE queue_items ADD COLUMN num_frames INTEGER"))
+        if "fps" not in existing:
+            conn.execute(text("ALTER TABLE queue_items ADD COLUMN fps INTEGER"))
 
 
 async def _init_engine(target_engine) -> None:

@@ -3,13 +3,16 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import logging
+import tempfile
 import threading
 import time
 import types
 from pathlib import Path
 from typing import TYPE_CHECKING, AsyncIterator
 
+import numpy as np
 from PIL import Image as PILImage
 import diffusers
 from diffusers import SanaPAGPipeline
@@ -50,7 +53,7 @@ from backend.render_backend.protocol import (
     BatchFailedEvent,
     BatchOomEvent,
     BatchProcessingEvent,
-    CompletedImage,
+    CompletedGeneration,
     ModelLoadingEvent,
     PreviewFrameEvent,
     RenderEvent,
@@ -166,6 +169,130 @@ def _clear_cuda_cache() -> None:
         pass
 
 
+def _filter_call_kwargs(pipe, call_kwargs: dict) -> dict:
+    """Filter *call_kwargs* to parameters accepted by ``pipe.__call__``.
+
+    If ``pipe.__call__`` accepts ``**kwargs``, returns *call_kwargs* unchanged.
+    Prevents TypeError on video pipelines (e.g. ``WanPipeline``) that do not
+    accept image-only kwargs.
+    """
+    try:
+        sig = inspect.signature(pipe.__call__)
+    except (TypeError, ValueError):
+        return call_kwargs
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
+        return call_kwargs
+    allowed = set(sig.parameters.keys())
+    return {k: v for k, v in call_kwargs.items() if k in allowed}
+
+
+def _build_zero_copy_wan_i2v(pipeline):
+    """Construct a ``WanImageToVideoPipeline`` sharing *pipeline*'s loaded weights.
+
+    Preserves ``expand_timesteps`` from ``pipeline.config`` so Wan 2.2 5B TI2V
+    runs first-frame I2V with zero weight reload (diffusers-ui-dok.5).
+    """
+    if type(pipeline).__name__ == "WanImageToVideoPipeline":
+        return pipeline
+    from diffusers import WanImageToVideoPipeline
+
+    cfg = getattr(pipeline, "config", None)
+    expand_timesteps = bool(getattr(cfg, "expand_timesteps", False))
+    init_kwargs: dict = {
+        "transformer": pipeline.transformer,
+        "text_encoder": pipeline.text_encoder,
+        "tokenizer": pipeline.tokenizer,
+        "vae": pipeline.vae,
+        "scheduler": pipeline.scheduler,
+        "expand_timesteps": expand_timesteps,
+    }
+    for optional_attr in ("transformer_2", "image_encoder", "image_processor"):
+        val = getattr(pipeline, optional_attr, None)
+        if val is not None:
+            init_kwargs[optional_attr] = val
+    i2v_pipe = WanImageToVideoPipeline(**init_kwargs)
+    # Preserve CPU-offload hooks registered on the source pipeline so
+    # ``i2v_pipe.maybe_free_model_hooks()`` offloads components after I2V.
+    src_hooks = getattr(pipeline, "_all_hooks", None)
+    if src_hooks:
+        i2v_pipe._all_hooks = list(src_hooks)
+    return i2v_pipe
+
+
+def _extract_middle_frame_pil(frames) -> PILImage.Image:
+    """Extract the middle frame of a video sequence as an RGB ``PIL.Image``.
+
+    Guards float32/float16 frames in ``[0.0, 1.0]`` by clamping and scaling
+    to ``uint8`` before constructing the PIL image.
+    """
+    mid_frame = frames[len(frames) // 2]
+    if isinstance(mid_frame, PILImage.Image):
+        return mid_frame.convert("RGB")
+    arr = np.asarray(mid_frame)
+    if arr.dtype != np.uint8:
+        arr = (np.clip(arr, 0.0, 1.0) * 255.0).round().astype(np.uint8)
+    return PILImage.fromarray(arr).convert("RGB")
+
+
+def _encode_video_output(frames, fps: int) -> tuple[bytes, PILImage.Image]:
+    """Export video *frames* to MP4 bytes and extract the middle-frame poster."""
+    from diffusers.utils import export_to_video
+
+    poster_pil = _extract_middle_frame_pil(frames)
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp_path = Path(tmpdir) / "output.mp4"
+        export_to_video(frames, str(tmp_path), fps=fps)
+        mp4_bytes = tmp_path.read_bytes()
+    return mp4_bytes, poster_pil
+
+
+def _maybe_enable_staged_cpu_offload(active_pipe) -> None:
+    """Enable component-level CPU offload on CUDA for 16 GB VRAM budgets."""
+    if not settings.device.startswith("cuda"):
+        return
+    if hasattr(active_pipe, "enable_model_cpu_offload"):
+        transformer = getattr(active_pipe, "transformer", None)
+        if getattr(transformer, "_hf_hook", None) is None:
+            active_pipe.enable_model_cpu_offload(device=settings.device)
+    vae = getattr(active_pipe, "vae", None)
+    if vae is not None and hasattr(vae, "enable_tiling"):
+        vae.enable_tiling()
+
+
+def _staged_cpu_post_cleanup(active_pipe) -> None:
+    """Offload staged-CPU components back to CPU and clear CUDA cache.
+
+    Runs in ``finally`` after both normal completion and mid-run cancellation
+    so no component (including the FP8 transformer when aborted mid-denoise)
+    remains stranded on CUDA.
+    """
+    if not settings.device.startswith("cuda"):
+        return
+    if hasattr(active_pipe, "maybe_free_model_hooks"):
+        try:
+            active_pipe.maybe_free_model_hooks()
+        except Exception:
+            pass
+    for attr in ("text_encoder", "transformer", "transformer_2", "vae"):
+        mod = getattr(active_pipe, attr, None)
+        if mod is None:
+            continue
+        hook = getattr(mod, "_hf_hook", None)
+        if hook is not None:
+            offload_fn = getattr(hook, "offload", None)
+            if callable(offload_fn):
+                try:
+                    offload_fn(mod)
+                except Exception:
+                    pass
+        else:
+            try:
+                mod.to("cpu")
+            except Exception:
+                pass
+    _clear_cuda_cache()
+
+
 class LocalRenderBackend:
     """In-process diffusers RenderBackend for local GPU/MPS/CPU execution."""
 
@@ -256,6 +383,12 @@ class LocalRenderBackend:
         self.set_vae_slicing(True)
 
     async def get_max_batch_size(self, pixel_area: int, model_entry=None) -> int:
+        if model_entry is not None:
+            try:
+                if capabilities_for(model_entry.base).media_type == "video":
+                    return 1
+            except KeyError:
+                pass
         return self._mem_advisor.get_max_batch_size(pixel_area)
 
     def request_cancel(self) -> None:
@@ -886,10 +1019,17 @@ class LocalRenderBackend:
                         num_inference_steps=params.steps,
                         generator=generators,
                     )
+                    if caps.media_type == "video":
+                        call_kwargs["num_frames"] = (
+                            params.num_frames
+                            if params.num_frames is not None
+                            else (caps.default_frames or 49)
+                        )
                     if caps.step_callback:
                         call_kwargs["callback_on_step_end"] = on_step
                         call_kwargs["callback_on_step_end_tensor_inputs"] = ["latents"]
 
+                    active_pipe = pipeline
                     _img2img_cleanup = None
                     if params.init_image:
                         init_path = images_dir / params.init_image
@@ -905,7 +1045,7 @@ class LocalRenderBackend:
                         impl = img2img_impl_for(entry.base)
                         if params.crop_width > 0:
                             src_w, src_h = init_pil.size
-                            out_w, out_h = params.width, params.height
+                            out_w, out_h = (w, h) if impl == "first_frame" else (params.width, params.height)
                             rough_w = min(params.crop_width * 1.2, 1.0)
                             rough_h = min(params.crop_height * 1.2, 1.0)
                             rough_l = max(
@@ -934,6 +1074,8 @@ class LocalRenderBackend:
                                 logger.warning(
                                     "reference_edit: passing un-squashed %s", init_pil.size
                                 )
+                            elif impl == "first_frame":
+                                init_pil = init_pil.resize((w, h), PILImage.LANCZOS)
                             else:
                                 init_pil = init_pil.resize(
                                     (params.width, params.height), PILImage.LANCZOS
@@ -974,6 +1116,9 @@ class LocalRenderBackend:
                                 if hasattr(pipeline, "_img2img_timesteps"):
                                     del pipeline._img2img_timesteps
                                 pipeline.scheduler.set_timesteps = _orig_st
+                        elif impl == "first_frame":
+                            active_pipe = _build_zero_copy_wan_i2v(pipeline)
+                            call_kwargs["image"] = init_pil
                         else:
                             refs: list = [init_pil]
                             for extra_name in params.reference_images:
@@ -988,7 +1133,7 @@ class LocalRenderBackend:
                             if impl != "reference_edit":
                                 call_kwargs["strength"] = params.strength
 
-                    if type(pipeline) is SanaPAGPipeline:
+                    if type(active_pipe) is SanaPAGPipeline:
                         call_kwargs["guidance_scale"] = 0
                         call_kwargs["pag_scale"] = params.cfg
                         call_kwargs["pag_adaptive_scale"] = params.cfg_rescale_multiplier
@@ -1000,13 +1145,21 @@ class LocalRenderBackend:
                                 params.cfg_rescale_multiplier
                             )
 
+                    if caps.media_type == "video":
+                        call_kwargs = _filter_call_kwargs(active_pipe, call_kwargs)
+
+                    spec = spec_for(entry.base)
+                    staged_cpu = spec.offload_strategy == "staged_cpu"
+                    if staged_cpu:
+                        _maybe_enable_staged_cpu_offload(active_pipe)
+
                     try:
                         _sched_step_restore = None
                         if (
                             not caps.step_callback
                             or preview_variant in X0_STASH_VARIANTS
                         ):
-                            orig_step = pipeline.scheduler.step
+                            orig_step = active_pipe.scheduler.step
 
                             if not caps.step_callback:
                                 def _wrapped_step(
@@ -1015,7 +1168,7 @@ class LocalRenderBackend:
                                     if self._cancel_event.is_set():
                                         raise GenerationCancelled()
                                     x0 = flow_match_x0_estimate(
-                                        pipeline.scheduler,
+                                        active_pipe.scheduler,
                                         model_output,
                                         timestep,
                                         sample,
@@ -1024,7 +1177,7 @@ class LocalRenderBackend:
                                         model_output, timestep, sample, *a, **kw
                                     )
                                     if x0 is not None:
-                                        pipeline.scheduler._last_pred_original_sample = x0
+                                        active_pipe.scheduler._last_pred_original_sample = x0
                                     step_counter["n"] += 1
                                     if (
                                         preview_variant is not None
@@ -1033,7 +1186,7 @@ class LocalRenderBackend:
                                         == 0
                                     ):
                                         _emit_preview_frames(
-                                            pipeline,
+                                            active_pipe,
                                             step_counter["n"],
                                             x0 if x0 is not None else sample,
                                         )
@@ -1043,7 +1196,7 @@ class LocalRenderBackend:
                                     model_output, timestep, sample, *a, **kw
                                 ):
                                     x0 = flow_match_x0_estimate(
-                                        pipeline.scheduler,
+                                        active_pipe.scheduler,
                                         model_output,
                                         timestep,
                                         sample,
@@ -1052,15 +1205,15 @@ class LocalRenderBackend:
                                         model_output, timestep, sample, *a, **kw
                                     )
                                     if x0 is not None:
-                                        pipeline.scheduler._last_pred_original_sample = x0
+                                        active_pipe.scheduler._last_pred_original_sample = x0
                                     return out
 
-                            pipeline.scheduler.step = _wrapped_step
+                            active_pipe.scheduler.step = _wrapped_step
                             _sched_step_restore = orig_step
 
                         if nag_active:
                             _nag_ctx = nag_context(
-                                pipeline,
+                                active_pipe,
                                 entry.base,
                                 nag_embeds,
                                 scale=params.nag_scale,
@@ -1072,14 +1225,16 @@ class LocalRenderBackend:
 
                         try:
                             with _nag_ctx as _nag_state:
-                                result = pipeline(**call_kwargs)
+                                result = active_pipe(**call_kwargs)
                             nag_ran["value"] = bool(
                                 _nag_state is not None and _nag_state.applied
                             )
                             return result
                         finally:
                             if _sched_step_restore is not None:
-                                pipeline.scheduler.step = _sched_step_restore
+                                active_pipe.scheduler.step = _sched_step_restore
+                            if staged_cpu:
+                                _staged_cpu_post_cleanup(active_pipe)
                     finally:
                         if _img2img_cleanup is not None:
                             _img2img_cleanup()
@@ -1103,18 +1258,48 @@ class LocalRenderBackend:
             pixel_area = params.width * params.height
             self._mem_advisor.record_success(pixel_area, len(batch), peak_bytes)
 
-            completed = [
-                CompletedImage(
-                    item_id=item.item_id,
-                    pil_image=pil_image,
-                    width=pil_image.width,
-                    height=pil_image.height,
-                    effective_null_conditioning=effective_nulls.get(item.item_id),
-                    effective_negative_prompt=effective_negs.get(item.item_id),
-                    nag_ran=nag_ran["value"],
+            if caps.media_type == "video":
+                effective_fps = (
+                    params.fps if params.fps is not None else (caps.default_fps or 24)
                 )
-                for item, pil_image in zip(batch, result.images)
-            ]
+                effective_num_frames = (
+                    params.num_frames
+                    if params.num_frames is not None
+                    else (caps.default_frames or 49)
+                )
+                completed = []
+                for item, seq in zip(batch, result.frames):
+                    mp4_bytes, poster_pil = await asyncio.to_thread(
+                        _encode_video_output, seq, effective_fps
+                    )
+                    completed.append(
+                        CompletedGeneration(
+                            item_id=item.item_id,
+                            media_type="video",
+                            video_bytes=mp4_bytes,
+                            pil_image=poster_pil,
+                            width=poster_pil.width,
+                            height=poster_pil.height,
+                            num_frames=effective_num_frames,
+                            fps=effective_fps,
+                            effective_null_conditioning=effective_nulls.get(item.item_id),
+                            effective_negative_prompt=effective_negs.get(item.item_id),
+                            nag_ran=nag_ran["value"],
+                        )
+                    )
+            else:
+                completed = [
+                    CompletedGeneration(
+                        item_id=item.item_id,
+                        pil_image=pil_image,
+                        width=pil_image.width,
+                        height=pil_image.height,
+                        effective_null_conditioning=effective_nulls.get(item.item_id),
+                        effective_negative_prompt=effective_negs.get(item.item_id),
+                        nag_ran=nag_ran["value"],
+                    )
+                    for item, pil_image in zip(batch, result.images)
+                ]
             yield BatchCompletedEvent(images=completed, elapsed_seconds=elapsed)
 
         except GenerationCancelled:

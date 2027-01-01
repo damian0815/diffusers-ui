@@ -26,7 +26,7 @@ from backend.render_backend.protocol import (
     BatchCancelledEvent,
     BatchCompletedEvent,
     BatchProcessingEvent,
-    CompletedImage,
+    CompletedGeneration,
     ModelLoadingEvent,
     PreviewFrameEvent,
     RenderStatusEvent,
@@ -130,7 +130,7 @@ class _MockNodeBackend:
 
         yield BatchCompletedEvent(
             images=[
-                CompletedImage(
+                CompletedGeneration(
                     item_id=i.item_id,
                     pil_image=PILImage.new("RGB", (64, 64), self.color),
                     width=64,
@@ -648,3 +648,132 @@ async def test_e2e_streams_lora_upload_and_hf_download_status_with_eta(tmp_path,
 
     # Worker status is cleared back to None when idle
     assert worker.current_status is None
+
+
+@pytest.mark.asyncio
+async def test_remote_pool_video_mp4_and_poster_e2e(tmp_path, monkeypatch):
+    """End-to-end NDJSON transfer of a multi-MB MP4 + poster image from render_node to thin client."""
+    from backend.config import settings
+
+    monkeypatch.setattr(settings, "images_dir", tmp_path / "images")
+    monkeypatch.setattr(settings, "thumbnails_dir", tmp_path / "thumbs")
+
+    # 2 MiB synthetic MP4 payload to verify large NDJSON lines stream cleanly
+    fake_mp4 = b"\x00\x00\x00\x18ftypmp42" + (b"\xab\xcd\xef\x01" * (512 * 1024))
+
+    class _VideoNodeBackend(_MockNodeBackend):
+        async def render_batch(self, batch, model_entry):
+            self.render_calls += 1
+            yield ModelLoadingEvent(model_key=model_entry.key, model_name=model_entry.name)
+            yield BatchProcessingEvent(item_ids=[i.item_id for i in batch])
+            yield BatchCompletedEvent(
+                images=[
+                    CompletedGeneration(
+                        item_id=i.item_id,
+                        media_type="video",
+                        video_bytes=fake_mp4,
+                        pil_image=PILImage.new("RGB", (704, 480), "purple"),
+                        width=704,
+                        height=480,
+                        num_frames=i.params.num_frames,
+                        fps=i.params.fps,
+                    )
+                    for i in batch
+                ],
+                elapsed_seconds=2.5,
+            )
+
+    model_reg = ModelRegistry(tmp_path / "models.json")
+    wan_entry = model_reg.add(
+        ModelEntry(
+            key="wan22_test",
+            name="Wan 2.2 5B",
+            base="wan22_5b",
+            source="Wan-AI/Wan2.2-TI2V-5B-Diffusers",
+            source_type="hf_repo_id",
+        )
+    )
+
+    node_backend = _VideoNodeBackend(max_bs=4)
+    node_app = create_render_node_app(
+        token="vid-tok",
+        cache_dir=tmp_path / "node_cache",
+        render_backend=node_backend,
+        gpu_probe=_gpu_ok,
+    )
+
+    pool_reg = RenderBackendRegistry(tmp_path / "backends.json")
+    pool_reg.add(
+        name="GPU-Video",
+        url="http://gpu-vid",
+        token="vid-tok",
+        enabled=True,
+    )
+
+    broadcaster = MagicMock()
+    broadcaster.broadcast = AsyncMock()
+    broadcaster.broadcast_event = AsyncMock()
+
+    pool = RemotePoolBackend(
+        pool_reg,
+        broadcaster=broadcaster,
+        client_factory=lambda _cfg: AsyncClient(
+            transport=ASGITransport(app=node_app), base_url=_cfg.url
+        ),
+    )
+
+    # Video models are capped at batch size 1 even when node reports max_batch_size=4
+    assert await pool.get_max_batch_size(704 * 480, model_entry=wan_entry) == 1
+
+    queue = QueueManager()
+    worker = PipelineWorker(
+        queue=queue,
+        registry=model_reg,
+        broadcaster=broadcaster,
+        render_backend=pool,
+    )
+    recorded: list[dict] = []
+
+    async def fake_record(item, image_name, model_name, **kwargs):
+        recorded.append({"image_name": image_name, **kwargs})
+
+    worker._record_in_gallery = fake_record
+
+    worker_task = asyncio.create_task(worker.run())
+    try:
+        item = await queue.enqueue(
+            QueueItem(
+                params=make_params(
+                    model_key=wan_entry.key,
+                    width=704,
+                    height=480,
+                    steps=10,
+                    cfg=5.0,
+                    sampler="euler_flowmatch_dynshift",
+                    num_frames=49,
+                    fps=24,
+                )
+            )
+        )
+        done = await _wait_for_status(queue, item.item_id, ItemStatus.COMPLETED)
+        assert done.error is None
+        assert done.output_image_name is not None
+        assert done.output_image_name.endswith(".mp4")
+    finally:
+        await worker.stop()
+        worker_task.cancel()
+        try:
+            await worker_task
+        except asyncio.CancelledError:
+            pass
+
+    mp4_path = settings.images_dir / done.output_image_name
+    thumb_path = settings.thumbnails_dir / f"{mp4_path.stem}.jpg"
+    assert mp4_path.is_file()
+    assert mp4_path.read_bytes() == fake_mp4
+    assert thumb_path.is_file()
+    assert len(recorded) == 1
+    assert recorded[0]["media_type"] == "video"
+    assert recorded[0]["num_frames"] == 49
+    assert recorded[0]["fps"] == 24
+

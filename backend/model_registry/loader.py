@@ -122,6 +122,15 @@ class PipelineLoader:
             import torch
             is_cuda = settings.device.startswith("cuda")
 
+            # ── Step 0: offload model-cpu-offload hooks before stripping ─
+            # Pipelines using enable_model_cpu_offload() (e.g. Wan 2.2 5B)
+            # may still have a component resident on CUDA if aborted mid-run.
+            if is_cuda and hasattr(pipeline, "maybe_free_model_hooks"):
+                try:
+                    pipeline.maybe_free_model_hooks()
+                except Exception:
+                    pass
+
             # ── Step 1: strip accelerate device-map hooks ────────────────
             # device_map pipelines (e.g. quantised SANA) register forward
             # hooks on every sub-module that hold strong references.  Removing
@@ -385,8 +394,8 @@ def _resolve_custom_pipeline_arg(entry: ModelEntry, module_name: str) -> str:
     return module_name
 
 
-def _torchao_component_config(component: str):
-    """TorchAO int8wo config for one pipeline component, using the config
+def _torchao_component_config(component: str, *, weight_mode: str = "int8"):
+    """TorchAO weight-only config for one pipeline component, using the config
     class native to that component's library.
 
     transformers' torchao quantizer reads
@@ -395,14 +404,184 @@ def _torchao_component_config(component: str):
     match the component's library (diffusers-ui-mxv.1 F4): ``transformer*``
     components get diffusers' ``TorchAoConfig``, everything else
     (``text_encoder*``) gets transformers'.
+
+    ``weight_mode`` is ``"int8"`` (``Int8WeightOnlyConfig``) or ``"fp8"``
+    (``Float8WeightOnlyConfig``, used for transformer in ``fp8_int8`` mode).
     """
-    from torchao.quantization import Int8WeightOnlyConfig
+    if weight_mode == "fp8":
+        from torchao.quantization import Float8WeightOnlyConfig
+        quant_type = Float8WeightOnlyConfig()
+    else:
+        from torchao.quantization import Int8WeightOnlyConfig
+        quant_type = Int8WeightOnlyConfig()
 
     if component.startswith("transformer"):
         from diffusers import TorchAoConfig
     else:
         from transformers.utils.quantization_config import TorchAoConfig
-    return TorchAoConfig(Int8WeightOnlyConfig())
+    return TorchAoConfig(quant_type)
+
+
+def _safe_cast_component_dtype(mod, dtype) -> None:
+    """Cast *mod* to *dtype* only when it is not already quantized.
+
+    Pre-quantized TorchAO / bitsandbytes modules carry ``hf_quantizer`` and
+    must never be bulk-cast via ``module.to(dtype=...)`` (diffusers-ui-dok.4).
+    """
+    if mod is None or getattr(mod, "hf_quantizer", None) is not None:
+        return
+    mod.to(dtype=dtype)
+
+
+def _read_model_index_expand_timesteps(entry: ModelEntry) -> bool | None:
+    """Read ``expand_timesteps`` from a Wan repo's ``model_index.json``, if set.
+
+    Wan 2.2 5B TI2V sets ``expand_timesteps: true`` in ``model_index.json``;
+    passing it explicitly ensures both ``WanPipeline`` and zero-copy
+    ``WanImageToVideoPipeline`` preserve it (diffusers-ui-dok.4).
+    """
+    import json
+
+    index_path: Path | None = None
+    source = Path(entry.source)
+    if entry.source_type == "local_path" or source.is_dir():
+        candidate = source / "model_index.json"
+        if candidate.is_file():
+            index_path = candidate
+    else:
+        try:
+            from huggingface_hub import hf_hub_download
+            downloaded = hf_hub_download(
+                entry.source,
+                "model_index.json",
+                token=entry.hf_api_key,
+            )
+            index_path = Path(downloaded)
+        except Exception:
+            return None
+
+    if index_path is None:
+        return None
+    try:
+        data = json.loads(index_path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    val = data.get("expand_timesteps")
+    return bool(val) if isinstance(val, bool) else None
+
+
+def _detect_prequantized_components(
+    entry: ModelEntry,
+    components: tuple[str, ...],
+) -> set[str]:
+    """Return the subset of *components* whose ``<comp>/config.json`` already
+    declares a ``quantization_config`` (e.g. pre-quantized TorchAO repos like
+    ``damian0815/Wan2.2-TI2V-5B-torchao-fp8wo-diffusers``).
+
+    Passing a second ``quantization_config`` on top of already-quantized
+    components breaks loading; callers skip or filter those components out.
+    """
+    import json
+
+    prequant: set[str] = set()
+    source = Path(entry.source)
+    is_local = entry.source_type == "local_path" or source.is_dir()
+
+    for comp in components:
+        cfg_path: Path | None = None
+        if is_local:
+            candidate = source / comp / "config.json"
+            if candidate.is_file():
+                cfg_path = candidate
+        else:
+            try:
+                from huggingface_hub import hf_hub_download
+
+                downloaded = hf_hub_download(
+                    entry.source,
+                    f"{comp}/config.json",
+                    token=entry.hf_api_key,
+                )
+                cfg_path = Path(downloaded)
+            except Exception:
+                continue
+
+        if cfg_path is None:
+            continue
+        try:
+            data = json.loads(cfg_path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if isinstance(data, dict) and isinstance(data.get("quantization_config"), dict):
+            prequant.add(comp)
+
+    return prequant
+
+
+def _build_modern_quant_config(
+    quant: str,
+    spec: BaseSpec,
+    entry: ModelEntry,
+    *,
+    components_override: tuple[str, ...] | None = None,
+) -> tuple[object, bool, bool]:
+    """Build ``PipelineQuantizationConfig`` for a modern base.
+
+    Returns ``(quant_config, use_balanced_device_map, allow_low_ram_cuda_map)``.
+    Raises ``PipelineLoadError`` if *quant* is disallowed for *spec* or
+    unsupported on the current device.
+    """
+    _reject_quant_on_non_cuda()
+    target_components = (
+        components_override
+        if components_override is not None
+        else spec.quantizable_components
+    )
+    if not target_components:
+        raise PipelineLoadError(
+            f"Quantization is not supported for base {entry.base!r}"
+        )
+    if spec.allowed_quantizations is not None and quant not in spec.allowed_quantizations:
+        allowed_str = ", ".join(repr(q) for q in spec.allowed_quantizations)
+        raise PipelineLoadError(
+            f"Quantization {quant!r} is not supported for base {entry.base!r}: "
+            f"use {allowed_str} instead (bitsandbytes is not supported for this base)."
+        )
+
+    from diffusers.quantizers import PipelineQuantizationConfig
+
+    if quant in ("int8", "fp8_int8"):
+        try:
+            quant_mapping = {
+                c: _torchao_component_config(
+                    c,
+                    weight_mode=(
+                        "fp8"
+                        if quant == "fp8_int8" and c.startswith("transformer")
+                        else "int8"
+                    ),
+                )
+                for c in target_components
+            }
+            qcfg = PipelineQuantizationConfig(quant_mapping=quant_mapping)
+        except ImportError as exc:
+            raise PipelineLoadError(
+                f"{quant} quantization requires torchao. Install it with: "
+                "uv sync (torchao is a project dependency)."
+            ) from exc
+        return qcfg, False, True
+
+    qcfg = PipelineQuantizationConfig(
+        quant_backend="bitsandbytes_4bit",
+        quant_kwargs={
+            "load_in_4bit": True,
+            "bnb_4bit_quant_type": "nf4",
+            "bnb_4bit_compute_dtype": torch.bfloat16,
+        },
+        # VAE deliberately absent: it must stay unquantized.
+        components_to_quantize=list(target_components),
+    )
+    return qcfg, True, False
 
 
 # Host-RAM floor for the int8 no-device_map path (diffusers-ui-jnh). Loading
@@ -515,70 +694,58 @@ def _load_modern_pipeline(entry: ModelEntry, spec: BaseSpec):
                 spec.id, entry.source,
             )
 
-        quantized = quant in ("int8", "int4")
+        quantized = quant in ("int8", "int4", "fp8_int8")
         # int4 places during load via accelerate hooks (bnb weights cannot be
-        # .to()-moved afterwards); unquantized and int8 land via post-load
-        # pipeline.to() instead — device_map="balanced" sizes components in
-        # unquantized bf16 and would misplace an int8 model on 16 GB cards.
-        # (int8's low-RAM mode, diffusers-ui-jnh, still runs the post-load
-        # .to(): with the device-type map "cuda" it is a no-op safety net.)
+        # .to()-moved afterwards); unquantized and int8/fp8_int8 land via
+        # post-load pipeline.to() unless offload_strategy == "staged_cpu"
+        # (which keeps components offloaded to CPU for 16 GB VRAM budgets).
         placed_during_load = False
         if quantized:
-            _reject_quant_on_non_cuda()
-            if not spec.quantizable_components:
-                raise PipelineLoadError(
-                    f"Quantization is not supported for base {entry.base!r}"
+            prequant = _detect_prequantized_components(
+                entry, spec.quantizable_components
+            )
+            remaining = tuple(
+                c for c in spec.quantizable_components if c not in prequant
+            )
+            if prequant and not remaining:
+                logging.info(
+                    "%s: %s already declares quantization_config on %s — "
+                    "skipping duplicate %r quantization_config",
+                    spec.id, entry.source, sorted(prequant), quant,
                 )
-            from diffusers.quantizers import PipelineQuantizationConfig
-
-            if quant == "int8":
-                # TorchAO weight-only int8 via the GRANULAR form: the global
-                # quant_backend='torchao' form fails diffusers' cross-library
-                # config-signature validation, and string quant types are
-                # rejected by both libraries (diffusers-ui-mxv.1 F1/F2).
-                # Unmapped components (the VAE) resolve to None and stay
-                # unquantized (F3).
-                try:
-                    kwargs["quantization_config"] = PipelineQuantizationConfig(
-                        quant_mapping={
-                            c: _torchao_component_config(c)
-                            for c in spec.quantizable_components
-                        },
+            else:
+                if prequant:
+                    logging.info(
+                        "%s: %s already declares quantization_config on %s — "
+                        "applying %r only to %s",
+                        spec.id, entry.source, sorted(prequant), quant, list(remaining),
                     )
-                except ImportError as exc:
-                    raise PipelineLoadError(
-                        "int8 quantization requires torchao. Install it with: "
-                        "uv sync (torchao is a project dependency)."
-                    ) from exc
-                if _use_low_ram_int8_device_map():
-                    # diffusers-ui-jnh: the host cannot hold the full-bf16
-                    # materialization peak, so dispatch explicitly to CUDA.
-                    # The pipeline-level "cuda" string (a device-type map,
-                    # not "balanced") bypasses the bf16-sizing planner
-                    # entirely: components materialize per-shard on the GPU,
-                    # quantized on the fly. The post-load pipeline.to() below
-                    # stays a near-no-op (safety net for settings.device !=
-                    # "cuda"); _is_pipeline_device_mapped() is False for
-                    # device-type maps, so .to() remains legal.
+                qcfg, use_balanced, allow_low_ram = _build_modern_quant_config(
+                    quant,
+                    spec,
+                    entry,
+                    components_override=remaining if prequant else None,
+                )
+                kwargs["quantization_config"] = qcfg
+                if use_balanced:
+                    kwargs["device_map"] = "balanced"
+                    placed_during_load = True
+                elif (
+                    allow_low_ram
+                    and spec.offload_strategy != "staged_cpu"
+                    and _use_low_ram_int8_device_map()
+                ):
                     kwargs["device_map"] = "cuda"
                     logging.info(
-                        "%s int8: low-host-RAM mode — dispatching components "
+                        "%s %s: low-host-RAM mode — dispatching components "
                         "directly to CUDA via device_map='cuda'",
-                        spec.id,
+                        spec.id, quant,
                     )
-            else:
-                kwargs["quantization_config"] = PipelineQuantizationConfig(
-                    quant_backend="bitsandbytes_4bit",
-                    quant_kwargs={
-                        "load_in_4bit": True,
-                        "bnb_4bit_quant_type": "nf4",
-                        "bnb_4bit_compute_dtype": torch.bfloat16,
-                    },
-                    # VAE deliberately absent: it must stay unquantized.
-                    components_to_quantize=list(spec.quantizable_components),
-                )
-                kwargs["device_map"] = "balanced"
-                placed_during_load = True
+
+        if spec.capabilities.media_type == "video":
+            expand_ts = _read_model_index_expand_timesteps(entry)
+            if expand_ts is not None:
+                kwargs["expand_timesteps"] = expand_ts
 
         pipeline = DiffusionPipeline.from_pretrained(entry.source, **kwargs)
 
@@ -590,7 +757,15 @@ def _load_modern_pipeline(entry: ModelEntry, spec: BaseSpec):
                 pipeline.scheduler.config
             )
 
-        if not placed_during_load:
+        if spec.offload_strategy == "staged_cpu":
+            # 16 GB VRAM budget (diffusers-ui-dok.4): never bulk-move the whole
+            # pipeline onto GPU at load time so text_encoder, transformer, and
+            # fp32 vae are never resident on CUDA simultaneously.
+            logging.info(
+                "%s: offload_strategy='staged_cpu' — keeping components on CPU at load time",
+                spec.id,
+            )
+        elif not placed_during_load:
             pipeline.to(device=settings.device)
         return pipeline
     except PipelineLoadError:

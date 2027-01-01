@@ -171,8 +171,8 @@
            </div>
          </div>
          <div class="img2img-upload" x-show="!sourceImage && genCaps().img2img">
-             <button class="btn-secondary" @click="uploadSourceImage()">
-               📷 Set source image…
+             <button class="btn-secondary" @click="uploadSourceImage()"
+                     x-text="genCaps().img2imgImpl === 'first_frame' ? '🎬 Set first frame…' : '📷 Set source image…'">
              </button>
            </div>
 
@@ -232,7 +232,8 @@
           <div class="field-group prompt-field">
             <label class="field-label">Prompt</label>
             <div class="prompt-input-wrap">
-              <textarea x-model="prompt" rows="4" placeholder="Describe your image…"
+              <textarea x-model="prompt" rows="4"
+                        :placeholder="genCaps().mediaType === 'video' ? 'Describe your video…' : 'Describe your image…'"
                         @input="onPromptInput($event)"
                         @keydown.escape="tiAutocomplete.visible = false"
                         @keydown.up="if(tiAutocomplete.visible) { $event.preventDefault(); tiAutocomplete.index = Math.max(0, tiAutocomplete.index - 1) }"
@@ -300,8 +301,8 @@
               <input type="number" x-model.number="seed" min="-1" max="4294967295">
             </div>
             <button class="icon-btn" title="Randomise" @click="seed = -1">🎲</button>
-            <div class="field batch-count-field" style="flex:0 0 auto" title="Number of images per prompt variant (seed auto-increments)">
-              <label class="field-label">Images</label>
+            <div class="field batch-count-field" style="flex:0 0 auto" :title="genCaps().mediaType === 'video' ? 'Number of videos per prompt variant (seed auto-increments)' : 'Number of images per prompt variant (seed auto-increments)'">
+              <label class="field-label" x-text="genCaps().mediaType === 'video' ? 'Videos' : 'Images'"></label>
               <input type="number" x-model.number="batchCount" min="1" max="100" step="1"
                      style="width:56px;text-align:center" title="Batch count">
             </div>
@@ -366,6 +367,41 @@
                 <path d="M7.5 4.5l1 2.2M4.5 7.5l2.2 1M12.5 15.5l-1-2.2M15.5 12.5l-2.2-1"/>
               </svg>
             </button>
+          </div>
+
+          <!-- Video parameters (diffusers-ui-dok.2): capability-driven, shown only for video bases -->
+          <div class="video-params-section" x-show="genCaps().mediaType === 'video'">
+            <div class="video-preset-row">
+              <span class="field-label" style="margin:0">Presets</span>
+              <button type="button" class="video-preset-btn" @click="setVideoResolutionPreset(1280, 704)">1280×704</button>
+              <button type="button" class="video-preset-btn" @click="setVideoResolutionPreset(832, 480)">832×480</button>
+              <button type="button" class="video-preset-btn" @click="setVideoResolutionPreset(704, 480)">704×480</button>
+            </div>
+            <div class="row" style="align-items:flex-end">
+              <div class="field">
+                <label class="field-label">Frames <small>(4k+1)</small></label>
+                <input type="number" x-model.number="numFrames"
+                       :step="genCaps().frameStep || 4"
+                       :min="genCaps().frameOffset || 1"
+                       @keydown.up.prevent="stepNumFrames(1)"
+                       @keydown.down.prevent="stepNumFrames(-1)"
+                       @change="snapNumFrames()"
+                       @blur="snapNumFrames()">
+              </div>
+              <div class="field">
+                <label class="field-label">FPS</label>
+                <input type="number" x-model.number="fps" min="1" max="60" step="1">
+              </div>
+              <span class="video-duration-pill" x-text="videoDurationLabel()" title="Video duration"></span>
+            </div>
+            <div class="video-preset-row">
+              <template x-for="n in [17, 33, 49, 65, 81, 121]" :key="n">
+                <button type="button" class="video-preset-btn"
+                        :class="{active: Number(numFrames) === n}"
+                        @click="numFrames = n; snapNumFrames()"
+                        x-text="`${n}f`"></button>
+              </template>
+            </div>
           </div>
 
           <div class="row">
@@ -678,6 +714,22 @@
               </span>
             </div>
           </div>
+          <div class="info-row" x-show="selectedImageMeta?.media_type === 'video'">
+            <button class="info-adopt-btn" @click="adoptField('frames')" title="Use frames">↩</button>
+            <div class="info-field">
+              <span class="info-label">Frames</span>
+              <span class="info-value"
+                    x-text="selectedImageMeta?.num_frames ? `${selectedImageMeta.num_frames}${selectedImageMeta.fps ? ' (' + formatVideoDuration(selectedImageMeta.num_frames, selectedImageMeta.fps) + ')' : ''}` : '—'">
+              </span>
+            </div>
+          </div>
+          <div class="info-row" x-show="selectedImageMeta?.media_type === 'video'">
+            <button class="info-adopt-btn" @click="adoptField('fps')" title="Use FPS">↩</button>
+            <div class="info-field">
+              <span class="info-label">FPS</span>
+              <span class="info-value" x-text="selectedImageMeta?.fps ?? '—'"></span>
+            </div>
+          </div>
           <div class="info-row">
             <button class="info-adopt-btn" @click="adoptField('steps')" title="Use steps">↩</button>
             <div class="info-field">
@@ -749,7 +801,15 @@
 
         </div><!-- /info-overlay -->
 
-        <img x-show="displaySrc" :src="displaySrc" id="main-image"
+        <video x-ref="mainVideo"
+               x-show="displaySrc && isVideoDisplayActive()"
+               :src="isVideoDisplayActive() ? displaySrc : ''"
+               id="main-video"
+               controls autoplay loop muted playsinline></video>
+
+        <img x-show="displaySrc && !isVideoDisplayActive()"
+             :src="!isVideoDisplayActive() ? displaySrc : ''"
+             id="main-image"
              :class="{'is-loading': imageLoading}" alt="">
 
         <div id="no-image-placeholder" x-show="!displaySrc">
@@ -1000,6 +1060,8 @@
                    :class="{selected: selectedImageNames.includes(img.image_name), 'is-dragging': _dragSrcIdx === idx}"
                    @click="handleThumbClick($event, img.image_name, idx)"
                    @contextmenu.prevent="openContextMenu($event, img.image_name, idx)"
+                   @mouseenter="onThumbMouseEnter(img)"
+                   @mouseleave="onThumbMouseLeave(img, $el)"
                    draggable="true"
                    @dragstart="onDragStart(idx, $event)"
                    @dragover.prevent="onDragOver(idx, $event)"
@@ -1008,6 +1070,12 @@
                 <img :data-src="`/api/v1/images/i/${img.image_name}/thumbnail`"
                      :alt="img.prompt"
                      x-init="observeThumb($el)">
+                <template x-if="isVideoItem(img) && hoveredVideoName === img.image_name">
+                  <video class="thumb-hover-video"
+                         :src="`/api/v1/images/i/${img.image_name}/full`"
+                         autoplay loop muted playsinline preload="none"></video>
+                </template>
+                <span class="video-badge" x-show="isVideoItem(img)" x-text="videoBadgeText(img)"></span>
                 <span x-show="img.starred" class="star-badge">⭐</span>
                 <span class="bookmark-badge" x-show="img.bookmarked">🔖</span>
                 <span class="thumb-model-badge" x-show="mode === 'compare'"
@@ -1050,12 +1118,12 @@
         <button class="ctx-item" @click="openMoveModal()">Move to gallery…</button>
         <button class="ctx-item" @click="toggleBookmarkSelected()"
                 x-text="selectedAllBookmarked() ? 'Remove bookmark' : 'Bookmark'"></button>
-        <button class="ctx-item" @click="useAsImg2imgSource()">
+        <button class="ctx-item" x-show="!selectedFirstIsVideo()" @click="useAsImg2imgSource()">
           Use as img2img input
         </button>
         <!-- diffusers-ui-2xi.5: app() rejects this on non-reference_edit
-             models with a clear error, so the item stays visible. -->
-        <button class="ctx-item" @click="addAsReferenceImage()">
+             models with a clear error, so the item stays visible for images. -->
+        <button class="ctx-item" x-show="!selectedFirstIsVideo()" @click="addAsReferenceImage()">
           Add as reference image
         </button>
         <button class="ctx-item" @click="openRegenerateModal()">Regenerate with different model…</button>
@@ -1492,7 +1560,7 @@
                       x-text="`Cooldown ${Math.ceil(b.cooldown_remaining_s)}s`"></span>
                 <span class="stat-pill vram"
                       x-show="b.gpu && b.gpu.total_vram_bytes > 0"
-                      x-text="`${b.gpu.gpu_name || 'GPU'}: ${(b.gpu.free_vram_bytes / 1e9).toFixed(1)} / ${(b.gpu.total_vram_bytes / 1e9).toFixed(1)} GB free`"></span>
+                      x-text="formatBackendGpu(b.gpu)"></span>
                 <span class="stat-pill"
                       x-show="b.loaded_model_key"
                       x-text="`Loaded: ${models.find(m => m.key === b.loaded_model_key)?.name || b.loaded_model_key}`"></span>
@@ -1643,6 +1711,41 @@
           </div>
 
           <div class="section-divider"></div>
+
+          <!-- Video parameters (diffusers-ui-dok.2): capability-driven, shown only for video bases -->
+          <div class="video-params-section" x-show="genCaps().mediaType === 'video'">
+            <div class="video-preset-row">
+              <span class="field-label" style="margin:0">Presets</span>
+              <button type="button" class="video-preset-btn" @click="setVideoResolutionPreset(1280, 704)">1280×704</button>
+              <button type="button" class="video-preset-btn" @click="setVideoResolutionPreset(832, 480)">832×480</button>
+              <button type="button" class="video-preset-btn" @click="setVideoResolutionPreset(704, 480)">704×480</button>
+            </div>
+            <div class="row" style="align-items:flex-end">
+              <div class="field">
+                <label class="field-label">Frames <small>(4k+1)</small></label>
+                <input type="number" x-model.number="numFrames"
+                       :step="genCaps().frameStep || 4"
+                       :min="genCaps().frameOffset || 1"
+                       @keydown.up.prevent="stepNumFrames(1)"
+                       @keydown.down.prevent="stepNumFrames(-1)"
+                       @change="snapNumFrames()"
+                       @blur="snapNumFrames()">
+              </div>
+              <div class="field">
+                <label class="field-label">FPS</label>
+                <input type="number" x-model.number="fps" min="1" max="60" step="1">
+              </div>
+              <span class="video-duration-pill" x-text="videoDurationLabel()" title="Video duration"></span>
+            </div>
+            <div class="video-preset-row">
+              <template x-for="n in [17, 33, 49, 65, 81, 121]" :key="n">
+                <button type="button" class="video-preset-btn"
+                        :class="{active: Number(numFrames) === n}"
+                        @click="numFrames = n; snapNumFrames()"
+                        x-text="`${n}f`"></button>
+              </template>
+            </div>
+          </div>
 
           <div class="row">
             <div class="field">
@@ -1852,9 +1955,9 @@
             <div class="field" style="flex:1" x-show="baseCapabilities(hfInstall.base).quantization">
               <label class="field-label">Quantization</label>
               <select x-model="hfInstall.quantization" :disabled="hfInstall.pending">
-                <option value="">None</option>
-                <option value="int8">INT8</option>
-                <option value="int4">INT4</option>
+                <template x-for="opt in quantizationOptionsForBase(hfInstall.base)" :key="opt.value">
+                  <option :value="opt.value" x-text="opt.label"></option>
+                </template>
               </select>
             </div>
             <div class="field" style="flex:1;justify-content:flex-end">
@@ -2077,10 +2180,10 @@
                   <select class="quant-select"
                           x-show="!isInstalled(c) && c.kind !== 'lora' && baseCapabilities(c.base).quantization && !c.precision_locked"
                           @change="c.quantization = $event.target.value"
-                          title="Quantization — INT8: TorchAO weight-only (SANA: bitsandbytes). INT4: bitsandbytes NF4. CUDA only.">
-                    <option value="">No quantization</option>
-                    <option value="int8">INT8 (8-bit)</option>
-                    <option value="int4">INT4 (4-bit)</option>
+                          title="Quantization — TorchAO weight-only (INT8 / FP8+INT8) or bitsandbytes NF4 (INT4). CUDA only.">
+                    <template x-for="opt in quantizationOptionsForBase(c.base)" :key="opt.value">
+                      <option :value="opt.value" x-text="opt.value ? opt.label : 'No quantization'"></option>
+                    </template>
                   </select>
                   <span class="quant-chip" x-show="c.precision_locked" x-text="c.precision"></span>
                   <label class="checkbox-label"
@@ -2164,10 +2267,10 @@
                       x-show="baseCapabilities(m.base).quantization && !m.precision_locked"
                       :value="m.quantization || ''"
                       @change="setModelQuantization(m.key, $event.target.value)"
-                      title="Quantization — INT8: TorchAO weight-only (SANA: bitsandbytes). INT4: bitsandbytes NF4. CUDA only.; reload model to apply">
-                <option value="">None</option>
-                <option value="int8">INT8 (8-bit)</option>
-                <option value="int4">INT4 (4-bit)</option>
+                      title="Quantization — TorchAO weight-only (INT8 / FP8+INT8) or bitsandbytes NF4 (INT4). CUDA only; reload model to apply">
+                <template x-for="opt in quantizationOptionsForBase(m.base)" :key="opt.value">
+                  <option :value="opt.value" :selected="(m.quantization || '') === opt.value" x-text="opt.label"></option>
+                </template>
               </select>
               <!-- Already quantized on disk (diffusers-ui-qt8): the value is the
                    model's, not a setting, so it is shown rather than offered. -->

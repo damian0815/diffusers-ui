@@ -21,7 +21,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from backend.config import settings
-from backend.domain import ImageGenerationParams, ModelEntry, QueueItem
+from backend.domain import GenerationParams, ModelEntry, QueueItem
 from backend.render_backend.protocol import (
     BatchCancelledEvent,
     BatchCompletedEvent,
@@ -371,7 +371,7 @@ def create_render_node_app(
         batch: list[QueueItem] = []
         try:
             for item_payload in body.items:
-                params = ImageGenerationParams(**item_payload.params)
+                params = GenerationParams(**item_payload.params)
                 qi = QueueItem(item_id=item_payload.item_id, params=params)
                 batch.append(qi)
         except TypeError as exc:
@@ -434,7 +434,7 @@ def create_render_node_app(
                                 b64 = await asyncio.to_thread(_encode_pil_png, img.pil_image)
                             else:
                                 b64 = ""
-                            images_out.append({
+                            row_out = {
                                 "item_id": img.item_id,
                                 "image_b64": b64,
                                 "width": img.width,
@@ -442,7 +442,15 @@ def create_render_node_app(
                                 "effective_null_conditioning": img.effective_null_conditioning,
                                 "effective_negative_prompt": img.effective_negative_prompt,
                                 "nag_ran": img.nag_ran,
-                            })
+                                "media_type": img.media_type or "image",
+                                "num_frames": img.num_frames,
+                                "fps": img.fps,
+                            }
+                            if img.media_type == "video" and img.video_bytes is not None:
+                                row_out["video_b64"] = base64.b64encode(
+                                    img.video_bytes
+                                ).decode("ascii")
+                            images_out.append(row_out)
                         yield _ndjson_line({
                             "type": "completed",
                             "elapsed_seconds": event.elapsed_seconds,

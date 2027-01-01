@@ -93,7 +93,7 @@ def prompt_encoder_for(base: str) -> str:
 
 def img2img_impl_for(base: str) -> str:
     """How this base runs img2img
-    ("native" | "precomputed_timesteps" | "reference_edit")."""
+    ("native" | "precomputed_timesteps" | "reference_edit" | "first_frame")."""
     capabilities_for(base)
     return _IMG2IMG_IMPLS[base]
 

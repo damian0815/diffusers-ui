@@ -34,7 +34,7 @@ from backend.render_backend.protocol import (
     BatchFailedEvent,
     BatchOomEvent,
     BatchProcessingEvent,
-    CompletedImage,
+    CompletedGeneration,
     LifecycleConfig,
     ManualLifecycle,
     ModelLoadingEvent,
@@ -278,7 +278,7 @@ class RemotePoolBackend:
         backoff_initial_s: float = 2.0,
         backoff_max_s: float = 30.0,
         connect_timeout_s: float = 5.0,
-        read_timeout_s: float = 600.0,
+        read_timeout_s: float = 1800.0,
     ) -> None:
         self._registry = registry
         self._broadcaster = broadcaster
@@ -570,6 +570,14 @@ class RemotePoolBackend:
                 self._reset_backoff()
                 await self._broadcast_pool_status()
                 node_bs = max(1, st.max_batch_size)
+                if model_entry is not None:
+                    try:
+                        from backend.pipeline.capabilities import capabilities_for
+
+                        if capabilities_for(model_entry.base).media_type == "video":
+                            return 1
+                    except KeyError:
+                        pass
                 if self._max_batch_size_override > 0:
                     return min(node_bs, self._max_batch_size_override)
                 return node_bs
@@ -759,9 +767,13 @@ class RemotePoolBackend:
                             elif ev_type == "completed":
                                 terminal_received = True
                                 images = [
-                                    CompletedImage(
+                                    CompletedGeneration(
                                         item_id=int(row["item_id"]),
-                                        image_bytes=base64.b64decode(row["image_b64"]),
+                                        image_bytes=(
+                                            base64.b64decode(row["image_b64"])
+                                            if row.get("image_b64")
+                                            else None
+                                        ),
                                         width=row.get("width"),
                                         height=row.get("height"),
                                         effective_null_conditioning=row.get(
@@ -771,6 +783,14 @@ class RemotePoolBackend:
                                             "effective_negative_prompt"
                                         ),
                                         nag_ran=bool(row.get("nag_ran", False)),
+                                        media_type=row.get("media_type") or "image",
+                                        video_bytes=(
+                                            base64.b64decode(row["video_b64"])
+                                            if row.get("video_b64")
+                                            else None
+                                        ),
+                                        num_frames=row.get("num_frames"),
+                                        fps=row.get("fps"),
                                     )
                                     for row in ev_data.get("images", [])
                                 ]

@@ -1,6 +1,6 @@
 """Unit tests for backend/domain.py"""
 import pytest
-from backend.domain import ImageGenerationParams, QueueItem, ItemStatus, CriticalParams, make_params
+from backend.domain import GenerationParams, QueueItem, ItemStatus, CriticalParams, make_params
 
 
 def test_queue_item_gets_unique_ids():

@@ -7,13 +7,14 @@ from typing import Any, Literal
 from fastapi import APIRouter, Body, HTTPException, Request
 from pydantic import BaseModel, ValidationError
 
-from backend.domain import ImageGenerationParams, ItemStatus, QueueItem
+from backend.domain import GenerationParams, ItemStatus, QueueItem
 from backend.config import settings
 from backend.model_registry.bases import (
     cfg_conflict_error,
     default_sampler_for_base,
     sampler_conflict_error,
     spec_for,
+    video_frames_conflict_error,
 )
 from backend.pipeline.capabilities import img2img_impl_for, unsupported_feature_error
 from backend.pipeline.mem_stats import _current_bytes, _total_bytes
@@ -63,6 +64,9 @@ class BatchParams(BaseModel):
     nag_scale: float = 2.0
     nag_tau: float = 2.5
     nag_alpha: float = 0.25
+    # Video generation parameters (diffusers-ui-dok.1); None = base default for video bases.
+    num_frames: int | None = None
+    fps: int | None = None
     priority: int | None = 1  # queue ordering rank: higher renders/processed earlier; serial breaks ties
 
 
@@ -282,6 +286,36 @@ def _resolve_sampler(requested: str | None, base: str | None) -> str:
     return requested
 
 
+def _resolve_video_params(
+    requested_frames: int | None,
+    requested_fps: int | None,
+    base: str | None,
+) -> tuple[int | None, int | None]:
+    """Validate and default video ``num_frames`` and ``fps`` for *base*.
+
+    For non-video bases (or unregistered models), returns the values unchanged.
+    For video bases, fills omitted values from ``BaseCapabilities`` defaults and
+    raises HTTP 422 if ``num_frames`` violates ``frame_step * k + frame_offset``
+    or if ``fps`` is non-positive.
+    """
+    try:
+        spec = None if base is None else spec_for(base)
+    except KeyError:
+        spec = None
+    if spec is None or spec.capabilities.media_type != "video":
+        return requested_frames, requested_fps
+    caps = spec.capabilities
+    num_frames = requested_frames if requested_frames is not None else caps.default_frames
+    fps = requested_fps if requested_fps is not None else caps.default_fps
+    if num_frames is not None:
+        conflict = video_frames_conflict_error(spec.id, num_frames)
+        if conflict is not None:
+            raise HTTPException(status_code=422, detail=conflict)
+    if fps is not None and fps < 1:
+        raise HTTPException(status_code=422, detail="batch.fps must be >= 1")
+    return num_frames, fps
+
+
 @router.post("/enqueue_batch")
 async def enqueue_batch(queue_id: str, request: Request, body: dict = Body(...)):
     """
@@ -337,6 +371,9 @@ async def enqueue_batch(queue_id: str, request: Request, body: dict = Body(...))
     # board (the "Default" gallery, wired up in main.py's lifespan). An omitted
     # sampler takes the base's default; a sampler the base cannot run is a 422.
     sampler = _resolve_sampler(batch.sampler, model_entry.base if model_entry else None)
+    num_frames, fps = _resolve_video_params(
+        batch.num_frames, batch.fps, model_entry.base if model_entry else None
+    )
 
     # CFG lock (diffusers-ui-zqz): a distilled variant declared cfg_locked in its
     # VariantDefault must run at the baked-in guidance value — the pipeline
@@ -378,7 +415,7 @@ async def enqueue_batch(queue_id: str, request: Request, body: dict = Body(...))
 
     for i in range(count):
         seed = (base_seed + i) if base_seed is not None else random.randint(0, 2**32 - 1)
-        params = ImageGenerationParams(
+        params = GenerationParams(
             prompt=batch.prompt,
             negative_prompt=batch.negative_prompt,
             seed=seed,
@@ -406,6 +443,8 @@ async def enqueue_batch(queue_id: str, request: Request, body: dict = Body(...))
             nag_scale=batch.nag_scale,
             nag_tau=batch.nag_tau,
             nag_alpha=batch.nag_alpha,
+            num_frames=num_frames,
+            fps=fps,
         )
         _priority = batch.priority if batch.priority is not None else 1
         item = QueueItem(params=params, priority_value=_priority)
@@ -724,6 +763,8 @@ def _queue_item_to_image_dict(item: QueueItem, model_name: str | None) -> dict:
         "nag_scale": p.nag_scale,
         "nag_tau": p.nag_tau,
         "nag_alpha": p.nag_alpha,
+        "num_frames": p.num_frames,
+        "fps": p.fps,
         "model_key": p.model_key,
         "model_name": model_name,
         "board_id": p.board_id,

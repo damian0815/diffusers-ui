@@ -71,7 +71,7 @@ def test_sana_policy_error_precedes_component_load(monkeypatch, quant):
 # ── 2. the shared value set ─────────────────────────────────────────────────
 
 def test_valid_quantizations_membership():
-    assert VALID_QUANTIZATIONS == {None, "int8", "int4"}
+    assert VALID_QUANTIZATIONS == {None, "int8", "int4", "fp8_int8"}
 
 
 # ── 3. SANA int8 stays bitsandbytes (diffusers-ui-mxv.1) ────────────────────

@@ -40,6 +40,9 @@ class PersistedQueueItem(Base):
     nag_scale = Column(Float, nullable=False, default=3.0)
     nag_tau = Column(Float, nullable=False, default=2.5)
     nag_alpha = Column(Float, nullable=False, default=0.25)
+    # Video generation parameters (diffusers-ui-dok.1) — nullable for image jobs.
+    num_frames = Column(Integer, nullable=True)
+    fps = Column(Integer, nullable=True)
 
     output_image_name = Column(String, nullable=True)
     error = Column(String, nullable=True)

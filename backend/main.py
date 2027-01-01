@@ -291,7 +291,7 @@ async def _cleanup_broken_images():
         all_known_images = {row[0] for row in result.all()}
 
         num_removed = 0
-        known_suffixes = {".png", ".jpg", ".jpeg"}
+        known_suffixes = {".png", ".jpg", ".jpeg", ".mp4"}
         for image_path in sorted(settings.images_dir.iterdir()):
             if not image_path.is_file() or image_path.suffix.lower() not in known_suffixes:
                 continue
@@ -299,8 +299,15 @@ async def _cleanup_broken_images():
                 logger.warning(f"Removing broken image file: {image_path}")
                 try:
                     image_path.unlink()
-                    thumbnail_path = settings.thumbnails_dir / image_path.name
-                    thumbnail_path.unlink()
+                    if image_path.suffix.lower() == ".mp4":
+                        for ext in (".jpg", ".png"):
+                            thumb_path = settings.thumbnails_dir / f"{image_path.stem}{ext}"
+                            if thumb_path.exists():
+                                thumb_path.unlink()
+                    else:
+                        thumbnail_path = settings.thumbnails_dir / image_path.name
+                        if thumbnail_path.exists():
+                            thumbnail_path.unlink()
                     num_removed += 1
                 except Exception as e:
                     logger.warning(f"Failed to remove broken image file {image_path}: {e}")

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Callable, Sequence, Union
 
-from backend.domain import ImageGenerationParams, QueueItem, CriticalParams
+from backend.domain import GenerationParams, QueueItem, CriticalParams
 
 
 def normalize_lora_pairs(
@@ -23,7 +23,7 @@ def normalize_lora_pairs(
     return tuple(sorted(seen.items()))
 
 
-def nag_requested(params: ImageGenerationParams) -> bool:
+def nag_requested(params: GenerationParams) -> bool:
     """The params half of NAG activation (diffusers-ui-cx3), without the
     capability check: a CFG-free run that asks for real negative guidance.
     The base must additionally declare ``capabilities.nag`` for it to actually
@@ -36,7 +36,7 @@ def nag_requested(params: ImageGenerationParams) -> bool:
     )
 
 
-def get_critical_params(params: ImageGenerationParams) -> CriticalParams:
+def get_critical_params(params: GenerationParams) -> CriticalParams:
     """
     Extract the params that must match for two items to be batched together.
     Items with different critical params require separate pipeline calls.
@@ -74,6 +74,8 @@ def get_critical_params(params: ImageGenerationParams) -> CriticalParams:
         nag_scale=params.nag_scale if active else 1.0,
         nag_tau=params.nag_tau if active else 2.5,
         nag_alpha=params.nag_alpha if active else 0.25,
+        num_frames=params.num_frames,
+        fps=params.fps,
     )
 
 

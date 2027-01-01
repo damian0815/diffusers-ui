@@ -8,7 +8,7 @@ from typing import Callable
 
 from sqlalchemy import delete as sql_delete, select, update as sql_update
 
-from backend.domain import ImageGenerationParams, ItemStatus, QueueItem
+from backend.domain import GenerationParams, ItemStatus, QueueItem
 from backend.queue.models import PersistedQueueItem
 
 logger = logging.getLogger(__name__)
@@ -51,6 +51,8 @@ class QueueStore:
                     nag_scale=item.params.nag_scale,
                     nag_tau=item.params.nag_tau,
                     nag_alpha=item.params.nag_alpha,
+                    num_frames=item.params.num_frames,
+                    fps=item.params.fps,
                     output_image_name=item.output_image_name,
                     error=item.error,
                     priority_value=item.priority_value,
@@ -103,7 +105,7 @@ class QueueStore:
 
 def _row_to_domain(row: PersistedQueueItem) -> QueueItem:
     """Reconstruct a QueueItem from a DB row without triggering _next_id()."""
-    params = ImageGenerationParams(
+    params = GenerationParams(
         prompt=row.prompt,
         negative_prompt=row.negative_prompt,
         seed=row.seed,
@@ -124,6 +126,8 @@ def _row_to_domain(row: PersistedQueueItem) -> QueueItem:
         nag_alpha=row.nag_alpha if row.nag_alpha is not None else 0.25,
         lora_keys=json.loads(row.lora_keys) if row.lora_keys else [],
         lora_strengths=json.loads(row.lora_strengths) if row.lora_strengths else [],
+        num_frames=getattr(row, "num_frames", None),
+        fps=getattr(row, "fps", None),
     )
     # Pass item_id explicitly so default_factory (_next_id) is NOT called.
     # The legacy ``priority`` (run-now) column is ignored: ordering now comes

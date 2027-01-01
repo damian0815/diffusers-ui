@@ -180,15 +180,18 @@ async def search_images(
 
 
 def _media_type_for(path: Path) -> str:
-    """Map a stored image file's extension to a response MIME type."""
-    if path.suffix.lower() in (".jpg", ".jpeg"):
+    """Map a stored media file's extension to a response MIME type."""
+    suffix = path.suffix.lower()
+    if suffix == ".mp4":
+        return "video/mp4"
+    if suffix in (".jpg", ".jpeg"):
         return "image/jpeg"
     return "image/png"
 
 
 @router.get("/i/{image_name}/full")
 async def get_image_full(image_name: str):
-    """Serve the raw image file."""
+    """Serve the raw image or video file."""
     path = settings.images_dir / image_name
     if not path.exists():
         raise HTTPException(status_code=404, detail=f"Image {image_name!r} not found")
@@ -197,7 +200,14 @@ async def get_image_full(image_name: str):
 
 @router.get("/i/{image_name}/thumbnail")
 async def get_thumbnail(image_name: str):
-    """Serve the thumbnail image."""
+    """Serve the thumbnail image (or middle-frame poster JPEG/PNG for .mp4)."""
+    req_path = Path(image_name)
+    if req_path.suffix.lower() == ".mp4":
+        for ext in (".jpg", ".png"):
+            candidate = settings.thumbnails_dir / f"{req_path.stem}{ext}"
+            if candidate.exists():
+                return FileResponse(str(candidate), media_type=_media_type_for(candidate))
+        raise HTTPException(status_code=404, detail=f"Thumbnail for {image_name!r} not found")
     path = settings.thumbnails_dir / image_name
     if not path.exists():
         # Fall back to the full image if thumbnail is missing
@@ -440,6 +450,9 @@ def _image_record_to_dict(record) -> dict:
         # Extra references (diffusers-ui-2xi.5): copied names, in render order.
         "reference_images": (json.loads(record.reference_images)
                              if getattr(record, 'reference_images', None) else []),
+        "media_type": getattr(record, "media_type", None) or "image",
+        "num_frames": getattr(record, "num_frames", None),
+        "fps": getattr(record, "fps", None),
     }
 
 

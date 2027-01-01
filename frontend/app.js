@@ -5,7 +5,7 @@ const VIEW_HISTORY_KEY = 'diffusers-ui:view-history';
 const UI_STATE_SCALARS = [
   'prompt', 'negativePrompt', 'seed', 'width', 'height', 'steps', 'cfg',
   'cfgRescale', 'sampler', 'predictionType', 'batchCount', 'priority',
-  'nullConditioning', 'nagScale', 'autoSelectLatest',
+  'nullConditioning', 'nagScale', 'numFrames', 'fps', 'autoSelectLatest',
   'showPreview', 'showInfoOverlay', 'lockAspectRatio', 'selectedAspectRatio',
   'sourceStrength', 'activeTab', 'localScanPath', 'modelKey', 'targetBoardId',
   'composeScanDir',
@@ -59,6 +59,10 @@ function app() {
     nagScale: 3.0,
     nagTau: 2.5,
     nagAlpha: 0.25,
+    // Video generation parameters (diffusers-ui-dok.2): sent only when the
+    // active base declares capabilities.mediaType === 'video'.
+    numFrames: 49,
+    fps: 24,
     priority: 1,                // queue rank sent by Generate / ⌘↩ (min 1; ⌘⇧↩ adds 1)
     targetBoardId: null,
     _galleries: [],
@@ -744,6 +748,11 @@ function app() {
           batch.lora_keys = this.activeLoras.map(l => l.key);
           batch.lora_strengths = this.activeLoras.map(l => l.strength);
         }
+      if (this.genCaps().mediaType === 'video') {
+        const caps = this.genCaps();
+        batch.num_frames = snapVideoFrames(this.numFrames, caps);
+        batch.fps = Math.max(1, Math.round(Number(this.fps) || caps.defaultFps || 24));
+      }
       return { batch };
     },
 
@@ -1365,6 +1374,8 @@ function app() {
         });
       }
       if (what === 'all' || what === 'size')    { this._applyIncomingResolution(meta.width, meta.height); }
+      if (what === 'all' || what === 'frames')  { if (meta.num_frames != null) this.numFrames = meta.num_frames; }
+      if (what === 'all' || what === 'fps')     { if (meta.fps != null) this.fps = meta.fps; }
       if (what === 'all' || what === 'seed')    { this.seed = meta.seed; }
       if (what === 'all' || what === 'steps')   {
         this.steps = meta.steps; this.cfg = meta.cfg;
@@ -1569,9 +1580,37 @@ function app() {
       this._currentDisplayName = null;
     },
 
+    isVideoDisplayActive() {
+      if (!this.displaySrc) return false;
+      if (this.isGenerating && this.showPreview && this._previewDataUrl && this.displaySrc === this._previewDataUrl) {
+        return false;
+      }
+      if (this.selectedImageMeta?.media_type === 'video') return true;
+      return typeof this._currentDisplayName === 'string' && this._currentDisplayName.toLowerCase().endsWith('.mp4');
+    },
+
     _loadAndShowImage(imageName) {
       this._currentDisplayName = imageName;
       if (this._viewHistory.length === 0) this._recordViewHistory(imageName);
+
+      if (typeof imageName === 'string' && imageName.toLowerCase().endsWith('.mp4')) {
+        this.imageLoading = false;
+        this.displaySrc = `/api/v1/images/i/${imageName}/full`;
+        this.$nextTick(() => {
+          const videoEl = this.$refs?.mainVideo;
+          if (videoEl) {
+            try {
+              videoEl.pause();
+              videoEl.currentTime = 0;
+              videoEl.load();
+              const p = videoEl.play();
+              if (p && typeof p.catch === 'function') p.catch(() => {});
+            } catch (_) {}
+          }
+        });
+        return;
+      }
+
       this.imageLoading = true;
       // Show thumbnail immediately for responsive feel
       this.displaySrc = `/api/v1/images/i/${imageName}/thumbnail`;
@@ -1860,6 +1899,13 @@ function app() {
         parts.push(this.formatRate(st.rate_bps));
       }
       return parts.join(' · ');
+    },
+
+    formatBackendGpu(gpu) {
+      if (!gpu || !(gpu.total_vram_bytes > 0)) return '';
+      const freeGb = ((gpu.free_vram_bytes ?? 0) / 1e9).toFixed(1);
+      const totalGb = (gpu.total_vram_bytes / 1e9).toFixed(1);
+      return `${gpu.gpu_name || 'GPU'}: ${freeGb} / ${totalGb} GB free`;
     },
 
     _applyPoolStatus(data) {
@@ -2993,6 +3039,12 @@ function app() {
           if (meta.nag_tau != null)   this.nagTau = meta.nag_tau;
           if (meta.nag_alpha != null) this.nagAlpha = meta.nag_alpha;
           break;
+        case 'frames':
+          if (meta.num_frames != null) this.numFrames = meta.num_frames;
+          break;
+        case 'fps':
+          if (meta.fps != null) this.fps = meta.fps;
+          break;
       }
     },
 
@@ -3043,13 +3095,48 @@ function app() {
     },
 
     // Whether the img2img Strength slider drives the active base: only the
-    // "native" and "precomputed_timesteps" impls read params.strength — the
-    // "reference_edit" mode (FLUX.2 Klein, diffusers-ui-2xi.2) has no strength
-    // concept at all, so the slider would be an inert control. Unknown/legacy
-    // specs without the row behave like "native".
+    // "native" and "precomputed_timesteps" impls read params.strength —
+    // "reference_edit" (FLUX.2 Klein) and "first_frame" (Wan TI2V/I2V) have
+    // no strength concept, so the slider would be an inert control.
     img2imgStrengthApplies() {
       const impl = this.genCaps().img2imgImpl;
-      return impl !== 'reference_edit';
+      return impl !== 'reference_edit' && impl !== 'first_frame';
+    },
+
+    snapNumFrames() {
+      this.numFrames = snapVideoFrames(this.numFrames, this.genCaps());
+    },
+
+    stepNumFrames(delta) {
+      const caps = this.genCaps();
+      const step = Math.max(1, Number(caps.frameStep) || 4);
+      const base = snapVideoFrames(this.numFrames, caps);
+      this.numFrames = snapVideoFrames(base + delta * step, caps);
+    },
+
+    videoDurationLabel() {
+      return formatVideoDuration(this.numFrames, this.fps);
+    },
+
+    setVideoResolutionPreset(w, h) {
+      this.width = w;
+      this.height = h;
+      this.snapResolution();
+      this._syncAspectRatioSelection(this.width, this.height);
+    },
+
+    _coerceVideoParamsToBase({ applyDefaults = false } = {}) {
+      const caps = this.genCaps();
+      if (caps.mediaType !== 'video') return;
+      this.snapResolution();
+      const offset = Math.max(1, Number(caps.frameOffset) || 1);
+      if (applyDefaults || !Number.isFinite(Number(this.numFrames)) || this.numFrames < offset) {
+        if (caps.defaultFrames != null) this.numFrames = caps.defaultFrames;
+      }
+      this.numFrames = snapVideoFrames(this.numFrames, caps);
+      if (applyDefaults || !Number.isFinite(Number(this.fps)) || this.fps < 1) {
+        if (caps.defaultFps != null) this.fps = caps.defaultFps;
+      }
     },
 
     // Counterpart of _coerceSamplerToBase for the CFG lock: the input is
@@ -3062,12 +3149,13 @@ function app() {
     },
 
     // Enforce model-capability invariants (resolution step, legal sampler,
-    // locked CFG) for the active modelKey without overwriting user/adopted
-    // steps or unlocked CFG.
+    // locked CFG, video frame cadence) for the active modelKey without
+    // overwriting user/adopted steps or unlocked CFG.
     _conformToModel() {
       this._updateResolutionStep();
       this._coerceSamplerToBase();
       this._coerceCfgToModel();
+      this._coerceVideoParamsToBase({ applyDefaults: false });
     },
 
     // Switch the active model synchronously. Enforces model invariants via
@@ -3086,6 +3174,8 @@ function app() {
         if (defaults.steps !== null) this.steps = defaults.steps;
         if (defaults.cfg !== null) this.cfg = defaults.cfg;
       }
+      // Apply video frame/fps defaults when switching to a video base.
+      this._coerceVideoParamsToBase({ applyDefaults: true });
       // Variant defaults are the INITIAL value, not a constraint — re-apply the
       // lock so a spec with a null cfg (or a raced edit) still lands legal.
       this._coerceCfgToModel();

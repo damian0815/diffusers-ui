@@ -63,7 +63,7 @@ class LoRAEntry:
 
 
 @dataclass
-class ImageGenerationParams:
+class GenerationParams:
     prompt: str
     negative_prompt: str
     width: int
@@ -106,6 +106,9 @@ class ImageGenerationParams:
     nag_scale: float = 3.0
     nag_tau: float = 2.5
     nag_alpha: float = 0.25
+    # Video generation parameters (diffusers-ui-dok.1) — None for image bases.
+    num_frames: int | None = None
+    fps: int | None = None
 
 
 @dataclass(frozen=True)
@@ -148,6 +151,10 @@ class CriticalParams:
     nag_scale: float = 1.0
     nag_tau: float = 2.5
     nag_alpha: float = 0.25
+    # Video generation params (diffusers-ui-dok.1): items with different frame
+    # counts or fps must never share a batch.
+    num_frames: int | None = None
+    fps: int | None = None
 
 
 class ItemStatus(str, Enum):
@@ -178,7 +185,7 @@ def _init_counter(min_value: int) -> None:
 
 @dataclass
 class QueueItem:
-    params: ImageGenerationParams
+    params: GenerationParams
     item_id: int = field(default_factory=_next_id)
     status: ItemStatus = ItemStatus.PENDING
     output_image_name: str | None = None
@@ -209,7 +216,7 @@ class MergeComponent:
 # unquantized. Whether a base's loader does anything with it is a separate
 # question (capabilities.py `quantization` row + the registry's pending guard).
 # ---------------------------------------------------------------------------
-VALID_QUANTIZATIONS: set[str | None] = {None, "int8", "int4"}
+VALID_QUANTIZATIONS: set[str | None] = {None, "int8", "int4", "fp8_int8"}
 
 
 @dataclass
@@ -248,8 +255,8 @@ class ModelEntry:
 # Test helpers (also used in app code that needs default params)
 # ---------------------------------------------------------------------------
 
-def make_params(**overrides) -> ImageGenerationParams:
-    """Build a valid ImageGenerationParams with sensible defaults."""
+def make_params(**overrides) -> GenerationParams:
+    """Build a valid GenerationParams with sensible defaults."""
     defaults = dict(
         prompt="test prompt",
         negative_prompt="",
@@ -268,5 +275,5 @@ def make_params(**overrides) -> ImageGenerationParams:
         crop_width=0.0,
         crop_height=0.0,
     )
-    return ImageGenerationParams(**{**defaults, **overrides})
+    return GenerationParams(**{**defaults, **overrides})
 

@@ -529,9 +529,16 @@ class PipelineWorker:
                                     io.BytesIO(b)
                                 ).copy()
                             )
-                        if pil_img is None:
-                            continue
-                        image_name = await asyncio.to_thread(_save_image, pil_img)
+                        if completed.media_type == "video" and completed.video_bytes is not None:
+                            if pil_img is None:
+                                continue
+                            image_name = await asyncio.to_thread(
+                                _save_video, completed.video_bytes, pil_img
+                            )
+                        else:
+                            if pil_img is None:
+                                continue
+                            image_name = await asyncio.to_thread(_save_image, pil_img)
                         await self._queue.mark_completed(item, image_name)
                         await self._broadcaster.broadcast_event(
                             "queue_item_completed",
@@ -544,6 +551,9 @@ class PipelineWorker:
                             nag_ran=completed.nag_ran,
                             width=completed.width or pil_img.width,
                             height=completed.height or pil_img.height,
+                            media_type=completed.media_type or "image",
+                            num_frames=completed.num_frames,
+                            fps=completed.fps,
                         )
                     return False
 
@@ -630,6 +640,9 @@ class PipelineWorker:
         nag_ran: bool = False,
         width: int | None = None,
         height: int | None = None,
+        media_type: str = "image",
+        num_frames: int | None = None,
+        fps: int | None = None,
     ) -> None:
         """Record a completed image in the gallery database and broadcast the event."""
         board_id = item.params.board_id or self._default_board_id
@@ -651,6 +664,9 @@ class PipelineWorker:
                     nag_alpha=item.params.nag_alpha if nag_ran else None,
                     width=width,
                     height=height,
+                    media_type=media_type,
+                    num_frames=num_frames,
+                    fps=fps,
                 )
                 await session.commit()
                 created_at = (
@@ -680,6 +696,9 @@ class PipelineWorker:
                     "lora_keys": item.params.lora_keys,
                     "lora_strengths": item.params.lora_strengths,
                     "reference_images": item.params.reference_images,
+                    "media_type": record.media_type or "image",
+                    "num_frames": record.num_frames,
+                    "fps": record.fps,
                     "starred": False,
                     "request_serial_number": record.request_serial_number,
                     "created_at": created_at,
@@ -709,3 +728,26 @@ def _save_image(pil_image: PILImage.Image) -> str:
     thumb.save(settings.thumbnails_dir / name, **save_kwargs)
 
     return name
+
+
+def _save_video(video_bytes: bytes, poster_pil: PILImage.Image) -> str:
+    """Save an MP4 video + resized JPEG middle-frame poster thumbnail."""
+    stem = uuid.uuid4().hex
+    video_name = f"{stem}.mp4"
+    thumb_name = f"{stem}.jpg"
+
+    settings.images_dir.mkdir(parents=True, exist_ok=True)
+    (settings.images_dir / video_name).write_bytes(video_bytes)
+
+    thumb = poster_pil.copy()
+    if thumb.mode != "RGB":
+        thumb = thumb.convert("RGB")
+    thumb.thumbnail(settings.thumbnail_size)
+    settings.thumbnails_dir.mkdir(parents=True, exist_ok=True)
+    thumb.save(
+        settings.thumbnails_dir / thumb_name,
+        format="JPEG",
+        quality=settings.jpeg_quality,
+    )
+
+    return video_name

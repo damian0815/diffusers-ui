@@ -227,4 +227,118 @@ async def test_star_and_unstar_image(client):
     assert r2.json()["starred"] is False
 
 
+@pytest.mark.asyncio
+async def test_video_full_and_poster_thumbnail_served(client):
+    """MP4 records serve video/mp4 on /full and their poster JPEG on /thumbnail."""
+    from backend.config import settings
+
+    board_id = await create_board(client, "Videos")
+    settings.images_dir.mkdir(parents=True, exist_ok=True)
+    settings.thumbnails_dir.mkdir(parents=True, exist_ok=True)
+
+    mp4_path = settings.images_dir / "clip_1.mp4"
+    mp4_path.write_bytes(b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom")
+    thumb_path = settings.thumbnails_dir / "clip_1.jpg"
+    PILImage.new("RGB", (64, 64), "blue").save(thumb_path, format="JPEG")
+
+    await _seed_image(
+        board_id, "clip_1.mp4", media_type="video", num_frames=49, fps=24
+    )
+
+    resp_full = await client.get("/api/v1/images/i/clip_1.mp4/full")
+    assert resp_full.status_code == 200
+    assert resp_full.headers["content-type"] == "video/mp4"
+
+    resp_thumb = await client.get("/api/v1/images/i/clip_1.mp4/thumbnail")
+    assert resp_thumb.status_code == 200
+    assert resp_thumb.headers["content-type"] == "image/jpeg"
+
+    resp_meta = await client.get("/api/v1/images/i/clip_1.mp4/metadata")
+    assert resp_meta.status_code == 200
+    meta = resp_meta.json()
+    assert meta["media_type"] == "video"
+    assert meta["num_frames"] == 49
+    assert meta["fps"] == 24
+
+    # Deleting the video record also removes both the .mp4 and its .jpg poster
+    resp_del = await client.delete("/api/v1/images/i/clip_1.mp4")
+    assert resp_del.status_code == 200
+    assert not mp4_path.exists()
+    assert not thumb_path.exists()
+
+
+@pytest.mark.asyncio
+async def test_enqueue_video_validates_4k_plus_1_and_defaults(client, monkeypatch):
+    """enqueue_batch validates 4k+1 num_frames and fills base defaults for video models."""
+    from backend.domain import ModelEntry
+    from backend.model_registry.bases import BASE_SPECS, BaseCapabilities, BaseSpec
+
+    video_spec = BaseSpec(
+        id="_test_video_api",
+        label="Test Video API",
+        badge_label="Test Video API",
+        capabilities=BaseCapabilities(
+            resolution_step=32, preview_variant=None, scheduler_swap=False,
+            step_callback=True, compel=False, cfg_rescale=False,
+            fp16_autocast=False, img2img=True, loras=True, merges=False,
+            quantization=True, media_type="video", frame_step=4, frame_offset=1,
+            default_frames=49, default_fps=24,
+        ),
+        sampler_family="flow",
+        img2img_impl="first_frame",
+    )
+    monkeypatch.setitem(BASE_SPECS, "_test_video_api", video_spec)
+
+    registry = client._transport.app.state.registry
+    entry = ModelEntry(
+        key="vid-model-1",
+        name="Test Wan Video",
+        base="_test_video_api",
+        source="Wan-AI/Wan2.2-TI2V-5B-Diffusers",
+        source_type="hf_repo_id",
+    )
+    monkeypatch.setattr(registry, "get", lambda k: entry if k == "vid-model-1" else None)
+
+    # Omitted num_frames / fps -> defaulted from BaseSpec
+    r_ok = await client.post("/api/v1/queue/default/enqueue_batch", json={
+        "batch": {
+            "prompt": "a cat walking",
+            "model_key": "vid-model-1",
+            "width": 704,
+            "height": 480,
+            "steps": 20,
+            "cfg": 5.0,
+        }
+    })
+    assert r_ok.status_code == 200
+    item = r_ok.json()["items"][0]
+    assert item["num_frames"] == 49
+    assert item["fps"] == 24
+
+    # Valid 4k+1
+    for valid_n in (17, 33, 49, 65, 81, 121):
+        r = await client.post("/api/v1/queue/default/enqueue_batch", json={
+            "batch": {
+                "prompt": "valid frames",
+                "model_key": "vid-model-1",
+                "num_frames": valid_n,
+                "fps": 24,
+            }
+        })
+        assert r.status_code == 200, (valid_n, r.text)
+
+    # Invalid counts -> 422
+    for bad_n in (20, 48, 50):
+        r = await client.post("/api/v1/queue/default/enqueue_batch", json={
+            "batch": {
+                "prompt": "bad frames",
+                "model_key": "vid-model-1",
+                "num_frames": bad_n,
+                "fps": 24,
+            }
+        })
+        assert r.status_code == 422, (bad_n, r.text)
+
+
+
 

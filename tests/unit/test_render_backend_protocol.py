@@ -15,7 +15,7 @@ from backend.render_backend.protocol import (
     BackendUnavailableEvent,
     BatchCompletedEvent,
     BatchProcessingEvent,
-    CompletedImage,
+    CompletedGeneration,
     LifecycleConfig,
     ManualLifecycle,
     PreviewFrameEvent,
@@ -85,7 +85,7 @@ async def test_worker_consumes_custom_render_backend_stream(tmp_path, monkeypatc
             )
             yield BatchCompletedEvent(
                 images=[
-                    CompletedImage(
+                    CompletedGeneration(
                         item_id=batch[0].item_id,
                         pil_image=PILImage.new("RGB", (64, 64), "red"),
                         width=64,

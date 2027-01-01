@@ -175,8 +175,8 @@ class PreviewFrameEvent:
 
 
 @dataclass
-class CompletedImage:
-    """One rendered image and the effective metadata that actually drove it."""
+class CompletedGeneration:
+    """One rendered image or video and the effective metadata that actually drove it."""
 
     item_id: int
     pil_image: Any = None
@@ -186,13 +186,17 @@ class CompletedImage:
     effective_null_conditioning: str | None = None
     effective_negative_prompt: str | None = None
     nag_ran: bool = False
+    media_type: str = "image"
+    video_bytes: bytes | None = None
+    num_frames: int | None = None
+    fps: int | None = None
 
 
 @dataclass
 class BatchCompletedEvent:
-    """Terminal success event carrying all rendered images for the batch."""
+    """Terminal success event carrying all rendered generations for the batch."""
 
-    images: list[CompletedImage]
+    images: list[CompletedGeneration]
     elapsed_seconds: float = 0.0
     backend_id: str | None = None
 

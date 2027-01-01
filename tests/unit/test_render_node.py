@@ -13,7 +13,7 @@ from backend.render_backend.protocol import (
     BatchCancelledEvent,
     BatchCompletedEvent,
     BatchProcessingEvent,
-    CompletedImage,
+    CompletedGeneration,
     ModelLoadingEvent,
     PreviewFrameEvent,
 )
@@ -61,7 +61,7 @@ class _StubRenderBackend:
         )
         yield BatchCompletedEvent(
             images=[
-                CompletedImage(
+                CompletedGeneration(
                     item_id=i.item_id,
                     pil_image=PILImage.new("RGB", (32, 32), "blue"),
                     width=32,

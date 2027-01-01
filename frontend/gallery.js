@@ -35,6 +35,7 @@ function gallery() {
     loadingPrev: false,
     hasMore: true,
     selectedImageName: null,
+    hoveredVideoName: null,   // currently hovered video tile (plays inline <video>)
     thumbsPerRow: 3,
     _dragSrcIdx: null,
 
@@ -1334,16 +1335,63 @@ function gallery() {
       }
     },
 
+    // ── Video thumbnail helpers (diffusers-ui-dok.3) ─────────────────────
+
+    isVideoItem(img) {
+      if (!img) return false;
+      return img.media_type === 'video' || (img.image_name || '').toLowerCase().endsWith('.mp4');
+    },
+
+    videoBadgeText(img) {
+      if (!this.isVideoItem(img)) return '';
+      const dur = typeof formatVideoDuration === 'function'
+        ? formatVideoDuration(img.num_frames, img.fps)
+        : '';
+      return dur ? `▶ ${dur}` : '▶';
+    },
+
+    onThumbMouseEnter(img) {
+      if (this.isVideoItem(img)) {
+        this.hoveredVideoName = img.image_name;
+      }
+    },
+
+    onThumbMouseLeave(img, el) {
+      if (el) {
+        const vid = el.querySelector('video.thumb-hover-video');
+        if (vid) {
+          try {
+            vid.pause();
+            vid.currentTime = 0;
+            vid.removeAttribute('src');
+            vid.load();
+          } catch (_) {}
+        }
+      }
+      if (!img || this.hoveredVideoName === img.image_name) {
+        this.hoveredVideoName = null;
+      }
+    },
+
+    selectedFirstIsVideo() {
+      const name = this.selectedImageNames[0];
+      if (!name) return false;
+      if (name.toLowerCase().endsWith('.mp4')) return true;
+      const found = this.images.find(i => i.image_name === name);
+      return this.isVideoItem(found);
+    },
+
     // ── Img2img source ───────────────────────────────────────────────────
 
     async useAsImg2imgSource() {
       const name = this.selectedImageNames[0];
-      if (!name) return;
+      if (!name || this.selectedFirstIsVideo()) return;
       this.ctxMenu.open = false;
       try {
         const resp = await fetch(`/api/v1/images/i/${name}/metadata`);
         if (!resp.ok) return;
         const meta = await resp.json();
+        if (meta.media_type === 'video') return;
         window.dispatchEvent(new CustomEvent('set-source-image', {
           detail: {
             name,
@@ -1360,12 +1408,13 @@ function gallery() {
     // app() listens for 'add-reference-image' and de-dupes.
     async addAsReferenceImage() {
       const name = this.selectedImageNames[0];
-      if (!name) return;
+      if (!name || this.selectedFirstIsVideo()) return;
       this.ctxMenu.open = false;
       try {
         const resp = await fetch(`/api/v1/images/i/${name}/metadata`);
         if (!resp.ok) return;
         const meta = await resp.json();
+        if (meta.media_type === 'video') return;
         window.dispatchEvent(new CustomEvent('add-reference-image', {
           detail: {
             name,
